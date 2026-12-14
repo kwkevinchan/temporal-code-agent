@@ -18,7 +18,7 @@ kind: TemporalWorkflow
 metadata:
   name: code-agent
   title: Code Agent
-  description: 派工的程式 Agent（researcher / coder / fixer）。
+  description: 派工的程式 Agent（researcher / coder）。
 spec:
   owner: guests
   workflowType: codeAgentWorkflow

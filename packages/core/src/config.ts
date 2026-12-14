@@ -44,11 +44,8 @@ export function sandboxQueue(workspaceKey: string, sandboxes: readonly string[])
 /** Parses SANDBOX_SHARD (defaults to 0 when unset); must be a non-negative integer. */
 export function parseSandboxShard(raw: string | undefined): number {
   if (raw === undefined || raw === '') return 0;
-  if (!/^\d+$/.test(raw)) {
-    throw new Error(`SANDBOX_SHARD must be a non-negative integer, got "${raw}"`);
-  }
   const parsed = Number(raw);
-  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(parsed)) {
     throw new Error(`SANDBOX_SHARD must be a non-negative integer, got "${raw}"`);
   }
   return parsed;
@@ -93,7 +90,6 @@ export function parseLlmConfig(env: NodeJS.ProcessEnv = process.env): LlmConfig 
 export type PatchRef = {
   /** Opaque id in the orchestrator patch store. */
   id: string;
-  /** Exact patch size in bytes. */
   bytes: number;
   /** Lowercase hex SHA-256 of the patch bytes. */
   sha256: string;
@@ -114,7 +110,7 @@ export type Prepared = { path: string; sha: string };
 
 export type RunAgentInput = {
   workspaceKey: string;
-  subagentType: 'researcher' | 'coder' | 'fixer';
+  subagentType: 'researcher' | 'coder';
   path: string;
   spec: string;
   llmBaseUrl: string;
@@ -127,7 +123,7 @@ export const DEFAULT_MAX_VERIFY_ATTEMPTS = 3;
 export type AgentResult = {
   summary: string;
   artifacts: { name: string; description?: string }[];
-  /** coder/fixer: reference to the patch stored out-of-band on the orchestrator (never in workflow history). */
+  /** coder: reference to the patch stored out-of-band on the orchestrator (never in workflow history). */
   patchRef?: PatchRef;
 };
 

@@ -6,7 +6,7 @@ export type Envelope = {
 };
 
 export type CodeAgentInput = Envelope & {
-  subagentType: 'researcher' | 'coder' | 'fixer';
+  subagentType: 'researcher' | 'coder';
   workspaceKey: string;
   repo: string;
   baseBranch: string;
@@ -21,6 +21,11 @@ export type CodeAgentInput = Envelope & {
 
 const FIELDS = ['subagentType', 'workspaceKey', 'repo', 'baseBranch', 'spec'] as const;
 const MAX_ALLOWED_VERIFY_ATTEMPTS = 10;
+
+function optional<T>(value: unknown, parse: (value: unknown) => T): T | undefined {
+  if (value === undefined) return undefined;
+  return parse(value);
+}
 
 /**
  * Turns the workflow arguments into one input.
@@ -43,42 +48,39 @@ export function readInput(args: unknown[]): CodeAgentInput {
   delete body.aiChatGrant;
   const missing = FIELDS.filter(key => typeof body[key] !== 'string' || !body[key]);
   if (missing.length > 0) throw new Error(`Missing input: ${missing.join(', ')}`);
+  const subagentType =
+    body.subagentType === 'researcher' || body.subagentType === 'coder' ? body.subagentType : undefined;
+  if (subagentType === undefined) throw new Error('subagentType must be "researcher" or "coder"');
 
-  let verifyCommands: string[] | undefined;
-  if (body.verifyCommands !== undefined) {
+  const verifyCommands = optional(body.verifyCommands, value => {
     if (
-      !Array.isArray(body.verifyCommands) ||
-      body.verifyCommands.length === 0 ||
-      !body.verifyCommands.every(c => typeof c === 'string' && c.trim().length > 0)
+      !Array.isArray(value) ||
+      value.length === 0 ||
+      !value.every(command => typeof command === 'string' && command.trim().length > 0)
     ) {
       throw new Error('verifyCommands must be a non-empty array of non-empty strings');
     }
-    verifyCommands = body.verifyCommands.map(c => c.trim());
-  }
-
-  let verifyCwd: string | undefined;
-  if (body.verifyCwd !== undefined) {
-    if (typeof body.verifyCwd !== 'string' || !body.verifyCwd.trim()) {
-      throw new Error('verifyCwd must be a non-empty string');
-    }
-    verifyCwd = body.verifyCwd.trim();
-  }
-
-  let maxVerifyAttempts: number | undefined;
-  if (body.maxVerifyAttempts !== undefined) {
+    return value.map(command => command.trim());
+  });
+  const verifyCwd = optional(body.verifyCwd, value => {
+    if (typeof value !== 'string' || !value.trim()) throw new Error('verifyCwd must be a non-empty string');
+    return value.trim();
+  });
+  const maxVerifyAttempts = optional(body.maxVerifyAttempts, value => {
     if (
-      typeof body.maxVerifyAttempts !== 'number' ||
-      !Number.isInteger(body.maxVerifyAttempts) ||
-      body.maxVerifyAttempts < 1 ||
-      body.maxVerifyAttempts > MAX_ALLOWED_VERIFY_ATTEMPTS
+      typeof value !== 'number' ||
+      !Number.isInteger(value) ||
+      value < 1 ||
+      value > MAX_ALLOWED_VERIFY_ATTEMPTS
     ) {
       throw new Error(`maxVerifyAttempts must be an integer between 1 and ${MAX_ALLOWED_VERIFY_ATTEMPTS}`);
     }
-    maxVerifyAttempts = body.maxVerifyAttempts;
-  }
+    return value;
+  });
 
   return {
     ...(body as unknown as CodeAgentInput),
+    subagentType,
     aiChat,
     aiChatGrant,
     ...(verifyCommands ? { verifyCommands } : {}),

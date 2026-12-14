@@ -172,27 +172,8 @@ test('researcher workflow runs through FakeSandboxProvider with extended TTL and
   assert.equal(calls.pushed.length, 0);
 });
 
-test('verifyGrant runs before issueRunKey and fixer shortcut, blocking sandbox creation and key when rejected', async () => {
+test('denied grant blocks sandbox creation and key', async () => {
   const provider = new FakeSandboxProvider();
-  const fixerHarness = makeDeps(provider);
-
-  const fixerRes = await runCodeAgentWorkflow(
-    [
-      {
-        subagentType: 'fixer',
-        workspaceKey: 'billing',
-        repo: 'owner/repo',
-        baseBranch: 'main',
-        spec: 'Fix lint',
-      },
-    ],
-    fixerHarness.deps,
-  );
-  assert.ok(fixerRes.summary.includes('假報告'));
-  assert.deepEqual(fixerHarness.events, ['verifyGrant']);
-  assert.equal(fixerHarness.calls.issued.length, 0);
-  assert.equal(provider.created.length, 0);
-
   const deniedHarness = makeDeps(provider, {
     verifyGrantError: ApplicationFailure.nonRetryable('grant: signature', 'InvalidGrant'),
   });

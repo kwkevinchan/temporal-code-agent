@@ -99,7 +99,6 @@ export function createSandboxActivities(deps: SandboxActivitiesDeps = {}) {
     },
 
     async runAgent(input: RunAgentInput): Promise<AgentResult> {
-      if (input.subagentType === 'fixer') throw new Error('fixer is not built yet');
       const writes = input.subagentType === 'coder';
       const context = getContext();
       const heartbeat = setInterval(() => context.heartbeat('running'), heartbeatMs);

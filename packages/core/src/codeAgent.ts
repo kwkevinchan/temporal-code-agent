@@ -86,27 +86,29 @@ export async function runCodeAgentWorkflow(
     approvedBy: input.aiChat?.approvedBy,
   });
 
-  // fixer arrives in a later step; it still returns the fixed report.
-  if (input.subagentType === 'fixer') {
-    return {
-      summary: `【假報告】codeAgentWorkflow 已收到派工（${input.subagentType}，${input.repo}）並完成。沒有執行任何程式碼、沒有開 PR。`,
-      artifacts: [],
-    };
-  }
-
+  const coder = input.subagentType === 'coder';
   const maxAttempts = input.maxVerifyAttempts ?? DEFAULT_MAX_VERIFY_ATTEMPTS;
   const runId = `${info.workflowId}/${info.runId}`;
-  // Size TTL across failover attempts (which reset coder verify rounds from 1: up to
-  // (MAX_SANDBOX_RETRIES + 1) * maxAttempts * 60m for coder, (MAX_SANDBOX_RETRIES + 1) * 45m
-  // for researcher). Token budget stays shared across failover attempts; finally revokes immediately.
+  // Failover restarts coder verification from round 1, so TTL covers every attempt.
+  // Token budget stays shared across those attempts.
   const { key, baseUrl } = await deps.orchestrator.issueRunKey({
     runId,
-    ttlSeconds:
-      input.subagentType === 'coder'
-        ? (MAX_SANDBOX_RETRIES + 1) * maxAttempts * 60 * 60
-        : (MAX_SANDBOX_RETRIES + 1) * ATTEMPT_TTL_SECONDS,
-    maxTokens: input.subagentType === 'coder' ? 200_000 * maxAttempts : 200_000,
+    ttlSeconds: coder
+      ? (MAX_SANDBOX_RETRIES + 1) * maxAttempts * 60 * 60
+      : (MAX_SANDBOX_RETRIES + 1) * ATTEMPT_TTL_SECONDS,
+    maxTokens: coder ? 200_000 * maxAttempts : 200_000,
   });
+  // The start of a run id is a timestamp (UUIDv7): only the end is unique.
+  const taskId = info.runId.replace(/-/g, '').slice(-12).toLowerCase();
+  const execAgent = (agentHandle: SandboxHandle, spec: string) =>
+    deps.sandboxProvider.exec(agentHandle, {
+      workspaceKey: input.workspaceKey,
+      subagentType: input.subagentType,
+      spec,
+      llmBaseUrl: baseUrl,
+      runKey: key,
+      maxSeconds: 40 * 60,
+    });
   let usedTokens = 0;
   let result!: AgentResult;
   let handle: SandboxHandle | undefined;
@@ -116,14 +118,12 @@ export async function runCodeAgentWorkflow(
   let completedRounds = 0;
 
   try {
-    // The start of a run id is a timestamp (UUIDv7): only the end is unique.
-    const taskId = info.runId.replace(/-/g, '').slice(-12).toLowerCase();
     const source = await deps.orchestrator.sourceFor({ repo: input.repo, branch: input.baseBranch });
 
     for (let attempt = 0; attempt <= MAX_SANDBOX_RETRIES; attempt++) {
       // Reset per-sandbox state before each attempt so failover starts cleanly on the surviving shard.
       collectedArtifacts.length = 0;
-      verifyPassed = input.subagentType !== 'coder';
+      verifyPassed = !coder;
       lastVerify = undefined;
       completedRounds = 0;
 
@@ -136,15 +136,8 @@ export async function runCodeAgentWorkflow(
           ...(source.bundleUrl ? { bundleUrl: source.bundleUrl, runKey: key } : {}),
         });
 
-        if (input.subagentType !== 'coder') {
-          result = await deps.sandboxProvider.exec(handle, {
-            workspaceKey: input.workspaceKey,
-            subagentType: input.subagentType,
-            spec: input.spec,
-            llmBaseUrl: baseUrl,
-            runKey: key,
-            maxSeconds: 40 * 60,
-          });
+        if (!coder) {
+          result = await execAgent(handle, input.spec);
         } else {
           for (let round = 1; round <= maxAttempts; round++) {
             completedRounds = round;
@@ -152,19 +145,9 @@ export async function runCodeAgentWorkflow(
               round === 1 || !lastVerify
                 ? input.spec
                 : buildRetrySpec(input.spec, round, maxAttempts, lastVerify);
-            result = await deps.sandboxProvider.exec(handle, {
-              workspaceKey: input.workspaceKey,
-              subagentType: input.subagentType,
-              spec: roundSpec,
-              llmBaseUrl: baseUrl,
-              runKey: key,
-              maxSeconds: 40 * 60,
-            });
+            result = await execAgent(handle, roundSpec);
             collectedArtifacts.push(...result.artifacts);
-            if (!result.patchRef) {
-              // No file changes to verify or push.
-              break;
-            }
+            if (!result.patchRef) break;
             const verified = await deps.sandboxProvider.verify(handle, {
               workspaceKey: input.workspaceKey,
               ...(input.verifyCommands ? { commands: input.verifyCommands } : {}),
@@ -202,7 +185,7 @@ export async function runCodeAgentWorkflow(
     });
   }
 
-  if (input.subagentType === 'coder') {
+  if (coder) {
     const noChanges = noChangesResult({ ...result, artifacts: collectedArtifacts }, usedTokens);
     if (noChanges) return noChanges;
 
@@ -212,12 +195,10 @@ export async function runCodeAgentWorkflow(
         `驗證失敗（已嘗試 ${completedRounds}/${maxAttempts} 輪），未推分支。\n` +
         `最後失敗指令：${failedCmd}\n` +
         `失敗原因：\n`;
-      const rawReason = lastVerify?.errorOutput ?? '(no output)';
-      const headerLen = Array.from(header).length;
-      const budget = Math.max(0, MAX_FINAL_SUMMARY_CHARS - headerLen);
-      const reason = truncateHeadTail(rawReason, budget);
+      const budget = Math.max(0, MAX_FINAL_SUMMARY_CHARS - Array.from(header).length);
+      const reason = truncateHeadTail(lastVerify?.errorOutput ?? '(no output)', budget);
       return {
-        summary: truncateHeadTail(`${header}${reason}`, MAX_FINAL_SUMMARY_CHARS),
+        summary: `${header}${reason}`,
         artifacts: collectedArtifacts,
         usedTokens,
       };
@@ -227,16 +208,14 @@ export async function runCodeAgentWorkflow(
     const pushed = await deps.git.pushAndOpenPR({
       repo: input.repo,
       baseBranch: input.baseBranch,
-      branch: `code-agent/${input.workspaceKey}-${info.runId.replace(/-/g, '').slice(-12).toLowerCase()}`,
+      branch: `code-agent/${input.workspaceKey}-${taskId}`,
       patchRef: result.patchRef!,
       title: input.spec.split('\n')[0],
     });
     const filesPart = truncateHeadTail(pushed.files.join(', '), MAX_FILES_LIST_CHARS);
-    const meta = pushed.changeUrl
-      ? `\n\n分支：${pushed.branchUrl}\nPR／MR：${pushed.changeUrl}\n` +
-        `變更檔案：${filesPart}`
-      : `\n\n分支：${pushed.branchUrl}\n開 PR：${pushed.compareUrl}\n` +
-        `變更檔案：${filesPart}（未開 PR，等人審）`;
+    const changeLine = pushed.changeUrl ? `PR／MR：${pushed.changeUrl}` : `開 PR：${pushed.compareUrl}`;
+    const reviewNote = pushed.changeUrl ? '' : '（未開 PR，等人審）';
+    const meta = `\n\n分支：${pushed.branchUrl}\n${changeLine}\n變更檔案：${filesPart}${reviewNote}`;
     const bashRaw = collectedArtifacts
       .filter(a => a.name === 'bash')
       .map(a => a.description)
