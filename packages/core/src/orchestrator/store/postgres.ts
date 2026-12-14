@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { Pool } from 'pg';
+import { Pool, type PoolClient } from 'pg';
 import type { PatchRef } from '../../config';
 import {
   checkPatchRef,
@@ -8,7 +8,22 @@ import {
   newPatchRef,
   verifyPatchBytes,
 } from '../patchStore';
-import type { JtiStore, OrchestratorStores, PatchStoreBackend, RunKeyRecord, RunKeyStore } from './types';
+import type {
+  JtiStore,
+  McpCallDraft,
+  McpCallLogRecord,
+  McpCallLogStore,
+  McpCallUsage,
+  McpReserveResult,
+  McpRunRecord,
+  McpRunRegister,
+  McpRunStore,
+  OrchestratorStores,
+  PatchStoreBackend,
+  RunKeyRecord,
+  RunKeyStore,
+} from './types';
+import { MCP_CALL_RETENTION_MS } from './types';
 
 const DEFAULT_PATCH_TTL_MS = 24 * 3600_000;
 const DEFAULT_SWEEP_INTERVAL_MS = 15 * 60_000;
@@ -70,6 +85,34 @@ async function initSchema(pool: Pool): Promise<void> {
         );
         CREATE INDEX IF NOT EXISTS idx_orchestrator_used_jtis_expires_at
           ON orchestrator_used_jtis (expires_at);
+
+        CREATE TABLE IF NOT EXISTS orchestrator_mcp_runs (
+          run_id TEXT PRIMARY KEY,
+          initiator TEXT,
+          verified BOOLEAN NOT NULL,
+          upstreams JSONB NOT NULL,
+          expires_at TIMESTAMPTZ NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_orchestrator_mcp_runs_expires_at
+          ON orchestrator_mcp_runs (expires_at);
+
+        CREATE TABLE IF NOT EXISTS orchestrator_mcp_calls (
+          id BIGSERIAL PRIMARY KEY,
+          run_id TEXT NOT NULL,
+          initiator TEXT,
+          upstream TEXT,
+          tool TEXT NOT NULL,
+          params JSONB,
+          result_count INTEGER NOT NULL,
+          bytes INTEGER NOT NULL,
+          duration_ms INTEGER NOT NULL,
+          outcome TEXT NOT NULL,
+          created_at TIMESTAMPTZ NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_orchestrator_mcp_calls_run_id
+          ON orchestrator_mcp_calls (run_id);
+        CREATE INDEX IF NOT EXISTS idx_orchestrator_mcp_calls_created_at
+          ON orchestrator_mcp_calls (created_at);
       `);
     } finally {
       await client.query('SELECT pg_advisory_unlock($1)', [SCHEMA_INIT_LOCK_ID]).catch(() => {});
@@ -218,6 +261,219 @@ export class PostgresJtiStore extends ExpiringTableStore implements JtiStore {
   }
 }
 
+const USAGE_SQL = `
+  SELECT
+    count(*) FILTER (
+      WHERE outcome IN ('success', 'error', 'timeout', 'pending')
+         OR (outcome = 'over_limit' AND bytes > 0)
+    )::int AS calls,
+    coalesce(sum(bytes) FILTER (
+      WHERE outcome IN ('success', 'error', 'timeout', 'pending')
+         OR (outcome = 'over_limit' AND bytes > 0)
+    ), 0)::int AS bytes
+  FROM orchestrator_mcp_calls
+  WHERE run_id = $1
+`;
+
+function mcpRunFromRow(row: {
+  run_id: string;
+  initiator: string | null;
+  verified: boolean;
+  upstreams: unknown;
+  expires_at: Date;
+}): McpRunRecord {
+  const upstreams = Array.isArray(row.upstreams) ? row.upstreams.filter((name): name is string => typeof name === 'string') : [];
+  return {
+    runId: row.run_id,
+    initiator: row.initiator,
+    verified: row.verified,
+    upstreams,
+    expiresAt: row.expires_at.getTime(),
+  };
+}
+
+function mcpCallFromRow(row: {
+  id: string | number;
+  run_id: string;
+  initiator: string | null;
+  upstream: string | null;
+  tool: string;
+  params: unknown;
+  result_count: number;
+  bytes: number;
+  duration_ms: number;
+  outcome: McpCallLogRecord['outcome'];
+  created_at: Date;
+}): McpCallLogRecord {
+  return {
+    id: String(row.id),
+    runId: row.run_id,
+    initiator: row.initiator,
+    upstream: row.upstream,
+    tool: row.tool,
+    params: row.params,
+    resultCount: row.result_count,
+    bytes: row.bytes,
+    durationMs: row.duration_ms,
+    outcome: row.outcome,
+    createdAt: row.created_at.getTime(),
+  };
+}
+
+export class PostgresMcpRunStore extends ExpiringTableStore implements McpRunStore {
+  constructor(pool: Pool, now: () => number = Date.now) {
+    super(pool, 'orchestrator_mcp_runs', now);
+  }
+
+  async register(input: McpRunRegister): Promise<McpRunRecord> {
+    const expiresAt = new Date(this.now() + input.ttlMs);
+    await this.pool.query(
+      `INSERT INTO orchestrator_mcp_runs (run_id, initiator, verified, upstreams, expires_at)
+       VALUES ($1, $2, $3, $4::jsonb, $5)
+       ON CONFLICT (run_id) DO NOTHING`,
+      [input.runId, input.initiator, input.verified, JSON.stringify([...input.upstreams]), expiresAt],
+    );
+    const found = await this.findAny(input.runId);
+    if (!found) throw new Error(`mcp run ${input.runId} was not stored`);
+    return found;
+  }
+
+  async find(runId: string): Promise<McpRunRecord | undefined> {
+    const res = await this.pool.query(
+      `SELECT run_id, initiator, verified, upstreams, expires_at
+       FROM orchestrator_mcp_runs
+       WHERE run_id = $1 AND expires_at > $2`,
+      [runId, new Date(this.now())],
+    );
+    return res.rows[0] ? mcpRunFromRow(res.rows[0]) : undefined;
+  }
+
+  private async findAny(runId: string): Promise<McpRunRecord | undefined> {
+    const res = await this.pool.query(
+      `SELECT run_id, initiator, verified, upstreams, expires_at
+       FROM orchestrator_mcp_runs
+       WHERE run_id = $1`,
+      [runId],
+    );
+    return res.rows[0] ? mcpRunFromRow(res.rows[0]) : undefined;
+  }
+}
+
+export class PostgresMcpCallLogStore implements McpCallLogStore {
+  constructor(
+    private readonly pool: Pool,
+    private readonly now: () => number = Date.now,
+  ) {}
+
+  async append(entry: McpCallDraft): Promise<McpCallLogRecord> {
+    const res = await this.pool.query(
+      `INSERT INTO orchestrator_mcp_calls
+         (run_id, initiator, upstream, tool, params, result_count, bytes, duration_ms, outcome, created_at)
+       VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10)
+       RETURNING id, run_id, initiator, upstream, tool, params, result_count, bytes, duration_ms, outcome, created_at`,
+      [
+        entry.runId,
+        entry.initiator,
+        entry.upstream,
+        entry.tool,
+        JSON.stringify(entry.params ?? null),
+        entry.resultCount,
+        entry.bytes,
+        entry.durationMs,
+        entry.outcome,
+        new Date(this.now()),
+      ],
+    );
+    return mcpCallFromRow(res.rows[0]);
+  }
+
+  /**
+   * One transaction per run. `hashtextextended` gives a bigint lock key.
+   * The pending row is committed before the upstream call so another replica
+   * blocks on the lock, then sees the reservation. Hash collisions only
+   * serialize unrelated runs.
+   */
+  async reserveOrReject(args: {
+    runId: string;
+    initiator: string | null;
+    upstream: string | null;
+    tool: string;
+    params: unknown;
+    maxCalls: number;
+    maxBytes: number;
+  }): Promise<McpReserveResult> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [args.runId]);
+      const usage = await this.usageOn(client, args.runId);
+      const over = usage.calls >= args.maxCalls || usage.bytes >= args.maxBytes;
+      const res = await client.query(
+        `INSERT INTO orchestrator_mcp_calls
+           (run_id, initiator, upstream, tool, params, result_count, bytes, duration_ms, outcome, created_at)
+         VALUES ($1, $2, $3, $4, $5::jsonb, 0, 0, 0, $6, $7)
+         RETURNING id`,
+        [
+          args.runId,
+          args.initiator,
+          args.upstream,
+          args.tool,
+          JSON.stringify(args.params ?? null),
+          over ? 'over_limit' : 'pending',
+          new Date(this.now()),
+        ],
+      );
+      await client.query('COMMIT');
+      if (over) return { ok: false, reason: usage.calls >= args.maxCalls ? 'calls' : 'bytes' };
+      return { ok: true, id: String(res.rows[0].id) };
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async finalize(
+    id: string,
+    patch: { outcome: McpCallDraft['outcome']; bytes: number; durationMs: number; resultCount: number },
+  ): Promise<void> {
+    const res = await this.pool.query(
+      `UPDATE orchestrator_mcp_calls
+       SET outcome = $2, bytes = $3, duration_ms = $4, result_count = $5
+       WHERE id = $1`,
+      [id, patch.outcome, patch.bytes, patch.durationMs, patch.resultCount],
+    );
+    if ((res.rowCount ?? 0) === 0) throw new Error(`mcp call ${id} not found`);
+  }
+
+  async usage(runId: string): Promise<McpCallUsage> {
+    return this.usageOn(this.pool, runId);
+  }
+
+  async listByRun(runId: string): Promise<McpCallLogRecord[]> {
+    const res = await this.pool.query(
+      `SELECT id, run_id, initiator, upstream, tool, params, result_count, bytes, duration_ms, outcome, created_at
+       FROM orchestrator_mcp_calls
+       WHERE run_id = $1
+       ORDER BY id`,
+      [runId],
+    );
+    return res.rows.map(row => mcpCallFromRow(row));
+  }
+
+  async sweepExpired(nowMs = this.now()): Promise<number> {
+    const cutoff = new Date(nowMs - MCP_CALL_RETENTION_MS);
+    const res = await this.pool.query(`DELETE FROM orchestrator_mcp_calls WHERE created_at <= $1`, [cutoff]);
+    return res.rowCount ?? 0;
+  }
+
+  private async usageOn(queryable: Pool | PoolClient, runId: string): Promise<McpCallUsage> {
+    const res = await queryable.query(USAGE_SQL, [runId]);
+    return { calls: Number(res.rows[0]?.calls ?? 0), bytes: Number(res.rows[0]?.bytes ?? 0) };
+  }
+}
+
 export async function createPostgresOrchestratorStores(
   options: PostgresStoreOptions,
 ): Promise<OrchestratorStores> {
@@ -236,14 +492,18 @@ export async function createPostgresOrchestratorStores(
     now,
   });
   const jtis = new PostgresJtiStore(pool, now);
+  const mcpRuns = new PostgresMcpRunStore(pool, now);
+  const mcpCalls = new PostgresMcpCallLogStore(pool, now);
 
   const sweepExpired = async (nowMs = now()) => {
-    const [rk, p, j] = await Promise.all([
+    const [rk, p, j, runs, calls] = await Promise.all([
       runKeys.sweepExpired(nowMs),
       patches.sweepExpired(nowMs),
       jtis.sweepExpired(nowMs),
+      mcpRuns.sweepExpired(nowMs),
+      mcpCalls.sweepExpired(nowMs),
     ]);
-    return { runKeys: rk, patches: p, jtis: j };
+    return { runKeys: rk, patches: p, jtis: j, mcpRuns: runs, mcpCalls: calls };
   };
 
   const intervalMs = options.sweepIntervalMs ?? DEFAULT_SWEEP_INTERVAL_MS;
@@ -260,6 +520,8 @@ export async function createPostgresOrchestratorStores(
     runKeys,
     patches,
     jtis,
+    mcpRuns,
+    mcpCalls,
     sweepExpired,
     async close() {
       if (timer) clearInterval(timer);

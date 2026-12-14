@@ -1,5 +1,6 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { DEFAULT_MAX_PATCH_BYTES, type PatchRef } from '../config';
+import type { McpGateway } from './mcp/gateway';
 import { MemoryRunKeyStore, type RunKeyStore } from './store';
 
 /**
@@ -22,6 +23,11 @@ export type ProxyOptions = {
   savePatch?: (data: Buffer) => Promise<PatchRef>;
   /** Maximum accepted bytes on POST /patches (defaults to DEFAULT_MAX_PATCH_BYTES). */
   maxPatchBytes?: number;
+  /**
+   * MCP gateway. Absent means the gateway is disabled: `/mcp` returns 404 and
+   * sandboxes are not given an `mcpUrl`.
+   */
+  mcp?: McpGateway;
 };
 
 export class LlmProxy {
@@ -77,6 +83,16 @@ export class LlmProxy {
 
   private async handle(req: IncomingMessage, res: ServerResponse) {
     if (req.method === 'GET' && req.url === '/health') return void res.writeHead(200).end('ok');
+    if (isMcpPath(req.url)) {
+      if (!this.options.mcp) return this.deny(res, 404, 'mcp gateway is disabled');
+      return this.options.mcp.handle(req, res, {
+        authenticate: async () => {
+          const holder = await this.runFromBearer(req);
+          if (!holder || holder.revoked || this.now() > holder.expiresAt) return undefined;
+          return holder;
+        },
+      });
+    }
     const bundle = req.method === 'GET' ? /^\/bundle\/(.+)\/([^/]+)$/.exec(req.url ?? '') : null;
     if (bundle && this.options.bundle) {
       const holder = await this.runFromBearer(req);
@@ -145,6 +161,11 @@ export class LlmProxy {
       await this.runKeys.addUsage(run.runId, tokens);
     }
   }
+}
+
+function isMcpPath(url: string | undefined): boolean {
+  const path = (url ?? '').split('?')[0];
+  return path === '/mcp' || path === '/mcp/';
 }
 
 /** total_tokens from the last JSON body or the last SSE chunk that has usage. */

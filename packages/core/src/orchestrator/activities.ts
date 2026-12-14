@@ -7,10 +7,29 @@ import {
   type VerifiedGrant,
   type VerifyGrantInput,
 } from './grant';
+import { resolveRunUpstreams, type McpGatewayConfig } from './mcp/config';
 import type { LlmProxy } from './proxy';
 import { isAllowed, pushPatch } from './git';
 import { PatchStore } from './patchStore';
-import type { PatchStoreBackend } from './store';
+import type { McpRunStore, PatchStoreBackend } from './store';
+
+export type IssueRunKeyArgs = {
+  runId: string;
+  ttlSeconds: number;
+  maxTokens: number;
+  /**
+   * Present when the workflow was started on a worker that knows about MCP.
+   * Omitted for runs already in flight. Never carries an upstream token.
+   */
+  mcp?: { verified: boolean; requestedBy?: string | null };
+};
+
+export type McpRuntime = {
+  config: McpGatewayConfig;
+  runs: McpRunStore;
+  /** Absolute URL sandboxes use for `/mcp`. */
+  publicUrl: string;
+};
 
 export type OrchestratorActivities = ReturnType<typeof orchestratorActivities>;
 
@@ -22,14 +41,28 @@ export function orchestratorActivities(
   patchStore: PatchStoreBackend = new PatchStore(),
   pushImpl: typeof pushPatch = pushPatch,
   discoveryOptions: SandboxDiscoveryOptions = {},
+  mcp?: McpRuntime,
 ) {
   return {
     async verifyGrant(args: VerifyGrantInput): Promise<VerifiedGrant> {
       return grantVerifier.verify(args);
     },
-    async issueRunKey(args: { runId: string; ttlSeconds: number; maxTokens: number }): Promise<RunKey> {
+    async issueRunKey(args: IssueRunKeyArgs): Promise<RunKey> {
       if (!proxy) throw ApplicationFailure.nonRetryable('No LLM key is configured on the orchestrator', 'NoLlmKey');
-      return { key: await proxy.issue(args.runId, args.ttlSeconds * 1000, args.maxTokens), baseUrl: publicUrl };
+      const key = await proxy.issue(args.runId, args.ttlSeconds * 1000, args.maxTokens);
+      const issued: RunKey = { key, baseUrl: publicUrl };
+      if (!mcp || !args.mcp) return issued;
+      const requestedBy = args.mcp.requestedBy;
+      const initiator = typeof requestedBy === 'string' && requestedBy.trim() ? requestedBy.trim() : null;
+      const stored = await mcp.runs.register({
+        runId: args.runId,
+        initiator,
+        verified: args.mcp.verified === true,
+        upstreams: resolveRunUpstreams(mcp.config, args.mcp.verified === true),
+        ttlMs: args.ttlSeconds * 1000,
+      });
+      if (stored.upstreams.length === 0) return issued;
+      return { ...issued, mcpUrl: mcp.publicUrl };
     },
     /** Lists live sandbox task queues (`agent-sandbox-<N>`) so workflow replay stays deterministic. */
     async discoverSandboxes(): Promise<string[]> {

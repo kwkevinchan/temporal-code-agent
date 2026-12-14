@@ -48,11 +48,145 @@ export interface JtiStore extends ExpiringStore {
   consume(jti: string, expiresAtMs: number, runKey: string): Promise<boolean>;
 }
 
+/** Call-log rows older than this are deleted by `sweepExpired`. */
+export const MCP_CALL_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+
+/**
+ * `pending` is an in-flight reservation, not a final outcome. It counts as a
+ * call so another replica cannot pass the same check, and it is updated in
+ * place when the upstream answers.
+ *
+ * Counted toward the per-run call limit: `success`, `error`, `timeout`,
+ * `pending`, and `over_limit` only when `bytes > 0` (the response itself was
+ * too large). Not counted: `blocked`, `denied`, and `over_limit` with
+ * `bytes === 0` (rejected before the call was forwarded).
+ * Byte usage is the sum of `bytes` on the counted rows. `pending` is inserted
+ * with 0 and updated when the response is known. In-flight responses can
+ * therefore pass the byte check together; the call count cannot.
+ */
+export type McpCallOutcome =
+  | 'success'
+  | 'blocked'
+  | 'over_limit'
+  | 'timeout'
+  | 'error'
+  | 'denied'
+  | 'pending';
+
+export type McpRunRecord = {
+  runId: string;
+  /** `requestedBy` from the verified grant, else the input's aiChat.requestedBy, else null. */
+  initiator: string | null;
+  verified: boolean;
+  upstreams: string[];
+  expiresAt: number;
+};
+
+export type McpRunRegister = {
+  runId: string;
+  initiator: string | null;
+  verified: boolean;
+  upstreams: readonly string[];
+  ttlMs: number;
+};
+
+/**
+ * Per-run MCP context, separate from the run key.
+ * `register` is insert-once (`ON CONFLICT DO NOTHING`): a later key reissue
+ * for the same runId must not change initiator, verified, or the upstream list.
+ * This table is folded into the run table planned in #458 PR B.
+ */
+export interface McpRunStore extends ExpiringStore {
+  register(input: McpRunRegister): Promise<McpRunRecord>;
+  find(runId: string): Promise<McpRunRecord | undefined>;
+}
+
+export type McpCallLogRecord = {
+  id: string;
+  runId: string;
+  initiator: string | null;
+  upstream: string | null;
+  tool: string;
+  /** Redacted, then truncated. */
+  params: unknown;
+  /** Upstream content items, or 0 when the gateway produced the result itself. */
+  resultCount: number;
+  /** Upstream response body bytes read for a forwarded tools/call. */
+  bytes: number;
+  durationMs: number;
+  outcome: McpCallOutcome;
+  createdAt: number;
+};
+
+export type McpCallUsage = {
+  calls: number;
+  bytes: number;
+};
+
+export type McpReserveResult = { ok: true; id: string } | { ok: false; reason: 'calls' | 'bytes' };
+
+export type McpCallDraft = {
+  runId: string;
+  initiator: string | null;
+  upstream: string | null;
+  tool: string;
+  params: unknown;
+  resultCount: number;
+  bytes: number;
+  durationMs: number;
+  outcome: Exclude<McpCallOutcome, 'pending'>;
+};
+
+/**
+ * One row per agent `tools/call`, including denied and blocked calls.
+ * `tools/list` fan-out is not logged. Retention is {@link MCP_CALL_RETENTION_MS}.
+ */
+export interface McpCallLogStore extends ExpiringStore {
+  /** Deletes rows older than {@link MCP_CALL_RETENTION_MS}. */
+  sweepExpired(nowMs?: number): Promise<number>;
+  append(entry: McpCallDraft): Promise<McpCallLogRecord>;
+  /**
+   * Under a per-run lock, either insert `pending` or, when the budget is
+   * already spent, insert `over_limit` with bytes 0 and return ok: false.
+   * Postgres takes `pg_advisory_xact_lock(hashtextextended(run_id, 0))`.
+   */
+  reserveOrReject(args: {
+    runId: string;
+    initiator: string | null;
+    upstream: string | null;
+    tool: string;
+    params: unknown;
+    maxCalls: number;
+    maxBytes: number;
+  }): Promise<McpReserveResult>;
+  finalize(
+    id: string,
+    patch: {
+      outcome: Exclude<McpCallOutcome, 'pending'>;
+      bytes: number;
+      durationMs: number;
+      resultCount: number;
+    },
+  ): Promise<void>;
+  usage(runId: string): Promise<McpCallUsage>;
+  listByRun(runId: string): Promise<McpCallLogRecord[]>;
+}
+
+export type SweepExpiredResult = {
+  runKeys: number;
+  patches: number;
+  jtis: number;
+  mcpRuns: number;
+  mcpCalls: number;
+};
+
 export type OrchestratorStores = {
   readonly kind: 'memory' | 'postgres';
   readonly runKeys: RunKeyStore;
   readonly patches: PatchStoreBackend;
   readonly jtis: JtiStore;
-  sweepExpired(nowMs?: number): Promise<{ runKeys: number; patches: number; jtis: number }>;
+  readonly mcpRuns: McpRunStore;
+  readonly mcpCalls: McpCallLogStore;
+  sweepExpired(nowMs?: number): Promise<SweepExpiredResult>;
   close(): Promise<void>;
 };

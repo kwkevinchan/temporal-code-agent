@@ -96,7 +96,12 @@ export type PatchRef = {
   sha256: string;
 };
 
-export type RunKey = { key: string; baseUrl: string };
+export type RunKey = {
+  key: string;
+  baseUrl: string;
+  /** Present only when this run has at least one usable MCP upstream. */
+  mcpUrl?: string;
+};
 
 /** Repo (`owner/name`) and branch checks shared by the orchestrator and the sandbox. Callers also reject `..`. */
 export const REPO_RE = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/;
@@ -121,6 +126,8 @@ export type RunAgentInput = {
   llmBaseUrl: string;
   /** Short-lived, good only for the orchestrator proxy; revoked when the run ends. */
   runKey: string;
+  /** Orchestrator MCP gateway. Omitted when this run has no usable upstream. */
+  mcpUrl?: string;
   maxSeconds: number;
 };
 export const DEFAULT_MAX_VERIFY_ATTEMPTS = 3;

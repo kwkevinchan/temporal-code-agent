@@ -42,11 +42,74 @@ test('memory orchestrator stores handle runKeys, patches, jtis, and expiry sweep
   assert.equal(await stores.jtis.consume('jti-mem-1', clock + 5_000, 'wf/1'), true, 'same runKey retry is idempotent');
   assert.equal(await stores.jtis.consume('jti-mem-1', clock + 5_000, 'wf/2'), false, 'different runKey replay is blocked');
 
+  const firstRun = await stores.mcpRuns.register({
+    runId: 'wf/1',
+    initiator: 'alice',
+    verified: true,
+    upstreams: ['docs'],
+    ttlMs: 5_000,
+  });
+  const secondRun = await stores.mcpRuns.register({
+    runId: 'wf/1',
+    initiator: 'mallory',
+    verified: false,
+    upstreams: ['notes'],
+    ttlMs: 5_000,
+  });
+  assert.equal(secondRun.initiator, 'alice', 'mcp run context is insert-once');
+  assert.deepEqual(secondRun.upstreams, ['docs']);
+  assert.equal(firstRun.verified, true);
+  assert.equal((await stores.mcpRuns.find('wf/1'))?.initiator, 'alice');
+
+  await stores.mcpCalls.append({
+    runId: 'wf/1',
+    initiator: 'alice',
+    upstream: 'docs',
+    tool: 'hidden',
+    params: { q: 'nope' },
+    resultCount: 0,
+    bytes: 0,
+    durationMs: 1,
+    outcome: 'denied',
+  });
+  const reserved = await stores.mcpCalls.reserveOrReject({
+    runId: 'wf/1',
+    initiator: 'alice',
+    upstream: 'docs',
+    tool: 'search',
+    params: { q: 'one' },
+    maxCalls: 2,
+    maxBytes: 100,
+  });
+  assert.equal(reserved.ok, true);
+  if (!reserved.ok) return;
+  await stores.mcpCalls.finalize(reserved.id, { outcome: 'success', bytes: 40, durationMs: 5, resultCount: 1 });
+  const overBytes = await stores.mcpCalls.reserveOrReject({
+    runId: 'wf/1',
+    initiator: 'alice',
+    upstream: 'docs',
+    tool: 'search',
+    params: {},
+    maxCalls: 10,
+    maxBytes: 40,
+  });
+  assert.deepEqual(overBytes, { ok: false, reason: 'bytes' });
+  assert.equal((await stores.mcpCalls.usage('wf/1')).calls, 1, 'a rejected call does not add to the count');
+  assert.equal((await stores.mcpCalls.usage('wf/1')).bytes, 40);
+
   clock += 20_000;
   const swept = await stores.sweepExpired(clock);
   assert.equal(swept.runKeys, 1);
   assert.equal(swept.jtis, 1);
+  assert.equal(swept.mcpRuns, 1);
+  assert.equal(swept.mcpCalls, 0, 'call log retention is 30 days');
   assert.equal(await stores.runKeys.findByKey(key), undefined);
+  assert.equal(await stores.mcpRuns.find('wf/1'), undefined);
+
+  clock += 31 * 24 * 60 * 60 * 1000;
+  const sweptCalls = await stores.sweepExpired(clock);
+  assert.equal(sweptCalls.mcpCalls, 3);
+  assert.equal((await stores.mcpCalls.listByRun('wf/1')).length, 0);
   await stores.close();
 });
 
@@ -164,12 +227,69 @@ test(
       assert.equal(await storeB.jtis.consume(jti, clock + 10_000, 'wf/2'), false);
       assert.equal(await storeB.jtis.consume(jti, clock + 10_000, 'wf/1'), true, 'same runKey retry allowed');
 
-      // 5. Expired rows are cleaned up by sweepExpired.
+      // 5. MCP run context is insert-once across replicas. Call reservations share one lock.
+      const mcpRunId = `pg-mcp-${Date.now()}`;
+      const stored = await storeA.mcpRuns.register({
+        runId: mcpRunId,
+        initiator: 'alice',
+        verified: true,
+        upstreams: ['docs'],
+        ttlMs: 10_000,
+      });
+      const raced = await storeB.mcpRuns.register({
+        runId: mcpRunId,
+        initiator: 'mallory',
+        verified: false,
+        upstreams: ['notes'],
+        ttlMs: 10_000,
+      });
+      assert.equal(raced.initiator, 'alice');
+      assert.deepEqual(raced.upstreams, ['docs']);
+      assert.equal(stored.verified, true);
+      assert.equal((await storeB.mcpRuns.find(mcpRunId))?.initiator, 'alice');
+
+      const [slotA, slotB] = await Promise.all([
+        storeA.mcpCalls.reserveOrReject({
+          runId: mcpRunId,
+          initiator: 'alice',
+          upstream: 'docs',
+          tool: 'search',
+          params: { q: 'a' },
+          maxCalls: 1,
+          maxBytes: 1_000_000,
+        }),
+        storeB.mcpCalls.reserveOrReject({
+          runId: mcpRunId,
+          initiator: 'alice',
+          upstream: 'docs',
+          tool: 'search',
+          params: { q: 'b' },
+          maxCalls: 1,
+          maxBytes: 1_000_000,
+        }),
+      ]);
+      assert.equal([slotA, slotB].filter(slot => slot.ok).length, 1, 'one replica wins the call reservation');
+      assert.equal((await storeB.mcpCalls.usage(mcpRunId)).calls, 1);
+      const winner = [slotA, slotB].find(slot => slot.ok);
+      if (winner && winner.ok) {
+        await storeA.mcpCalls.finalize(winner.id, { outcome: 'success', bytes: 12, durationMs: 4, resultCount: 1 });
+      }
+      const logged = await storeB.mcpCalls.listByRun(mcpRunId);
+      assert.equal(logged.some(row => row.outcome === 'success' && row.bytes === 12), true);
+      assert.equal(logged.some(row => row.outcome === 'over_limit' && row.bytes === 0), true);
+      assert.equal((await storeA.mcpCalls.usage(mcpRunId)).calls, 1, 'the rejected row does not add a call');
+
+      // 6. Expired rows are cleaned up by sweepExpired.
       clock += 120_000;
       const swept = await storeA.sweepExpired(clock);
       assert.ok(swept.runKeys >= 2, `expected >=2 swept runKeys, got ${swept.runKeys}`);
       assert.ok(swept.patches >= 1, `expected >=1 swept patches, got ${swept.patches}`);
       assert.ok(swept.jtis >= 1, `expected >=1 swept jtis, got ${swept.jtis}`);
+      assert.ok(swept.mcpRuns >= 1, `expected >=1 swept mcp runs, got ${swept.mcpRuns}`);
+      assert.equal(swept.mcpCalls, 0, 'call rows are kept for the retention window');
+      assert.equal(await storeB.mcpRuns.find(mcpRunId), undefined);
+      const retained = await storeA.mcpCalls.sweepExpired(clock + 31 * 24 * 60 * 60 * 1000);
+      assert.ok(retained >= 2, `expected the mcp call rows to age out, got ${retained}`);
       assert.equal(await storeB.runKeys.findByKey(key1), undefined);
       await assert.rejects(storeB.patches.readVerified(ref), (err: NodeJS.ErrnoException) => err.code === 'ENOENT');
     } finally {

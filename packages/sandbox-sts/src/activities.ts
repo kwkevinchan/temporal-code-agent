@@ -117,6 +117,7 @@ export function createSandboxActivities(deps: SandboxActivitiesDeps = {}) {
             role: writes ? 'coder' : 'researcher',
             llmBaseUrl: input.llmBaseUrl,
             runKey: input.runKey,
+            ...(input.mcpUrl ? { mcpUrl: input.mcpUrl } : {}),
             maxSeconds: input.maxSeconds,
             signal: context.cancellationSignal,
           }),
