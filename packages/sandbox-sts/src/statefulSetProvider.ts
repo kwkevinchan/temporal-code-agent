@@ -1,4 +1,4 @@
-import { proxyActivities } from '@temporalio/workflow';
+import { proxyActivities, type ActivityOptions } from '@temporalio/workflow';
 import { sandboxQueue, type AgentResult, type VerifyResult } from '@temporal-code-agent/core/config';
 import type * as SandboxActivities from './activities';
 import {
@@ -13,24 +13,24 @@ import {
 export type DiscoverSandboxesFn = () => Promise<string[]>;
 
 function sandboxProxies(queue: string) {
-  return {
-    prepare: proxyActivities<typeof SandboxActivities>({
+  const proxy = (options: Pick<ActivityOptions, 'startToCloseTimeout' | 'heartbeatTimeout' | 'retry'>) =>
+    proxyActivities<typeof SandboxActivities>({
       taskQueue: queue,
       scheduleToStartTimeout: '1 minute',
+      ...options,
+    });
+  return {
+    prepare: proxy({
       startToCloseTimeout: '10 minutes',
       retry: { maximumAttempts: 3 },
     }),
-    agent: proxyActivities<typeof SandboxActivities>({
-      taskQueue: queue,
-      scheduleToStartTimeout: '1 minute',
+    agent: proxy({
       // Long: same-workspaceKey tasks wait for the flock inside this timeout.
       startToCloseTimeout: '45 minutes',
       heartbeatTimeout: '2 minutes',
       retry: { maximumAttempts: 1 },
     }),
-    verify: proxyActivities<typeof SandboxActivities>({
-      taskQueue: queue,
-      scheduleToStartTimeout: '1 minute',
+    verify: proxy({
       // Covers waiting for the workspace flock behind another coder run plus running verify.
       startToCloseTimeout: '60 minutes',
       heartbeatTimeout: '2 minutes',
@@ -63,67 +63,64 @@ export function createStatefulSetSandboxProvider(
   const failedQueues = new Set<string>();
   const queueByHandle = new Map<string, string>();
 
+  // One place remembers a shard that died so the next attempt in this run fails over.
+  async function invoke<T>(queue: string, fn: () => Promise<T>): Promise<T> {
+    try {
+      return await fn();
+    } catch (error) {
+      if (isSandboxUnavailableError(error)) {
+        failedQueues.add(queue);
+      }
+      throw error;
+    }
+  }
+
+  function queueFor(handle: SandboxHandle): string {
+    const queue = queueByHandle.get(handle.id);
+    if (!queue) {
+      throw new Error(`unknown sandbox handle: ${handle.id}`);
+    }
+    return queue;
+  }
+
   return {
     async create(input: SandboxCreateInput): Promise<SandboxHandle> {
       const discovered = await options.discoverSandboxes();
       const candidates = discovered.filter(q => !failedQueues.has(q));
       const pool = candidates.length > 0 ? candidates : discovered;
       const queue = sandboxQueue(input.workspaceKey, pool);
-      try {
-        const prepared = await activitiesForQueue(queue).prepare.prepareWorkspace(input);
-        const handle: SandboxHandle = {
-          id: `${queue}/${input.workspaceKey}/${input.taskId}`,
-          path: prepared.path,
-          sha: prepared.sha,
-        };
-        queueByHandle.set(handle.id, queue);
-        return handle;
-      } catch (error) {
-        if (isSandboxUnavailableError(error)) {
-          failedQueues.add(queue);
-        }
-        throw error;
-      }
+      const prepared = await invoke(queue, () => activitiesForQueue(queue).prepare.prepareWorkspace(input));
+      const handle: SandboxHandle = {
+        id: `${queue}/${input.workspaceKey}/${input.taskId}`,
+        path: prepared.path,
+        sha: prepared.sha,
+      };
+      queueByHandle.set(handle.id, queue);
+      return handle;
     },
 
     async exec(handle: SandboxHandle, input: SandboxExecInput): Promise<AgentResult> {
-      const queue = queueByHandle.get(handle.id);
-      if (!queue) {
-        throw new Error(`unknown sandbox handle: ${handle.id}`);
-      }
-      try {
-        return await activitiesForQueue(queue).agent.runAgent({
+      const queue = queueFor(handle);
+      return invoke(queue, () =>
+        activitiesForQueue(queue).agent.runAgent({
           ...input,
           path: handle.path,
-        });
-      } catch (error) {
-        if (isSandboxUnavailableError(error)) {
-          failedQueues.add(queue);
-        }
-        throw error;
-      }
+        }),
+      );
     },
 
     async verify(handle: SandboxHandle, input: SandboxVerifyInput): Promise<VerifyResult> {
-      const queue = queueByHandle.get(handle.id);
-      if (!queue) {
-        throw new Error(`unknown sandbox handle: ${handle.id}`);
-      }
+      const queue = queueFor(handle);
       const verifyProxy = activitiesForQueue(queue).verify;
       if (!verifyProxy) {
         throw new Error(`verify activity not configured for queue: ${queue}`);
       }
-      try {
-        return await verifyProxy.verifyWorkspace({
+      return invoke(queue, () =>
+        verifyProxy.verifyWorkspace({
           ...input,
           path: handle.path,
-        });
-      } catch (error) {
-        if (isSandboxUnavailableError(error)) {
-          failedQueues.add(queue);
-        }
-        throw error;
-      }
+        }),
+      );
     },
 
     async kill(handle: SandboxHandle): Promise<void> {

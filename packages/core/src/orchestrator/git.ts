@@ -3,6 +3,7 @@ import { execFile, spawn } from 'node:child_process';
 import { mkdir, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
+import { BRANCH_RE } from '../config';
 import {
   createGitHostFromEnv,
   findBlockedPaths,
@@ -16,8 +17,6 @@ import { configuredMaxPatchBytes } from './patchStore';
 
 const run = promisify(execFile);
 const DEFAULT_DIR = process.env.ORCHESTRATOR_DIR ?? '/tmp/orchestrator';
-
-const BRANCH = /^[A-Za-z0-9_][A-Za-z0-9._/-]{0,99}$/;
 
 /** Repos the orchestrator may read and push with its own credential (env: GIT_ALLOWED_REPOS, comma list). */
 export function allowedRepos(): string[] {
@@ -38,7 +37,7 @@ function checked(repo: string, branch: string, host: GitHost) {
   if (!host.validateRepo(repo) || !isAllowed(repo)) {
     throw new Error(`repo not allowed: ${repo}`);
   }
-  if (!BRANCH.test(branch) || branch.includes('..')) {
+  if (!BRANCH_RE.test(branch) || branch.includes('..')) {
     throw new Error('bad branch');
   }
 }

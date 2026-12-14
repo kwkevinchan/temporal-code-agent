@@ -98,6 +98,10 @@ export type PatchRef = {
 
 export type RunKey = { key: string; baseUrl: string };
 
+/** Repo (`owner/name`) and branch checks shared by the orchestrator and the sandbox. Callers also reject `..`. */
+export const REPO_RE = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/;
+export const BRANCH_RE = /^[A-Za-z0-9_][A-Za-z0-9._/-]{0,99}$/;
+
 export type PrepareInput = {
   workspaceKey: string;
   repo: string;

@@ -1,7 +1,7 @@
 import { ApplicationFailure, Context } from '@temporalio/activity';
 import { spawn } from 'node:child_process';
-import { chmod, readdir, readFile, rm } from 'node:fs/promises';
-import { join, dirname } from 'node:path';
+import { chmod, readFile, rm } from 'node:fs/promises';
+import { dirname } from 'node:path';
 import {
   parseMaxPatchBytes,
   type AgentResult,
@@ -16,7 +16,7 @@ import { truncateHeadTail } from '@temporal-code-agent/core/truncate';
 import type { AgentRunner } from '@temporal-code-agent/core/agentRunner';
 import { createAgentRunner } from './openCodeRunner';
 import { runVerify } from './verify';
-import { changedFiles, lockFile, prepare, touch, withLock, writePatchFile } from './workspace';
+import { changedFiles, lockFile, prepare, touch, withLock, writePatchFile, type WrittenPatch } from './workspace';
 
 const DEFAULT_HEARTBEAT_MS = Number(process.env.HEARTBEAT_MS ?? 30_000);
 
@@ -32,21 +32,14 @@ export type SandboxActivitiesDeps = {
   lockFilePath?: (workspaceKey: string) => string;
 };
 
-async function uploadPatchFile(
-  patchUploadUrl: string,
-  runKey: string,
-  filePath: string,
-  expectedBytes: number,
-  expectedSha256: string,
-): Promise<PatchRef> {
-  const bytes = await readFile(filePath);
-  const response = await fetch(patchUploadUrl, {
+async function uploadPatchFile(input: RunAgentInput, patch: WrittenPatch): Promise<PatchRef> {
+  const response = await fetch(`${input.llmBaseUrl.replace(/\/v1\/?$/, '')}/patches`, {
     method: 'POST',
     headers: {
       'content-type': 'application/octet-stream',
-      authorization: `Bearer ${runKey}`,
+      authorization: `Bearer ${input.runKey}`,
     },
-    body: bytes,
+    body: await readFile(patch.filePath),
   });
   if (!response.ok) {
     throw new Error(
@@ -54,10 +47,17 @@ async function uploadPatchFile(
     );
   }
   const ref = (await response.json()) as PatchRef;
-  if (ref.bytes !== expectedBytes || ref.sha256 !== expectedSha256) {
+  if (ref.bytes !== patch.bytes || ref.sha256 !== patch.sha256) {
     throw new Error('uploaded patch metadata mismatch');
   }
   return ref;
+}
+
+/** Starts the periodic heartbeat and the immediate `queued` beat. Caller clears it in `finally`. */
+function startHeartbeat(context: ActivityContextLike, phase: string, everyMs: number) {
+  const timer = setInterval(() => context.heartbeat(phase), everyMs);
+  context.heartbeat('queued');
+  return () => clearInterval(timer);
 }
 
 function spawnQuiet(cmd: string, args: string[]) {
@@ -82,8 +82,7 @@ export function createSandboxActivities(deps: SandboxActivitiesDeps = {}) {
 
     async verifyWorkspace(input: VerifyInput): Promise<VerifyResult> {
       const context = getContext();
-      const heartbeat = setInterval(() => context.heartbeat('verifying'), heartbeatMs);
-      context.heartbeat('queued');
+      const stopHeartbeat = startHeartbeat(context, 'verifying', heartbeatMs);
       try {
         const result = await withLock(resolveLockFile(input.workspaceKey), () =>
           runVerify(input, { signal: context.cancellationSignal }),
@@ -93,7 +92,7 @@ export function createSandboxActivities(deps: SandboxActivitiesDeps = {}) {
         }
         return result;
       } finally {
-        clearInterval(heartbeat);
+        stopHeartbeat();
         await touch(dirname(input.path)).catch(() => {});
       }
     },
@@ -101,8 +100,7 @@ export function createSandboxActivities(deps: SandboxActivitiesDeps = {}) {
     async runAgent(input: RunAgentInput): Promise<AgentResult> {
       const writes = input.subagentType === 'coder';
       const context = getContext();
-      const heartbeat = setInterval(() => context.heartbeat('running'), heartbeatMs);
-      context.heartbeat('queued');
+      const stopHeartbeat = startHeartbeat(context, 'running', heartbeatMs);
 
       // Belt and braces for a read-only run: take write permission away from the files too.
       if (!writes) {
@@ -133,14 +131,7 @@ export function createSandboxActivities(deps: SandboxActivitiesDeps = {}) {
             return { summary, artifacts };
           }
           try {
-            const uploadUrl = `${input.llmBaseUrl.replace(/\/v1\/?$/, '')}/patches`;
-            const patchRef = await uploadPatchFile(
-              uploadUrl,
-              input.runKey,
-              written.filePath,
-              written.bytes,
-              written.sha256,
-            );
+            const patchRef = await uploadPatchFile(input, written);
             return { summary, artifacts, patchRef };
           } finally {
             await rm(written.filePath, { force: true }).catch(() => {});
@@ -150,21 +141,12 @@ export function createSandboxActivities(deps: SandboxActivitiesDeps = {}) {
         if (changed.length > 0) throw new Error(`a read-only run changed files: ${changed.slice(0, 5).join(', ')}`);
         return { summary, artifacts: [] };
       } finally {
-        clearInterval(heartbeat);
+        stopHeartbeat();
         await spawnQuiet('chmod', ['-R', 'u+w', input.path]);
         await touch(dirname(input.path)).catch(() => {});
       }
     },
-
-    async listTasks(workspaceKey: string): Promise<string[]> {
-      return readdir(join(process.env.WORKSPACE_ROOT ?? '/workspace', 'sessions', workspaceKey)).catch(() => []);
-    },
   };
 }
 
-const defaultActivities = createSandboxActivities();
-
-export const prepareWorkspace = defaultActivities.prepareWorkspace;
-export const verifyWorkspace = defaultActivities.verifyWorkspace;
-export const runAgent = defaultActivities.runAgent;
-export const listTasks = defaultActivities.listTasks;
+export const { prepareWorkspace, verifyWorkspace, runAgent } = createSandboxActivities();
