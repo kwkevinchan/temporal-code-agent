@@ -27,25 +27,18 @@ export type SandboxDiscoveryOptions = {
   namespace?: string;
   dnsHost?: string;
   dns?: DnsResolver;
-  maxShards?: number;
-  minProbe?: number;
-  emptyGap?: number;
-  pollerFreshnessMs?: number;
   now?: () => number;
 };
 
 function pollerTimestampMs(poller: PollerInfoLike): number | undefined {
   const secs = poller.lastAccessTime?.seconds;
-  if (secs === undefined || secs === null) return undefined;
+  if (secs == null) return undefined;
   if (typeof secs === 'number') return secs * 1000;
   if (typeof secs === 'string') {
     const parsed = Number(secs);
     return Number.isFinite(parsed) ? parsed * 1000 : undefined;
   }
-  if (typeof secs === 'object' && typeof secs.toNumber === 'function') {
-    return secs.toNumber() * 1000;
-  }
-  return undefined;
+  return typeof secs.toNumber === 'function' ? secs.toNumber() * 1000 : undefined;
 }
 
 function hasFreshPoller(
@@ -65,10 +58,7 @@ function hasFreshPoller(
 async function discoverViaTemporal(options: SandboxDiscoveryOptions): Promise<string[]> {
   if (!options.describeTaskQueue) return [];
   const namespace = options.namespace ?? process.env.TEMPORAL_NAMESPACE ?? 'default';
-  const maxShards = options.maxShards ?? (Number(process.env.SANDBOX_MAX_SHARDS) || DEFAULT_MAX_SHARDS);
-  const minProbe = options.minProbe ?? DEFAULT_MIN_PROBE;
-  const emptyGap = options.emptyGap ?? DEFAULT_EMPTY_GAP;
-  const freshnessMs = options.pollerFreshnessMs ?? DEFAULT_POLLER_FRESHNESS_MS;
+  const maxShards = Number(process.env.SANDBOX_MAX_SHARDS) || DEFAULT_MAX_SHARDS;
   const nowMs = (options.now ?? Date.now)();
 
   const alive: string[] = [];
@@ -81,12 +71,12 @@ async function discoverViaTemporal(options: SandboxDiscoveryOptions): Promise<st
       taskQueue: { name: queue },
       taskQueueType: TASK_QUEUE_TYPE_ACTIVITY,
     });
-    if (hasFreshPoller(res.pollers, nowMs, freshnessMs)) {
+    if (hasFreshPoller(res.pollers, nowMs, DEFAULT_POLLER_FRESHNESS_MS)) {
       alive.push(queue);
       consecutiveEmpty = 0;
     } else {
       consecutiveEmpty += 1;
-      if (shard + 1 >= minProbe && consecutiveEmpty >= emptyGap) {
+      if (shard + 1 >= DEFAULT_MIN_PROBE && consecutiveEmpty >= DEFAULT_EMPTY_GAP) {
         break;
       }
     }
@@ -146,8 +136,8 @@ export async function discoverLiveSandboxes(options: SandboxDiscoveryOptions = {
   if (fromDns.length > 0) return fromDns;
 
   const dnsHost = options.dnsHost ?? process.env.SANDBOX_DNS_HOST ?? 'sandbox';
-  const extra = temporalError ? ` (Temporal DescribeTaskQueue error: ${temporalError})` : '';
   throw new Error(
-    `No live sandbox workers found via Temporal DescribeTaskQueue or DNS "${dnsHost || '(disabled)'}"${extra}`,
+    `No live sandbox workers found via Temporal DescribeTaskQueue or DNS "${dnsHost || '(disabled)'}"` +
+      (temporalError ? ` (Temporal DescribeTaskQueue error: ${temporalError})` : ''),
   );
 }
