@@ -75,12 +75,7 @@ export class MemoryJtiStore implements JtiStore {
     const nowMs = this.now();
     await this.sweepExpired(nowMs);
     const existing = this.usedJtis.get(jti);
-    if (existing) {
-      if (runKey && existing.runKey === runKey) {
-        return true;
-      }
-      return false;
-    }
+    if (existing) return !!runKey && existing.runKey === runKey;
     this.usedJtis.set(jti, { expiresAtMs, runKey });
     return true;
   }

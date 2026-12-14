@@ -20,11 +20,18 @@ export type PostgresStoreOptions = {
   now?: () => number;
 };
 
-type ExpiringTable = 'orchestrator_run_keys' | 'orchestrator_patches' | 'orchestrator_used_jtis';
+/** Shared by the three stores: each owns one table with an `expires_at` column. */
+abstract class ExpiringTableStore {
+  constructor(
+    protected readonly pool: Pool,
+    private readonly table: string,
+    protected readonly now: () => number,
+  ) {}
 
-async function sweepExpiredRows(pool: Pool, table: ExpiringTable, nowMs: number): Promise<number> {
-  const result = await pool.query(`DELETE FROM ${table} WHERE expires_at <= $1`, [new Date(nowMs)]);
-  return result.rowCount ?? 0;
+  async sweepExpired(nowMs = this.now()): Promise<number> {
+    const result = await this.pool.query(`DELETE FROM ${this.table} WHERE expires_at <= $1`, [new Date(nowMs)]);
+    return result.rowCount ?? 0;
+  }
 }
 
 const SCHEMA_INIT_LOCK_ID = 724910823;
@@ -72,11 +79,10 @@ async function initSchema(pool: Pool): Promise<void> {
   }
 }
 
-export class PostgresRunKeyStore implements RunKeyStore {
-  constructor(
-    private readonly pool: Pool,
-    private readonly now: () => number = Date.now,
-  ) {}
+export class PostgresRunKeyStore extends ExpiringTableStore implements RunKeyStore {
+  constructor(pool: Pool, now: () => number = Date.now) {
+    super(pool, 'orchestrator_run_keys', now);
+  }
 
   async issue(runId: string, ttlMs: number, maxTokens: number): Promise<string> {
     const key = `rk-${randomBytes(24).toString('base64url')}`;
@@ -138,23 +144,15 @@ export class PostgresRunKeyStore implements RunKeyStore {
     const row = res.rows[0];
     return row && { used: row.used };
   }
-
-  sweepExpired(nowMs = this.now()): Promise<number> {
-    return sweepExpiredRows(this.pool, 'orchestrator_run_keys', nowMs);
-  }
 }
 
-export class PostgresPatchStore implements PatchStoreBackend {
+export class PostgresPatchStore extends ExpiringTableStore implements PatchStoreBackend {
   readonly maxBytes = configuredMaxPatchBytes();
   private readonly patchTtlMs: number;
-  private readonly now: () => number;
 
-  constructor(
-    private readonly pool: Pool,
-    options: { patchTtlMs?: number; now?: () => number } = {},
-  ) {
+  constructor(pool: Pool, options: { patchTtlMs?: number; now?: () => number } = {}) {
+    super(pool, 'orchestrator_patches', options.now ?? Date.now);
     this.patchTtlMs = options.patchTtlMs ?? DEFAULT_PATCH_TTL_MS;
-    this.now = options.now ?? Date.now;
   }
 
   async save(data: Buffer): Promise<PatchRef> {
@@ -188,22 +186,15 @@ export class PostgresPatchStore implements PatchStoreBackend {
     if (!isPatchId(id)) return;
     await this.pool.query(`DELETE FROM orchestrator_patches WHERE id = $1`, [id]);
   }
-
-  sweepExpired(nowMs = this.now()): Promise<number> {
-    return sweepExpiredRows(this.pool, 'orchestrator_patches', nowMs);
-  }
 }
 
-export class PostgresJtiStore implements JtiStore {
-  constructor(
-    private readonly pool: Pool,
-    private readonly now: () => number = Date.now,
-  ) {}
+export class PostgresJtiStore extends ExpiringTableStore implements JtiStore {
+  constructor(pool: Pool, now: () => number = Date.now) {
+    super(pool, 'orchestrator_used_jtis', now);
+  }
 
   async consume(jti: string, expiresAtMs: number, runKey: string): Promise<boolean> {
     const nowDate = new Date(this.now());
-    const expiresDate = new Date(expiresAtMs);
-
     // Atomically insert; if an expired entry with the same jti exists, replace it.
     const inserted = await this.pool.query(
       `INSERT INTO orchestrator_used_jtis (jti, run_key, expires_at)
@@ -213,11 +204,9 @@ export class PostgresJtiStore implements JtiStore {
              expires_at = EXCLUDED.expires_at
          WHERE orchestrator_used_jtis.expires_at <= $4
        RETURNING run_key`,
-      [jti, runKey, expiresDate, nowDate],
+      [jti, runKey, new Date(expiresAtMs), nowDate],
     );
-    if (inserted.rows.length > 0) {
-      return true;
-    }
+    if (inserted.rows.length > 0) return true;
 
     // Already present and unexpired: allow idempotent retry only for the same non-empty runKey.
     if (!runKey) return false;
@@ -226,10 +215,6 @@ export class PostgresJtiStore implements JtiStore {
       [jti, nowDate],
     );
     return existing.rows.length > 0 && existing.rows[0].run_key === runKey;
-  }
-
-  sweepExpired(nowMs = this.now()): Promise<number> {
-    return sweepExpiredRows(this.pool, 'orchestrator_used_jtis', nowMs);
   }
 }
 
