@@ -4,7 +4,6 @@ import { orchestratorActivities } from './orchestrator/activities';
 import { bundle } from './orchestrator/git';
 import {
   createGrantVerifierFromEnv,
-  type GrantVerifier,
   type GrantVerifierFromEnvOptions,
 } from './orchestrator/grant';
 import { LlmProxy } from './orchestrator/proxy';
@@ -14,8 +13,7 @@ export type StartOrchestratorOptions = {
   env?: NodeJS.ProcessEnv;
   /** Absolute path to the compiled Temporal workflows module. */
   workflowsPath?: string;
-  /** Optional custom GrantVerifier or lazy adapter loader. */
-  grantVerifier?: GrantVerifier;
+  /** Lazy loader for the GrantVerifier adapter when ASYNC_TASK_GRANT_SECRET is set. */
   loadGrantVerifier?: GrantVerifierFromEnvOptions['loadVerifier'];
 };
 
@@ -48,7 +46,6 @@ export async function startOrchestrator(options: StartOrchestratorOptions = {}):
   });
   const grantVerifier = await createGrantVerifierFromEnv(env, {
     jtiStore: stores.jtis,
-    verifier: options.grantVerifier,
     loadVerifier: options.loadGrantVerifier,
   });
   const port = await proxy.listen(Number(env.PROXY_PORT ?? 8080));

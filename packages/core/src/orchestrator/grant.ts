@@ -114,31 +114,26 @@ export function createDefaultGrantVerifier(
 export type GrantVerifierFromEnvOptions = {
   now?: () => Date;
   jtiStore?: JtiStore;
-  /** Optional custom GrantVerifier to wrap with replay protection. */
-  verifier?: GrantVerifier;
   /** Optional async loader invoked when ASYNC_TASK_GRANT_SECRET is set. */
   loadVerifier?: (env: NodeJS.ProcessEnv, options: { now?: () => Date }) => Promise<GrantVerifier>;
 };
 
 /**
  * Builds the orchestrator `GrantVerifier` from environment variables.
- * Core has zero dependency on any grant adapter package; callers pass a
- * custom `verifier` or `loadVerifier` (for example from a grant adapter
- * package) when `ASYNC_TASK_GRANT_SECRET` is configured.
+ * Core has zero dependency on any grant adapter package; callers pass
+ * `loadVerifier` (for example from a grant adapter package) when
+ * `ASYNC_TASK_GRANT_SECRET` is configured.
  */
 export async function createGrantVerifierFromEnv(
   env: NodeJS.ProcessEnv = process.env,
   options: GrantVerifierFromEnvOptions = {},
 ): Promise<GrantVerifier> {
   const allowWithoutGrant = env.ALLOW_UNVERIFIED_RUNS === 'true';
-
-  if (options.verifier) {
-    return withReplayProtection(options.verifier, {
-      allowWithoutGrant,
-      now: options.now,
-      jtiStore: options.jtiStore,
-    });
-  }
+  const replay = {
+    allowWithoutGrant,
+    now: options.now,
+    jtiStore: options.jtiStore,
+  };
 
   const secret = env.ASYNC_TASK_GRANT_SECRET;
   if (!secret) {
@@ -153,9 +148,5 @@ export async function createGrantVerifierFromEnv(
   }
 
   const adapter = await options.loadVerifier(env, { now: options.now });
-  return withReplayProtection(adapter, {
-    allowWithoutGrant,
-    now: options.now,
-    jtiStore: options.jtiStore,
-  });
+  return withReplayProtection(adapter, replay);
 }
