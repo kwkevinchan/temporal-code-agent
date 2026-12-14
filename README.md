@@ -128,7 +128,7 @@ The gateway is off unless `MCP_UPSTREAMS_FILE` (a path, what the chart mounts) o
 ```json
 {
   "limits": { "maxCallsPerRun": 30, "maxResponseBytes": 16384, "maxRunBytes": 262144, "timeoutMs": 10000 },
-  "access": { "default": "all", "byAction": { "temporal:start-workflow": ["docs"] }, "automatic": [] },
+  "access": { "default": "all", "byAction": { "temporal:start-workflow": ["docs"] }, "unverified": [] },
   "upstreams": [
     {
       "name": "docs",
@@ -144,20 +144,20 @@ The gateway is off unless `MCP_UPSTREAMS_FILE` (a path, what the chart mounts) o
 
 `name` matches `^[a-z0-9][a-z0-9-]{0,31}$` so the `__` separator stays unambiguous. `tools` is the allowlist. `limits` on an upstream override the document defaults, which override the built-in defaults (30 calls per run, 16 KiB per response, 256 KiB per run, 10 s per call). Unknown fields fail startup. A static `tokenEnv` must already be set in the environment; the chart fills it from `mcp.staticTokens`. `auth.type` `none` sends no `Authorization` header.
 
-`token-exchange` (`audience`, optional `scope`) is parsed so access rules can name it, but it is not implemented yet: startup logs a warning, its tools are not listed, and a call returns `uses auth type token-exchange, which is not supported yet`. The auth provider interface takes the run id, initiator and trigger so that flow can be added without a new endpoint.
+`token-exchange` (`audience`, optional `scope`) is parsed so access rules can name it, but it is not implemented yet: startup logs a warning and its tools are not listed. A call from an `automatic` run (every run today, see below) gets the automatic-run error; a `user` or `model` run would get `uses auth type token-exchange, which is not supported yet`. The auth provider interface takes the run id, initiator and trigger so that flow can be added without a new endpoint.
 
 ### Which upstreams a run may call
 
 This comes from orchestrator config, not from the grant. Grant claims are a fixed set of strings in the grant library; adding a claim would need a new release of that library, so the grant is unchanged.
 
-Each run has a trigger:
+Two separate things decide what a run may do:
 
-- `model`: a verified grant (ai-chat dispatched it after the session owner confirmed). The initiator is the grant's `requestedBy`.
-- `automatic`: everything else (`ALLOW_UNVERIFIED_RUNS` without a grant, CI or review triggers). There is no initiator: `aiChat.requestedBy` on the input is caller-supplied and is never used as the initiator without a verified grant.
+- **Whether the grant was verified** decides the initiator and the access list. With a verified grant the initiator is its `requestedBy` and the run gets `access.byAction[<grant action>]` when present, otherwise `access.default` (a list of upstream names or `"all"`). The grant verifier only accepts grants for its configured action (`temporal:start-workflow`), so that is the action every verified run has. Without a verified grant (`ALLOW_UNVERIFIED_RUNS`, CI or review triggers) there is no initiator: `aiChat.requestedBy` on the input is caller-supplied and is never used as the initiator. Those runs get `access.unverified`, which defaults to none and may only name upstreams whose auth does not act as a user (`static`, `none`); naming a `token-exchange` upstream there fails startup.
+- **The trigger** (`user`, `model` or `automatic`) decides whether auth that acts as the user may be used. `user` and `model` will come only from the encrypted ticket's protected header, which a later change adds; a run without a ticket is always `automatic`. So today every run is `automatic`, and a call to a `token-exchange` upstream returns `This run was triggered automatically and has no user identity, so upstream "<name>" cannot be used.` and is logged as `denied`. `resolveTrigger` in `mcp/runContext.ts` is the one place the trigger is computed.
 
-`model` runs get `access.byAction[<grant action>]` when present, otherwise `access.default` (a list of upstream names or `"all"`). The grant verifier only accepts grants for its configured action (`temporal:start-workflow`), so that is the action every verified run has. `automatic` runs get `access.automatic`, which defaults to none and may only name upstreams whose auth does not act as a user (`static`, `none`); naming a `token-exchange` upstream there fails startup. A call from an automatic run to a `token-exchange` upstream returns `This run was triggered automatically and has no user identity, so upstream "<name>" cannot be used.` and is logged as `denied`. A name that is not a configured upstream fails startup. Omitted `access` means `model` runs get every upstream and `automatic` runs get none.
+A name that is not a configured upstream fails startup. Omitted `access` means verified runs get every upstream and unverified runs get none.
 
-The gateway reads run-level context only through `RunContextSource.get(runId) -> { initiator, verified, trigger, upstreams }`. For now it is backed by an interim table, `orchestrator_mcp_runs` (initiator, verified, upstream list, expiry; the trigger is derived from `verified`), written once per run by `issueRunKey` (`ON CONFLICT DO NOTHING`), so a later run-key reissue does not change it. It will be replaced by the shared run table planned with the human-wait work; only the `RunContextSource` implementation changes. Nothing about MCP is stored on the run key. `issueRunKey` adds `mcpUrl` to the activity result only when the run has an upstream the gateway can serve. The context rides on the existing `issueRunKey` call (extra activity arguments do not affect replay; a new activity would).
+The gateway reads run-level context only through `RunContextSource.get(runId) -> { initiator, verified, trigger, upstreams }`. For now it is backed by an interim table, `orchestrator_mcp_runs` (initiator, verified, upstream list, expiry; the trigger comes from `resolveTrigger`), written once per run by `issueRunKey` (`ON CONFLICT DO NOTHING`), so a later run-key reissue does not change it. It will be replaced by the shared run table planned with the human-wait work; only the `RunContextSource` implementation changes. Nothing about MCP is stored on the run key. `issueRunKey` adds `mcpUrl` to the activity result only when the run has an upstream the gateway can serve. The context rides on the existing `issueRunKey` call (extra activity arguments do not affect replay; a new activity would).
 
 ### Limits and the call log
 
@@ -176,6 +176,8 @@ Write tools are not listed and are not forwarded. A tool is a write when it is n
 ### Chart
 
 `mcp.enabled` defaults to false. When true, `mcp.config` is rendered into a ConfigMap mounted at `/etc/mcp/upstreams.json`, `MCP_UPSTREAMS_FILE` is set, `mcp.publicUrl` becomes `MCP_PUBLIC_URL` when non-empty, and each `mcp.staticTokens` entry is an env var from an existing Secret. `charts/temporal-code-agent/ci/mcp-gateway-values.yaml` is an example render, not a default. A sample that points at a Backstage MCP actions server lives in `examples/backstage/mcp-gateway.md`.
+
+Backstage as an upstream: Backstage's `externalAccess` (jwks) treats a token exchanged from Keycloak as an external service principal, not as a user. Backstage results therefore cannot be filtered per user, whichever auth type the upstream uses; how to handle that follows the decision on ai-workflow-lab#461. The gateway itself is not affected.
 
 ## Development
 

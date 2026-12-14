@@ -2,7 +2,9 @@
 
 This is a sample, not a default. The orchestrator does not ship an upstream. Nothing here is rendered by the Helm chart unless you copy it into `mcp.config` and set `mcp.enabled`.
 
-The sandbox only receives a run key. It calls the orchestrator at `/mcp`. The orchestrator calls the upstream with whatever `auth` you configure (`static` or `none`). `token-exchange` is not accepted yet.
+The sandbox only receives a run key. It calls the orchestrator at `/mcp`. The orchestrator calls the upstream with whatever `auth` you configure (`static` or `none`). `token-exchange` is parsed but not served yet.
+
+> **Identity caveat.** Backstage's `externalAccess` (jwks) treats a token exchanged from Keycloak as an external service principal, not as a user. Backstage cannot filter these results per user (whether the upstream uses a static token or, later, `token-exchange`): every run sees what that service principal may see. How to handle this follows the decision on ai-workflow-lab#461. The gateway itself is not affected.
 
 ## App config
 
@@ -39,7 +41,7 @@ http://backstage.example.com/api/mcp-actions/v1/code-agent
 {
   "access": {
     "default": ["catalog"],
-    "automatic": []
+    "unverified": []
   },
   "upstreams": [
     {
@@ -63,7 +65,7 @@ mcp:
   config:
     access:
       default: [catalog]
-      automatic: []
+      unverified: []
     upstreams:
       - name: catalog
         url: http://backstage.example.com/api/mcp-actions/v1/code-agent
@@ -73,4 +75,4 @@ mcp:
           tokenEnv: MCP_TOKEN_CATALOG
 ```
 
-Runs started from ai-chat with a verified grant (trigger `model`) may call `catalog`. Automatic runs (no verified grant) get no upstreams; a `static` or `none` upstream can be added to `access.automatic` if those runs should use it. `access.byAction` can narrow or widen the list for the grant action.
+Runs with a verified grant (ai-chat dispatch) may call `catalog`. Runs without one get no upstreams; a `static` or `none` upstream can be added to `access.unverified` if those runs should use it. `access.byAction` can narrow or widen the list for the grant action.

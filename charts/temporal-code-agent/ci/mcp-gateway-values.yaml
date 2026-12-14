@@ -29,7 +29,7 @@ mcp:
       default: [docs, notes]
       byAction:
         temporal:start-workflow: [docs]
-      automatic: [notes]
+      unverified: [notes]
     upstreams:
       - name: docs
         url: https://mcp.example.com/mcp

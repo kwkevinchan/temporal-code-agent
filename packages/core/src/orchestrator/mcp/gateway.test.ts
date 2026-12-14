@@ -318,7 +318,7 @@ test('run key reaches /mcp, tool names are prefixed, and upstream text is wrappe
   const env = { MCP_TOKEN_DOCS: TOKEN };
   const stack = await startStack({
     env,
-    access: { default: ['docs', 'notes', 'down'], automatic: ['notes'] },
+    access: { default: ['docs', 'notes', 'down'], unverified: ['notes'] },
     upstreams: [
       up('docs', docs.url, ['search', 'edit', 'wipe'], {
         writeTools: ['publish'],
@@ -419,7 +419,7 @@ test('expired, revoked and unknown keys are rejected; a disabled gateway is 404'
   const stack = await startStack({
     now: () => clock,
     upstreams: [up('docs', docs.url, ['search'])],
-    access: { default: ['docs'], automatic: [] },
+    access: { default: ['docs'], unverified: [] },
   });
   const disabled = new LlmProxy({
     upstreamBaseUrl: 'http://127.0.0.1:9/v1',
@@ -516,7 +516,7 @@ test('a run only sees its access list, and write tools are refused', async () =>
     tools: [{ name: 'read', inputSchema: { type: 'object' } }],
   });
   const stack = await startStack({
-    access: { default: ['docs', 'notes'], automatic: ['notes'] },
+    access: { default: ['docs', 'notes'], unverified: ['notes'] },
     upstreams: [
       up('docs', docs.url, ['search', 'edit', 'wipe'], { writeTools: ['publish'] }),
       up('notes', notes.url, ['read']),
@@ -577,7 +577,7 @@ test('call and byte limits return a tool error and the run keeps going', async (
   const shared = await startUpstream({ tools: [{ name: 'search', inputSchema: { type: 'object' } }] });
   const notes = await startUpstream({ tools: [{ name: 'read', inputSchema: { type: 'object' } }] });
   const stack = await startStack({
-    access: { default: ['calls', 'bytes', 'notes'], automatic: [] },
+    access: { default: ['calls', 'bytes', 'notes'], unverified: [] },
     upstreams: [
       up('calls', shared.url, ['search'], { limits: { maxCallsPerRun: 1 } }),
       up('bytes', shared.url, ['search'], { limits: { maxRunBytes: 1 } }),
@@ -625,7 +625,7 @@ test('an oversized response, a timeout, and an upstream error stay inside the ru
         auth: { type: 'static', tokenEnv: 'MCP_TOKEN_WIDE' },
       }),
     ],
-    access: { default: ['wide'], automatic: [] },
+    access: { default: ['wide'], unverified: [] },
   });
   try {
     const key = (await issue(stack.acts, 'run-wide', true)).key;
@@ -674,7 +674,7 @@ test('logged params redact the run key and counters survive a reissued key', asy
   const env = { MCP_TOKEN_DOCS: TOKEN };
   const stack = await startStack({
     env,
-    access: { default: ['docs'], automatic: [] },
+    access: { default: ['docs'], unverified: [] },
     upstreams: [up('docs', docs.url, ['search'], { auth: { type: 'static', tokenEnv: 'MCP_TOKEN_DOCS' } })],
   });
   try {
@@ -730,14 +730,14 @@ test('logged params redact the run key and counters survive a reissued key', asy
 
 test('issueRunKey returns mcpUrl only when the stored upstream list is non-empty', async () => {
   const stack = await startStack({
-    access: { default: ['docs'], automatic: ['notes'] },
+    access: { default: ['docs'], unverified: ['notes'] },
     upstreams: [
       up('docs', 'http://127.0.0.1/mcp', ['search']),
       up('notes', 'http://127.0.0.1/mcp', ['read']),
     ],
   });
   const closed = await startStack({
-    access: { default: ['docs'], automatic: [] },
+    access: { default: ['docs'], unverified: [] },
     upstreams: [up('docs', 'http://127.0.0.1/mcp', ['search'])],
   });
   try {
@@ -771,11 +771,11 @@ test('issueRunKey returns mcpUrl only when the stored upstream list is non-empty
 });
 
 
-test('automatic runs have no initiator and cannot use upstreams whose auth needs a user', async () => {
+test('runs without a ticket are automatic: no token-exchange upstream, and no initiator without a verified grant', async () => {
   const notes = await startUpstream({ tools: [{ name: 'read', inputSchema: { type: 'object' } }] });
   const people = await startUpstream({ tools: [{ name: 'lookup', inputSchema: { type: 'object' } }] });
   const stack = await startStack({
-    access: { default: 'all', automatic: ['notes'] },
+    access: { default: 'all', unverified: ['notes'] },
     upstreams: [
       up('notes', notes.url, ['read']),
       up('people', people.url, ['lookup'], { auth: { type: 'token-exchange', audience: 'people-api' } }),
@@ -800,12 +800,14 @@ test('automatic runs have no initiator and cannot use upstreams whose auth needs
       ['notes', 'success', null],
     ]);
 
-    const model = await issue(stack.acts, 'run-model', true, 'user:default/alice');
-    const listed = await post(stack.port, model.key, rpc('tools/list'));
+    // A verified grant sets the initiator and the access list, but without a ticket the run is still automatic.
+    const verified = await issue(stack.acts, 'run-verified', true, 'user:default/alice');
+    const listed = await post(stack.port, verified.key, rpc('tools/list'));
     assert.deepEqual(listed.json?.result?.tools?.map(tool => tool.name), ['notes__read']);
-    const viaModel = await post(stack.port, model.key, rpc('tools/call', { name: 'people__lookup', arguments: {} }));
-    assert.match(toolText(viaModel.json), /uses auth type token-exchange, which is not supported yet/);
-    assert.equal((await stack.stores.mcpCalls.listByRun('run-model'))[0].initiator, 'user:default/alice');
+    const viaVerified = await post(stack.port, verified.key, rpc('tools/call', { name: 'people__lookup', arguments: {} }));
+    assert.match(toolText(viaVerified.json), /triggered automatically and has no user identity, so upstream "people" cannot be used/);
+    const verifiedRow = (await stack.stores.mcpCalls.listByRun('run-verified'))[0];
+    assert.deepEqual([verifiedRow.outcome, verifiedRow.initiator], ['denied', 'user:default/alice']);
     assert.equal(callsOf(people.hits, 'tools/call').length, 0);
     assert.equal(callsOf(people.hits, 'tools/list').length, 0);
   } finally {

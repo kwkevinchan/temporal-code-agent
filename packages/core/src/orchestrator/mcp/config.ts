@@ -26,16 +26,19 @@ export type McpUpstreamConfig = {
  * config, not from the grant: grant claims are a fixed set of strings in the
  * grant library, and adding one would need a new release of that library.
  *
- * - Verified runs (trigger `model`): `byAction[<grant action>]` when present,
- *   else `default`. The grant verifier only accepts grants for its configured
- *   action (`DEFAULT_GRANT_ACTION`), so that is the action of every verified run.
- * - Automatic runs (no verified grant): `automatic`, which defaults to none and
- *   may only name upstreams whose auth does not act as a user (`static`, `none`).
+ * - Runs with a verified grant: `byAction[<grant action>]` when present, else
+ *   `default`. The grant verifier only accepts grants for its configured action
+ *   (`DEFAULT_GRANT_ACTION`), so that is the action of every verified run.
+ * - Runs without a verified grant: `unverified`, which defaults to none and may
+ *   only name upstreams whose auth does not act as a user (`static`, `none`).
+ *
+ * The run trigger (see runContext.ts) is separate and only decides whether
+ * user-identity auth such as `token-exchange` may be used.
  */
 export type McpAccessConfig = {
   default: string[] | 'all';
   byAction?: Record<string, string[] | 'all'>;
-  automatic: string[];
+  unverified: string[];
 };
 
 export type McpGatewayConfig = {
@@ -204,17 +207,17 @@ export function parseMcpGatewayConfig(value: unknown, env: NodeJS.ProcessEnv = p
     .map(upstream => TOKEN_EXCHANGE_WARNING(upstream.name));
   let access: McpAccessConfig;
   if (root.access === undefined) {
-    access = { default: 'all', automatic: [] };
+    access = { default: 'all', unverified: [] };
   } else {
     const obj = asObject(root.access, 'access');
-    rejectUnknown(obj, ['default', 'byAction', 'automatic'], 'access');
+    rejectUnknown(obj, ['default', 'byAction', 'unverified'], 'access');
     if (obj.default === undefined) fail('access.default is required');
     const defaults = parseAccessList(obj.default, 'access.default', names);
-    const automatic = obj.automatic === undefined ? [] : parseNameList(obj.automatic, 'access.automatic', names);
-    for (const name of automatic) {
+    const unverified = obj.unverified === undefined ? [] : parseNameList(obj.unverified, 'access.unverified', names);
+    for (const name of unverified) {
       const upstream = upstreams.find(item => item.name === name)!;
       if (authNeedsUser(upstream.auth)) {
-        fail(`access.automatic names "${name}", whose auth type ${upstream.auth.type} needs a user identity that automatic runs do not have`);
+        fail(`access.unverified names "${name}", whose auth type ${upstream.auth.type} needs a user identity that runs without a verified grant do not have`);
       }
     }
     let byAction: McpAccessConfig['byAction'];
@@ -226,7 +229,7 @@ export function parseMcpGatewayConfig(value: unknown, env: NodeJS.ProcessEnv = p
         byAction[action] = parseAccessList(list, `access.byAction.${action}`, names);
       }
     }
-    access = { default: defaults, automatic, ...(byAction ? { byAction } : {}) };
+    access = { default: defaults, unverified, ...(byAction ? { byAction } : {}) };
   }
 
   return { config: { upstreams, access, limits }, warnings };
@@ -266,7 +269,7 @@ export function resolveRunUpstreams(
   verified: boolean,
   action: string = DEFAULT_GRANT_ACTION,
 ): string[] {
-  if (!verified) return [...config.access.automatic];
+  if (!verified) return [...config.access.unverified];
   const list = config.access.byAction?.[action] ?? config.access.default;
   return list === 'all' ? config.upstreams.map(upstream => upstream.name) : [...list];
 }

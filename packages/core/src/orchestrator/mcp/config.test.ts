@@ -17,7 +17,7 @@ test('gateway config is strict and access lists must name real upstreams', () =>
     upstreams: [docs, { name: 'notes', url: 'https://notes.example/mcp', tools: ['read.item'], auth: { type: 'none' } }],
     access: {
       default: ['docs'],
-      automatic: [],
+      unverified: [],
       byAction: { 'temporal:start-workflow': ['notes'] },
     },
   });
@@ -50,7 +50,7 @@ test('gateway config is strict and access lists must name real upstreams', () =>
     /without "__"/,
   );
   assert.throws(
-    () => parseMcpGatewayConfig({ upstreams: [docs], access: { default: ['missing'], automatic: [] } }),
+    () => parseMcpGatewayConfig({ upstreams: [docs], access: { default: ['missing'], unverified: [] } }),
     /not a configured upstream/,
   );
   assert.throws(
@@ -83,8 +83,8 @@ test('static tokens are required at startup; token-exchange is parsed but not se
   );
   // Automatic runs have no user identity, so they can never be given a token-exchange upstream.
   assert.throws(
-    () => parseMcpGatewayConfig({ upstreams: [docs, exchange], access: { default: 'all', automatic: ['people'] } }),
-    /access.automatic names "people", whose auth type token-exchange needs a user identity/,
+    () => parseMcpGatewayConfig({ upstreams: [docs, exchange], access: { default: 'all', unverified: ['people'] } }),
+    /access.unverified names "people", whose auth type token-exchange needs a user identity/,
   );
   assert.throws(
     () => parseMcpGatewayConfig({ upstreams: [{ ...docs, auth: { type: 'other' } }] }),
