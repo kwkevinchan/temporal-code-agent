@@ -13,6 +13,7 @@ import {
   type GitHost,
   type GitRemoteCredential,
 } from './gitHost';
+import { truncateHeadTail } from '../truncate';
 
 const run = promisify(execFile);
 const DEFAULT_DIR = process.env.ORCHESTRATOR_DIR ?? '/tmp/orchestrator';
@@ -57,13 +58,11 @@ async function execGit(
     return await pending;
   } catch (error) {
     const err = error as Error & { stderr?: string | Buffer; stdout?: string | Buffer };
-    const rawMsg = [
-      err.message,
-      err.stderr ? String(err.stderr) : '',
-    ]
-      .filter(Boolean)
-      .join('\n');
-    throw new Error(redactSecrets(rawMsg, cred?.redactTokens));
+    const stderr = err.stderr ? String(err.stderr) : '';
+    // execFile's "Command failed" message already ends with stderr; append it only when it is missing.
+    const rawMsg = stderr && !err.message.includes(stderr) ? `${err.message}\n${stderr}` : err.message;
+    // Redact before truncating so a token cut in half by truncation can never leak.
+    throw new Error(truncateHeadTail(redactSecrets(rawMsg, cred?.redactTokens), 2000));
   }
 }
 
