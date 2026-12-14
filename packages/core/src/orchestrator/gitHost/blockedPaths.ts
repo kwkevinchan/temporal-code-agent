@@ -2,11 +2,7 @@ export const GITHUB_BLOCKED_PATHS: readonly string[] = ['.github/workflows/**'];
 
 export const GITLAB_BLOCKED_PATHS: readonly string[] = ['.gitlab-ci.yml', '.gitlab/**'];
 
-export const SSH_BLOCKED_PATHS: readonly string[] = [
-  '.github/workflows/**',
-  '.gitlab-ci.yml',
-  '.gitlab/**',
-];
+export const SSH_BLOCKED_PATHS: readonly string[] = [...GITHUB_BLOCKED_PATHS, ...GITLAB_BLOCKED_PATHS];
 
 function normalizePath(p: string): string {
   return p.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
@@ -54,12 +50,6 @@ function globToRegExp(pattern: string): RegExp {
   }
   re += '$';
   return new RegExp(re);
-}
-
-export function matchGlob(pattern: string, filePath: string): boolean {
-  const trimmed = pattern.trim();
-  if (!trimmed) return false;
-  return globToRegExp(trimmed).test(normalizePath(filePath));
 }
 
 export function parseExtraBlockedPaths(raw: string | undefined): string[] {

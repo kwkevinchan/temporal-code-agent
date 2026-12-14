@@ -21,7 +21,7 @@ const BRANCH = /^[A-Za-z0-9_][A-Za-z0-9._/-]{0,99}$/;
 
 /** Repos the orchestrator may read and push with its own credential (env: GIT_ALLOWED_REPOS, comma list). */
 export function allowedRepos(): string[] {
-  return (process.env.GIT_ALLOWED_REPOS ?? '').split(',').map(s => s.trim()).filter(Boolean);
+  return parseExtraBlockedPaths(process.env.GIT_ALLOWED_REPOS);
 }
 export const isAllowed = (repo: string) => allowedRepos().includes(repo);
 
