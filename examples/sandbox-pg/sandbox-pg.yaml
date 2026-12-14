@@ -1,5 +1,6 @@
 # Optional example: disposable Postgres for repositories whose verify/tests require a database.
-# NOT included in the default deployment and completely isolated from any orchestrator database.
+# NOT included in the Helm chart and completely isolated from any orchestrator database.
+# Install it in the same namespace as the chart release (here: code-agent).
 #
 # Apply when needed:
 #   kubectl apply -f examples/sandbox-pg/sandbox-pg.yaml
@@ -100,7 +101,8 @@ spec:
     - from:
         - podSelector:
             matchLabels:
-              app: sandbox
+              app.kubernetes.io/name: temporal-code-agent
+              app.kubernetes.io/component: sandbox
       ports:
         - protocol: TCP
           port: 5432
@@ -115,7 +117,8 @@ metadata:
 spec:
   podSelector:
     matchLabels:
-      app: sandbox
+      app.kubernetes.io/name: temporal-code-agent
+      app.kubernetes.io/component: sandbox
   policyTypes: [Egress]
   egress:
     - to:

@@ -15,9 +15,8 @@ services:
     ports: ['127.0.0.1:8233:8233']
 
   orchestrator:
-    build: ..
+    build: { context: .., target: orchestrator }
     environment:
-      WORKER_ROLE: orchestrator
       TEMPORAL_ADDRESS: temporal:7233
       # Required LLM upstream settings (no vendor defaults; startup fails if any is unset).
       LLM_BASE_URL: ${LLM_BASE_URL:-}
@@ -35,9 +34,8 @@ services:
 
   # No keys. Its only way to a model is the orchestrator proxy with a per-run key.
   sandbox:
-    build: ..
+    build: { context: .., target: sandbox }
     environment:
-      WORKER_ROLE: sandbox
       HEARTBEAT_MS: ${HEARTBEAT_MS:-30000}
       TEMPORAL_ADDRESS: temporal:7233
     volumes: ['workspace:/workspace']

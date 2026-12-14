@@ -1,0 +1,159 @@
+{{- include "tca.validate" . -}}
+{{- $sel := dict "root" . "component" "orchestrator" -}}
+{{- $git := .Values.git -}}
+# Holds the LLM key and git credentials. Never shares them with the sandbox.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "tca.orchestrator" . }}
+  labels:
+    {{- include "tca.labels" . | nindent 4 }}
+    app.kubernetes.io/component: orchestrator
+spec:
+  replicas: {{ .Values.orchestrator.replicas }}
+  selector:
+    matchLabels:
+      {{- include "tca.selector" $sel | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "tca.selector" $sel | nindent 8 }}
+      {{- if not .Values.llm.existingSecret }}
+      annotations:
+        checksum/llm: {{ include (print $.Template.BasePath "/llm-secret.yaml") . | sha256sum }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "tca.orchestrator" . }}
+      {{- include "tca.podSecurity" . | nindent 6 }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: orchestrator
+          image: {{ include "tca.image" $sel }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- include "tca.containerSecurity" . | nindent 10 }}
+          {{- if eq $git.host "ssh" }}
+          # ssh wants a private key that only its owner can read: copy it out of the Secret mount.
+          command: [sh, -c, 'cp /run/git-ssh/id /tmp/id && chmod 600 /tmp/id && exec node entrypoint.mjs']
+          {{- end }}
+          env:
+            - { name: WORKER_ROLE, value: orchestrator }
+            - { name: HOME, value: /tmp }
+            - { name: TEMPORAL_ADDRESS, value: {{ .Values.temporal.address | quote }} }
+            - { name: TEMPORAL_NAMESPACE, value: {{ .Values.temporal.namespace | quote }} }
+            - name: LLM_PUBLIC_URL
+              value: {{ printf "http://%s:8080/v1" (include "tca.orchestrator" .) | quote }}
+            - name: SANDBOX_DNS_HOST
+              value: {{ include "tca.sandbox" . | quote }}
+            {{- range $key := list "LLM_BASE_URL" "LLM_API_KEY" "LLM_MODEL" }}
+            - name: {{ $key }}
+              valueFrom: { secretKeyRef: { name: {{ include "tca.llmSecret" $ }}, key: {{ $key }} } }
+            {{- end }}
+            - { name: GIT_ALLOWED_REPOS, value: {{ join "," $git.allowedRepos | quote }} }
+            {{- with $git.blockedPaths }}
+            - { name: GIT_BLOCKED_PATHS, value: {{ join "," . | quote }} }
+            {{- end }}
+            {{- if eq $git.host "ssh" }}
+            - { name: GIT_SSH_KEY_FILE, value: /tmp/id }
+            {{- else if eq $git.host "github" }}
+            - { name: GIT_HOST, value: github }
+            - { name: GITHUB_APP_ID, value: {{ $git.github.appId | quote }} }
+            - { name: GITHUB_APP_PRIVATE_KEY_FILE, value: /run/git-host/{{ $git.github.key }} }
+            {{- with $git.github.apiUrl }}
+            - { name: GITHUB_API_URL, value: {{ . | quote }} }
+            {{- end }}
+            {{- with $git.github.webUrl }}
+            - { name: GITHUB_WEB_URL, value: {{ . | quote }} }
+            {{- end }}
+            {{- else }}
+            - { name: GIT_HOST, value: gitlab }
+            - { name: GITLAB_TOKEN_FILE, value: /run/git-host/{{ $git.gitlab.key }} }
+            {{- with $git.gitlab.baseUrl }}
+            - { name: GITLAB_BASE_URL, value: {{ . | quote }} }
+            {{- end }}
+            {{- end }}
+            {{- if eq .Values.store.type "postgres" }}
+            - { name: ORCHESTRATOR_STORE, value: postgres }
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.store.postgres.existingSecret }}
+                  key: {{ .Values.store.postgres.key }}
+            {{- end }}
+            {{- with .Values.grant.existingSecret }}
+            - name: ASYNC_TASK_GRANT_SECRET
+              valueFrom: { secretKeyRef: { name: {{ . }}, key: ASYNC_TASK_GRANT_SECRET } }
+            - name: ASYNC_TASK_GRANT_AUDIENCE
+              valueFrom: { secretKeyRef: { name: {{ . }}, key: ASYNC_TASK_GRANT_AUDIENCE, optional: true } }
+            {{- end }}
+            - { name: ALLOW_UNVERIFIED_RUNS, value: {{ .Values.grant.allowUnverifiedRuns | toString | quote }} }
+            {{- with .Values.orchestrator.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - { name: proxy, containerPort: 8080 }
+          {{- with .Values.orchestrator.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+            {{- if eq $git.host "ssh" }}
+            - { name: git-ssh, mountPath: /run/git-ssh, readOnly: true }
+            {{- else }}
+            - { name: git-host, mountPath: /run/git-host, readOnly: true }
+            {{- end }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        {{- if eq $git.host "ssh" }}
+        - name: git-ssh
+          secret:
+            secretName: {{ $git.ssh.existingSecret }}
+            items: [{ key: {{ $git.ssh.key }}, path: id }]
+            defaultMode: 0444
+        {{- else }}
+        - name: git-host
+          secret:
+            secretName: {{ (index $git $git.host).existingSecret }}
+            # Readable by the pod's fsGroup (1000) only.
+            defaultMode: 0440
+        {{- end }}
+      {{- with .Values.orchestrator.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.orchestrator.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.orchestrator.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+---
+# The sandbox reaches the model only through this proxy, with a per-run key.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "tca.orchestrator" . }}
+  labels:
+    {{- include "tca.labels" . | nindent 4 }}
+    app.kubernetes.io/component: orchestrator
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "tca.selector" $sel | nindent 4 }}
+  ports:
+    - { name: proxy, port: 8080, targetPort: proxy }
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "tca.orchestrator" . }}
+  labels:
+    {{- include "tca.labels" . | nindent 4 }}
+    app.kubernetes.io/component: orchestrator
+automountServiceAccountToken: false

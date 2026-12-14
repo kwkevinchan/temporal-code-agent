@@ -101,7 +101,8 @@ async function discoverViaDns(options: SandboxDiscoveryOptions): Promise<string[
     try {
       const names = await dns.reverse(ip);
       for (const name of names) {
-        const match = /^sandbox-(\d+)\./.exec(name);
+        // Pod names are `sandbox-N` or, from the Helm chart, `<release>-sandbox-N`.
+        const match = /(?:^|-)sandbox-(\d+)\./.exec(name);
         if (match) shardIndices.add(Number(match[1]));
       }
     } catch {

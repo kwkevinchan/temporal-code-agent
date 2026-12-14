@@ -1,0 +1,93 @@
+# Images. An empty tag means the chart's appVersion.
+image:
+  orchestrator:
+    repository: ghcr.io/kwkevinchan/temporal-code-agent/orchestrator
+    tag: ''
+  sandbox:
+    repository: ghcr.io/kwkevinchan/temporal-code-agent/sandbox
+    tag: ''
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# Temporal is not part of this chart. Sandbox task queues are named agent-sandbox-N,
+# so install one release per Temporal namespace.
+temporal:
+  address: '' # required, e.g. temporal-frontend.temporal:7233
+  namespace: default
+
+# Upstream model (OpenAI-compatible API). Only the orchestrator gets these.
+llm:
+  # Existing Secret with keys LLM_BASE_URL, LLM_API_KEY and LLM_MODEL.
+  existingSecret: ''
+  # Used only when existingSecret is empty; the chart then creates the Secret.
+  baseUrl: ''
+  apiKey: ''
+  model: ''
+
+git:
+  # ssh (no PR/MR, returns a compare URL), github (GitHub App) or gitlab (project/group access token).
+  host: ssh
+  # Repositories the orchestrator may read and push, as owner/name.
+  allowedRepos: []
+  # Extra blocked path globs on top of the built-in CI paths.
+  blockedPaths: []
+  ssh:
+    existingSecret: '' # Secret holding the private key
+    key: id
+  github:
+    appId: ''
+    existingSecret: '' # Secret holding the App private key (PEM)
+    key: private-key.pem
+    apiUrl: '' # GitHub Enterprise API URL; empty means https://api.github.com
+    webUrl: '' # GitHub Enterprise web URL; empty means https://github.com
+  gitlab:
+    baseUrl: '' # self-managed GitLab URL; empty means https://gitlab.com
+    existingSecret: '' # Secret holding the access token
+    key: token
+
+# Orchestrator state (run keys, patches, used grant ids).
+store:
+  type: memory # memory (single replica, lost on restart) or postgres
+  postgres:
+    existingSecret: '' # Secret with the connection string
+    key: DATABASE_URL
+
+# Backstage AI Chat grants. Without a secret, runs start only if allowUnverifiedRuns is true.
+grant:
+  existingSecret: '' # Secret with ASYNC_TASK_GRANT_SECRET (and optionally ASYNC_TASK_GRANT_AUDIENCE)
+  allowUnverifiedRuns: false
+
+orchestrator:
+  # More than one replica needs store.type=postgres.
+  replicas: 1
+  resources: {}
+  extraEnv: []
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+sandbox:
+  replicas: 1
+  resources:
+    requests: { cpu: '1', memory: 1Gi }
+  persistence:
+    size: 10Gi
+    storageClass: '' # empty means the cluster default
+  extraEnv: []
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+networkPolicy:
+  # Sandbox may reach DNS, Temporal, the orchestrator proxy and HTTPS outside private ranges.
+  enabled: true
+  # Peers that serve Temporal for the sandbox egress rule. The default allows the port in any namespace.
+  temporalPeers:
+    - namespaceSelector: {}
+  temporalPort: 7233
+  httpsExcept: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16]
+
+# Cluster-wide policy that rejects LoadBalancer/NodePort Services and externalIPs.
+# Needs cluster admin and Kubernetes 1.30+.
+admissionPolicy:
+  enabled: false

@@ -1,8 +1,11 @@
-# Nothing in this cluster may be exposed: reach it with kubectl port-forward.
+{{- if .Values.admissionPolicy.enabled }}
+# Cluster-wide: nothing may be exposed; reach the cluster with kubectl port-forward.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
-  name: no-public-services
+  name: {{ include "tca.fullname" . }}-no-public-services
+  labels:
+    {{- include "tca.labels" . | nindent 4 }}
 spec:
   failurePolicy: Fail
   matchConstraints:
@@ -20,11 +23,14 @@ spec:
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
 metadata:
-  name: no-public-services
+  name: {{ include "tca.fullname" . }}-no-public-services
+  labels:
+    {{- include "tca.labels" . | nindent 4 }}
 spec:
-  policyName: no-public-services
+  policyName: {{ include "tca.fullname" . }}-no-public-services
   validationActions: [Deny]
   matchResources:
     namespaceSelector:
       matchExpressions:
         - { key: kubernetes.io/metadata.name, operator: NotIn, values: [kube-system] }
+{{- end }}

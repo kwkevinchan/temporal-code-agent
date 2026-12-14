@@ -1,0 +1,35 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- $np := .Values.networkPolicy }}
+# The sandbox may reach DNS, Temporal, the orchestrator proxy, and HTTPS on the internet
+# (package sources), but not the cluster or private networks, nor the metadata server.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "tca.sandbox" . }}-egress
+  labels:
+    {{- include "tca.labels" . | nindent 4 }}
+    app.kubernetes.io/component: sandbox
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "tca.selector" (dict "root" . "component" "sandbox") | nindent 6 }}
+  policyTypes: [Egress, Ingress]
+  ingress: []
+  egress:
+    # Any destination on port 53: a DNS pod selector does not match under every CNI.
+    - ports: [{ protocol: UDP, port: 53 }, { protocol: TCP, port: 53 }]
+    - to:
+        {{- toYaml $np.temporalPeers | nindent 8 }}
+      ports: [{ protocol: TCP, port: {{ $np.temporalPort }} }]
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "tca.selector" (dict "root" . "component" "orchestrator") | nindent 14 }}
+      ports: [{ protocol: TCP, port: 8080 }]
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              {{- toYaml $np.httpsExcept | nindent 14 }}
+      ports: [{ protocol: TCP, port: 443 }]
+{{- end }}

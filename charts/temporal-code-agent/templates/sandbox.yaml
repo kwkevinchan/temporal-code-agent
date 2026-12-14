@@ -1,0 +1,101 @@
+{{- $sel := dict "root" . "component" "sandbox" -}}
+# Headless Service: stable pod DNS for the StatefulSet and the orchestrator's DNS fallback discovery.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "tca.sandbox" . }}
+  labels:
+    {{- include "tca.labels" . | nindent 4 }}
+    app.kubernetes.io/component: sandbox
+spec:
+  clusterIP: None
+  selector:
+    {{- include "tca.selector" $sel | nindent 4 }}
+---
+# No keys and no service account token. Each pod serves the task queue agent-sandbox-<pod index>.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "tca.sandbox" . }}
+  labels:
+    {{- include "tca.labels" . | nindent 4 }}
+    app.kubernetes.io/component: sandbox
+spec:
+  serviceName: {{ include "tca.sandbox" . }}
+  replicas: {{ .Values.sandbox.replicas }}
+  selector:
+    matchLabels:
+      {{- include "tca.selector" $sel | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "tca.selector" $sel | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "tca.sandbox" . }}
+      {{- include "tca.podSecurity" . | nindent 6 }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: sandbox
+          image: {{ include "tca.image" $sel }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- include "tca.containerSecurity" . | nindent 10 }}
+          env:
+            - { name: WORKER_ROLE, value: sandbox }
+            - { name: HOME, value: /tmp }
+            - { name: XDG_CONFIG_HOME, value: /tmp/.config }
+            - { name: XDG_DATA_HOME, value: /tmp/.local/share }
+            - { name: XDG_CACHE_HOME, value: /tmp/.cache }
+            - { name: TEMPORAL_ADDRESS, value: {{ .Values.temporal.address | quote }} }
+            - { name: TEMPORAL_NAMESPACE, value: {{ .Values.temporal.namespace | quote }} }
+            - name: SANDBOX_SHARD
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.labels['apps.kubernetes.io/pod-index']
+            {{- with .Values.sandbox.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with .Values.sandbox.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - { name: workspace, mountPath: /workspace }
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - name: tmp
+          emptyDir: {}
+      {{- with .Values.sandbox.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.sandbox.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.sandbox.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+  volumeClaimTemplates:
+    - metadata:
+        name: workspace
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- with .Values.sandbox.persistence.storageClass }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.sandbox.persistence.size }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "tca.sandbox" . }}
+  labels:
+    {{- include "tca.labels" . | nindent 4 }}
+    app.kubernetes.io/component: sandbox
+automountServiceAccountToken: false

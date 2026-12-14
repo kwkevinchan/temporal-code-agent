@@ -1,0 +1,11 @@
+apiVersion: v2
+name: temporal-code-agent
+description: Background coding agent on Temporal - an orchestrator that holds keys and sandboxes that run the agent.
+type: application
+# Release builds set both from the git tag (`helm package --version --app-version`).
+version: 0.0.0
+appVersion: 0.0.0
+kubeVersion: '>=1.28.0-0'
+home: https://github.com/kwkevinchan/temporal-code-agent
+sources:
+  - https://github.com/kwkevinchan/temporal-code-agent
