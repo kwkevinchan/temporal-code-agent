@@ -1,9 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { GITLAB_BLOCKED_PATHS } from './blockedPaths';
-import { redactSecrets } from './redact';
+import { branchUrlsFor, isRepoPath, openChangeIdempotent, tokenRemoteCredential } from './common';
 import type { BranchUrls, GitHost, GitRemoteCredential, OpenChangeInput, OpenChangeResult } from './types';
-
-const SEGMENT_RE = /^[A-Za-z0-9_.-]+$/;
 
 export type GitLabHostOptions = {
   baseUrl?: string;
@@ -38,17 +36,11 @@ export class GitLabHost implements GitHost {
   }
 
   validateRepo(repo: string): boolean {
-    const parts = repo.split('/');
-    if (parts.length < 2) return false;
-    return parts.every(p => p !== '.' && p !== '..' && SEGMENT_RE.test(p));
+    return isRepoPath(repo);
   }
 
   branchUrls(repo: string, baseBranch: string, branch: string): BranchUrls {
-    const base = `${this.baseUrl}/${repo}`;
-    return {
-      branchUrl: `${base}/-/tree/${branch}`,
-      compareUrl: `${base}/-/compare/${encodeURIComponent(baseBranch)}...${encodeURIComponent(branch)}`,
-    };
+    return branchUrlsFor(this.baseUrl, repo, baseBranch, branch, 'gitlab');
   }
 
   private async loadToken(): Promise<string> {
@@ -61,89 +53,10 @@ export class GitLabHost implements GitHost {
   }
 
   async getRemoteCredential(repo: string): Promise<GitRemoteCredential> {
-    const token = await this.loadToken();
-    const parsed = new URL(this.baseUrl);
-    const hostPath = `${parsed.host}${parsed.pathname.replace(/\/+$/, '')}`;
-    const encoded = encodeURIComponent(token);
-    return {
-      url: `${parsed.protocol}//oauth2:${encoded}@${hostPath}/${repo}.git`,
-      cleanUrl: `${this.baseUrl}/${repo}.git`,
-      redactTokens: [token, encoded],
-    };
-  }
-
-  private handleAuthError(status: number, body: string, token: string, action: string): never {
-    if (status === 401 || status === 403) {
-      throw new Error(
-        `GitLab ${action} failed (HTTP ${status}): access token expired, revoked, or lacks required scopes (write_repository, api)`,
-      );
-    }
-    throw new Error(
-      `GitLab ${action} failed (HTTP ${status}): ${redactSecrets(body, [token]).slice(0, 200)}`,
-    );
-  }
-
-  private async findOpenMr(
-    repo: string,
-    headBranch: string,
-    baseBranch: string,
-    token: string,
-  ): Promise<OpenChangeResult | undefined> {
-    const projectId = encodeURIComponent(repo);
-    const params = new URLSearchParams({
-      state: 'opened',
-      source_branch: headBranch,
-      target_branch: baseBranch,
-    });
-    const res = await this.fetchImpl(
-      `${this.baseUrl}/api/v4/projects/${projectId}/merge_requests?${params}`,
-      {
-        headers: { 'PRIVATE-TOKEN': token },
-      },
-    );
-    if (!res.ok) {
-      this.handleAuthError(res.status, await res.text().catch(() => ''), token, 'list MRs');
-    }
-    const mrs = (await res.json()) as Array<{ web_url?: string; iid?: number }>;
-    if (mrs.length > 0 && mrs[0].web_url) {
-      return { changeUrl: mrs[0].web_url, changeNumber: mrs[0].iid };
-    }
-    return undefined;
+    return tokenRemoteCredential(this.baseUrl, repo, 'oauth2', await this.loadToken());
   }
 
   async openChange(input: OpenChangeInput): Promise<OpenChangeResult> {
-    const token = await this.loadToken();
-    const existing = await this.findOpenMr(input.repo, input.headBranch, input.baseBranch, token);
-    if (existing) return existing;
-
-    const projectId = encodeURIComponent(input.repo);
-    const res = await this.fetchImpl(
-      `${this.baseUrl}/api/v4/projects/${projectId}/merge_requests`,
-      {
-        method: 'POST',
-        headers: {
-          'PRIVATE-TOKEN': token,
-          'content-type': 'application/json',
-        },
-        body: JSON.stringify({
-          source_branch: input.headBranch,
-          target_branch: input.baseBranch,
-          title: input.title.slice(0, 200),
-          description: input.body ?? '',
-        }),
-      },
-    );
-    if (res.status === 409) {
-      const raceExisting = await this.findOpenMr(input.repo, input.headBranch, input.baseBranch, token);
-      if (raceExisting) return raceExisting;
-    }
-    if (!res.ok) {
-      this.handleAuthError(res.status, await res.text().catch(() => ''), token, 'create MR');
-    }
-    const created = (await res.json()) as { web_url?: string; iid?: number };
-    return {
-      changeUrl: created.web_url,
-      changeNumber: created.iid,
-    };
+    return openChangeIdempotent('gitlab', this.fetchImpl, this.baseUrl, await this.loadToken(), input);
   }
 }

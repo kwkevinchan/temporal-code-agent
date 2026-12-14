@@ -19,26 +19,18 @@ export function truncateHeadTail(
 
   // Converge on the exact omitted count including the marker's own length.
   let omitted = chars.length - maxChars + Array.from(markerFor(chars.length)).length;
-  for (let i = 0; i < 4; i++) {
-    const markerLen = Array.from(markerFor(omitted)).length;
-    const keep = maxChars - markerLen;
-    if (keep <= 0) {
-      return chars.slice(-maxChars).join('');
-    }
+  let keep = maxChars - Array.from(markerFor(omitted)).length;
+  for (let i = 0; i < 4 && keep > 0; i++) {
     const nextOmitted = chars.length - keep;
     if (nextOmitted === omitted) break;
     omitted = nextOmitted;
+    keep = maxChars - Array.from(markerFor(omitted)).length;
   }
+  if (keep <= 0) return chars.slice(-maxChars).join('');
 
-  const marker = markerFor(omitted);
-  const markerLen = Array.from(marker).length;
-  const keep = maxChars - markerLen;
-  if (keep <= 0) {
-    return chars.slice(-maxChars).join('');
-  }
   const headLen = Math.floor(keep * headRatio);
   const tailLen = keep - headLen;
   const head = headLen > 0 ? chars.slice(0, headLen).join('') : '';
   const tail = tailLen > 0 ? chars.slice(chars.length - tailLen).join('') : '';
-  return `${head}${marker}${tail}`;
+  return `${head}${markerFor(omitted)}${tail}`;
 }

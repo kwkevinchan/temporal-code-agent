@@ -10,6 +10,7 @@ import { ApplicationFailure } from '@temporalio/activity';
 import { pushPatch } from './git';
 import {
   createGitHostFromEnv,
+  findBlockedPaths,
   GitHubHost,
   GitLabHost,
   redactSecrets,
@@ -494,6 +495,84 @@ test('pushPatch is idempotent on retry for identical tree and rejects different 
     else process.env.GIT_ALLOWED_REPOS = prevAllowed;
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('openChange recovers from a GitHub 422 or GitLab 409 race and redacts tokens on other errors', async () => {
+  const ghToken = 'ghs_race_secret';
+  let ghListCalls = 0;
+  const ghFetch: typeof fetch = async (input, init) => {
+    const url = String(input);
+    const method = init?.method ?? 'GET';
+    if (url.endsWith('/installation')) return new Response(JSON.stringify({ id: 1 }), { status: 200 });
+    if (url.endsWith('/access_tokens')) {
+      return new Response(JSON.stringify({ token: ghToken, expires_at: '2099-01-01T00:00:00.000Z' }), { status: 201 });
+    }
+    if (url.includes('/pulls?') && method === 'GET') {
+      ghListCalls += 1;
+      const prs = ghListCalls === 1 ? [] : [{ html_url: 'https://github.com/octo/demo/pull/3', number: 3 }];
+      return new Response(JSON.stringify(prs), { status: 200 });
+    }
+    if (url.endsWith('/pulls') && method === 'POST') {
+      return new Response(`already exists ${ghToken}`, { status: 422 });
+    }
+    throw new Error(`unexpected fetch: ${method} ${url}`);
+  };
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const github = new GitHubHost({
+    appId: '1',
+    privateKeyPem: privateKey.export({ type: 'pkcs1', format: 'pem' }).toString(),
+    fetchImpl: ghFetch,
+  });
+  const raced = await github.openChange({
+    repo: 'octo/demo', baseBranch: 'main', headBranch: 'code-agent/r', title: 't',
+  });
+  assert.deepEqual(raced, { changeUrl: 'https://github.com/octo/demo/pull/3', changeNumber: 3 });
+  assert.equal(ghListCalls, 2);
+
+  const glToken = 'glpat-race-secret';
+  let glListCalls = 0;
+  const glFetch: typeof fetch = async (input, init) => {
+    const url = String(input);
+    const method = init?.method ?? 'GET';
+    if (method === 'GET') {
+      glListCalls += 1;
+      const mrs = glListCalls === 1 ? [] : [{ web_url: 'https://gitlab.example.com/g/p/-/merge_requests/4', iid: 4 }];
+      return new Response(JSON.stringify(mrs), { status: 200 });
+    }
+    return new Response(`conflict ${glToken}`, { status: 409 });
+  };
+  const gitlab = new GitLabHost({ baseUrl: 'https://gitlab.example.com', token: glToken, fetchImpl: glFetch });
+  const mr = await gitlab.openChange({ repo: 'g/p', baseBranch: 'main', headBranch: 'code-agent/r', title: 't' });
+  assert.deepEqual(mr, { changeUrl: 'https://gitlab.example.com/g/p/-/merge_requests/4', changeNumber: 4 });
+  assert.equal(glListCalls, 2);
+
+  const leaking: typeof fetch = async () => new Response(`nope ${glToken}`, { status: 500 });
+  const failing = new GitLabHost({ token: glToken, fetchImpl: leaking });
+  await assert.rejects(
+    failing.openChange({ repo: 'g/p', baseBranch: 'main', headBranch: 'code-agent/x', title: 't' }),
+    (err: unknown) => {
+      const msg = (err as Error).message;
+      assert.match(msg, /HTTP 500/);
+      assert.ok(!msg.includes(glToken));
+      return true;
+    },
+  );
+});
+
+test('workflow dotfiles stay blocked and owner/repo checks reject traversal', () => {
+  assert.deepEqual(
+    findBlockedPaths(['.github/workflows/.x.yml'], ['.github/workflows/**']),
+    ['.github/workflows/.x.yml'],
+  );
+  const github = new GitHubHost({
+    appId: '1',
+    privateKeyPem: 'unused',
+    fetchImpl: async () => new Response('[]', { status: 200 }),
+  });
+  assert.equal(github.validateRepo('octo/demo'), true);
+  assert.equal(github.validateRepo('octo/demo/extra'), false);
+  assert.equal(github.validateRepo('octo/../demo'), false);
+  assert.equal(new SshGitHost().validateRepo('octo/demo'), true);
 });
 
 test('LlmProxy /bundle endpoint parses multi-level GitLab group repo paths and encoded branches', async () => {
