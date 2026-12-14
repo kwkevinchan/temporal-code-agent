@@ -1,6 +1,6 @@
 ---
 name: code-agent
-description: 把讀程式、寫程式、修錯的工作派給後台的程式 Agent（researcher / coder / fixer）。使用者要求改 repo、調查程式碼、修 CI 或測試時使用。
+description: 把讀程式、寫程式的工作派給後台的程式 Agent（researcher / coder）。使用者要求改 repo、調查程式碼、修 CI 或測試時使用。
 ---
 
 # 派工給程式 Agent
@@ -9,7 +9,6 @@ description: 把讀程式、寫程式、修錯的工作派給後台的程式 Age
 
 - `researcher`：只要答案，不改程式。例：「這個 API 在哪裡實作」「為什麼會這樣」。
 - `coder`：新增功能或照規格改程式，產出 PR。
-- `fixer`：已有明確的錯誤（失敗的測試、CI、stack trace），要修好並開 PR。
 
 一句話能直接回答的問題不要派工。
 

@@ -30,3 +30,13 @@ test('missing fields are rejected', () => {
   assert.throws(() => readInput([{ ...body, repo: '' }]), /repo/);
   assert.throws(() => readInput([]), /first argument/);
 });
+
+test('rejects subagentType other than researcher or coder', () => {
+  for (const subagentType of ['fixer', 'reviewer']) {
+    assert.throws(
+      () => readInput([{ ...body, subagentType }]),
+      /subagentType must be "researcher" or "coder"/,
+      subagentType,
+    );
+  }
+});
