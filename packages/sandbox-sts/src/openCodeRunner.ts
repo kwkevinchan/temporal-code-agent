@@ -25,10 +25,11 @@ const TOOL_RULES = {
   websearch: 'deny',
   external_directory: 'deny',
   task: 'deny',
-  // OpenCode names MCP tools `<server>_<tool>`. Hyphens in the server name stay.
-  // Both roles may call the gateway; the gateway still blocks write tools.
-  'code-agent_*': 'allow',
 } as const;
+
+// Added only when the run has the MCP gateway. OpenCode names MCP tools `<server>_<tool>`;
+// hyphens in the server name stay. Both roles may call the gateway; the gateway still blocks write tools.
+const MCP_TOOL_RULES = { 'code-agent_*': 'allow' } as const;
 
 export type OpenCodeConfig = {
   $schema: string;
@@ -65,7 +66,11 @@ export function buildOpenCodeConfig(input: Pick<AgentRunInput, 'role' | 'llmBase
     autoupdate: false,
     share: 'disabled',
     model: 'orchestrator/model',
-    permission: writes ? { ...TOOL_RULES, edit: 'allow', bash: 'allow' } : { ...TOOL_RULES },
+    permission: {
+      ...TOOL_RULES,
+      ...(input.mcpUrl ? MCP_TOOL_RULES : {}),
+      ...(writes ? { edit: 'allow', bash: 'allow' } : {}),
+    },
     provider: {
       orchestrator: {
         npm: '@ai-sdk/openai-compatible',

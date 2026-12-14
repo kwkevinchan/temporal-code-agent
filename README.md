@@ -177,7 +177,21 @@ Write tools are not listed and are not forwarded. A tool is a write when it is n
 
 `mcp.enabled` defaults to false. When true, `mcp.config` is rendered into a ConfigMap mounted at `/etc/mcp/upstreams.json`, `MCP_UPSTREAMS_FILE` is set, `mcp.publicUrl` becomes `MCP_PUBLIC_URL` when non-empty, and each `mcp.staticTokens` entry is an env var from an existing Secret. `charts/temporal-code-agent/ci/mcp-gateway-values.yaml` is an example render, not a default. A sample that points at a Backstage MCP actions server lives in `examples/backstage/mcp-gateway.md`.
 
-Backstage as an upstream: Backstage's `externalAccess` (jwks) treats a token exchanged from Keycloak as an external service principal, not as a user. Backstage results therefore cannot be filtered per user, whichever auth type the upstream uses; how to handle that follows the decision on ai-workflow-lab#461. The gateway itself is not affected.
+Backstage as an upstream: Backstage's `externalAccess` (jwks) treats a token exchanged from Keycloak as an external service principal, not as a user. Backstage results therefore cannot be filtered per user, whichever auth type the upstream uses; how to handle that is still open. The gateway itself is not affected.
+
+### Token exchange (off by default)
+
+Token exchange is behind the master switch `TOKEN_EXCHANGE_ENABLED` (default `false`; Helm `tokenExchange.enabled`). **The exchange itself, token refresh and the two-stage exchange arrive in a later change.** Until then, turning the switch on only lets a config name `token-exchange` upstreams: startup warns, their tools are not listed, and calls return an error.
+
+With the switch off, only `static` and `none` upstreams are accepted. A config that contains a `token-exchange` upstream fails startup with an error that says to set `TOKEN_EXCHANGE_ENABLED=true` first.
+
+To turn it on later, these steps apply to the orchestrator:
+
+1. On the Keycloak client, enable **Standard token exchange**, and set **Allow refresh token in Standard Token Exchange** (Advanced tab) to **Same session**.
+2. ai-chat and the orchestrator use the same Keycloak client, because only the client that received a refresh token can refresh it. Put that client's secret in an existing Secret and point `tokenExchange.existingSecret` at it (rendered as `TOKEN_EXCHANGE_CLIENT_SECRET`).
+3. For Backstage upstreams, install the Backstage keycloak-bearer provider module, with its audience limited to the client the token is exchanged for.
+4. Set each `token-exchange` upstream's `audience`. A Backstage upstream that needs a second exchange, from the run's Keycloak token to a Backstage user token, sets `"twoStageExchange": true`.
+5. Set `TOKEN_EXCHANGE_ENABLED=true`, or `tokenExchange.enabled: true` in the chart. ai-chat has its own switch on its side.
 
 ## Development
 

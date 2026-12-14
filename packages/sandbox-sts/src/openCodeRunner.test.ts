@@ -5,7 +5,7 @@ import { buildOpenCodeConfig } from './openCodeRunner';
 const runKey = 'rk-test-key-value';
 const base = { llmBaseUrl: 'http://orchestrator:8080/v1', runKey };
 
-test('OpenCode config omits mcp when mcpUrl is absent and still allows gateway tools', () => {
+test('OpenCode config omits mcp and the gateway tool rule when mcpUrl is absent', () => {
   const researcher = buildOpenCodeConfig({ ...base, role: 'researcher' });
   const coder = buildOpenCodeConfig({ ...base, role: 'coder' });
   assert.equal(researcher.mcp, undefined);
@@ -15,7 +15,7 @@ test('OpenCode config omits mcp when mcpUrl is absent and still allows gateway t
   assert.equal(coder.permission.edit, 'allow');
   assert.equal(coder.permission.bash, 'allow');
   for (const config of [researcher, coder]) {
-    assert.equal(config.permission['code-agent_*'], 'allow');
+    assert.equal('code-agent_*' in config.permission, false);
     assert.equal(config.permission.webfetch, 'deny');
     assert.equal(config.provider.orchestrator.options.apiKey, '{env:LLM_RUN_KEY}');
     assert.equal(JSON.stringify(config).includes(runKey), false);

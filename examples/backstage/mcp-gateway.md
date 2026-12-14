@@ -4,7 +4,9 @@ This is a sample, not a default. The orchestrator does not ship an upstream. Not
 
 The sandbox only receives a run key. It calls the orchestrator at `/mcp`. The orchestrator calls the upstream with whatever `auth` you configure (`static` or `none`). `token-exchange` is parsed but not served yet.
 
-> **Identity caveat.** Backstage's `externalAccess` (jwks) treats a token exchanged from Keycloak as an external service principal, not as a user. Backstage cannot filter these results per user (whether the upstream uses a static token or, later, `token-exchange`): every run sees what that service principal may see. How to handle this follows the decision on ai-workflow-lab#461. The gateway itself is not affected.
+> **Identity caveat.** Backstage's `externalAccess` (jwks) treats a token exchanged from Keycloak as an external service principal, not as a user. Backstage cannot filter these results per user (whether the upstream uses a static token or, later, `token-exchange`): every run sees what that service principal may see. How to handle this is still open. The gateway itself is not affected.
+
+When token exchange is enabled later, a Backstage upstream can use `auth: { type: token-exchange, audience: ..., twoStageExchange: true }`. `twoStageExchange` marks an upstream that needs a second exchange, from the run's Keycloak token to a Backstage user token. It is only parsed and validated for now; the second exchange is not implemented yet, and token exchange is off by default (`TOKEN_EXCHANGE_ENABLED`).
 
 ## App config
 
