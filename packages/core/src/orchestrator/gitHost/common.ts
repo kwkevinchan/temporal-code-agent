@@ -117,3 +117,37 @@ export async function openChangeIdempotent(
   if (!created.ok) await apiError(created, [token], createAction, !github);
   return changeFrom((await created.json()) as Record<string, unknown>, urlKey, numberKey);
 }
+
+/**
+ * Looks up an open PR (GitHub) or MR (GitLab) for `headBranch` without creating one.
+ * Returns `{}` when none is open.
+ */
+export async function findOpenChange(
+  kind: 'github' | 'gitlab',
+  fetchImpl: typeof fetch,
+  apiBase: string,
+  token: string,
+  repo: string,
+  headBranch: string,
+): Promise<OpenChangeResult> {
+  const github = kind === 'github';
+  const project = encodeURIComponent(repo);
+  const query = new URLSearchParams(
+    github
+      ? { state: 'open', head: `${repo.split('/')[0]}:${headBranch}` }
+      : { state: 'opened', source_branch: headBranch },
+  );
+  const root = github
+    ? `${apiBase}/repos/${repo}/pulls`
+    : `${apiBase}/api/v4/projects/${project}/merge_requests`;
+  const headers = github ? githubApiHeaders(token) : { 'PRIVATE-TOKEN': token };
+  const urlKey = github ? 'html_url' : 'web_url';
+  const numberKey = github ? 'number' : 'iid';
+  const listAction = github ? 'GitHub list PRs failed' : 'GitLab list MRs failed';
+  const res = await fetchImpl(`${root}?${query}`, { headers });
+  if (!res.ok) await apiError(res, [token], listAction, !github);
+  const items = (await res.json()) as Array<Record<string, unknown>>;
+  const first = items[0];
+  if (!first || typeof first[urlKey] !== 'string' || !first[urlKey]) return {};
+  return changeFrom(first, urlKey, numberKey);
+}

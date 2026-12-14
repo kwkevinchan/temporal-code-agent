@@ -1,6 +1,7 @@
 import { strict as assert } from 'node:assert';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { createServer } from 'node:http';
 import { mkdtempSync } from 'node:fs';
 import { mkdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -23,10 +24,12 @@ test('input that could escape the workspace or inject options is refused', async
     { taskId: '../x' },
     { repo: 'owner' }, { repo: '../x' }, { repo: 'a/b/c' }, { repo: 'a/..' }, { repo: 'a/b;rm' },
     { baseBranch: '--upload-pack=x' }, { baseBranch: 'a..b' }, { baseBranch: '' }, { baseBranch: 'a b' },
+    { checkoutBranch: 'a..b' }, { checkoutBranch: '--upload-pack=x' }, { checkoutBranch: 'a b' },
   ]) {
     assert.throws(() => check({ ...good, ...bad }), Error, JSON.stringify(bad));
   }
   assert.equal(check({ ...good, baseBranch: 'release/1.2-x' }).name, 'name');
+  assert.equal(check({ ...good, checkoutBranch: 'code-agent/ws-1' }).name, 'name');
 });
 
 test('only workspaces idle for 24 hours are collected', async () => {
@@ -81,5 +84,54 @@ test('writePatchFile streams >2 MB patches with sha256 and enforces maxBytes', a
   } finally {
     await rm(repoDir, { recursive: true, force: true });
     await rm(patchPath, { force: true });
+  }
+});
+
+test('prepare checks out checkoutBranch from a private-repo bundle instead of baseBranch', async () => {
+  const { prepare } = await import('./workspace');
+  const seedDir = mkdtempSync(join(tmpdir(), 'ws-prepare-seed-'));
+  const bundlePath = join(seedDir, 'repo.bundle');
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'test',
+    GIT_AUTHOR_EMAIL: 'test@example.com',
+    GIT_COMMITTER_NAME: 'test',
+    GIT_COMMITTER_EMAIL: 'test@example.com',
+  };
+  try {
+    await run('git', ['init', '-b', 'main'], { cwd: seedDir, env: gitEnv });
+    await writeFile(join(seedDir, 'README.md'), 'base\n');
+    await run('git', ['add', '-A'], { cwd: seedDir, env: gitEnv });
+    await run('git', ['commit', '-m', 'on main'], { cwd: seedDir, env: gitEnv });
+    await run('git', ['checkout', '-b', 'code-agent/ws-1'], { cwd: seedDir, env: gitEnv });
+    await writeFile(join(seedDir, 'README.md'), 'on-target-branch\n');
+    await run('git', ['add', '-A'], { cwd: seedDir, env: gitEnv });
+    await run('git', ['commit', '-m', 'on target'], { cwd: seedDir, env: gitEnv });
+    await run('git', ['bundle', 'create', bundlePath, 'code-agent/ws-1'], { cwd: seedDir, env: gitEnv });
+
+    const bundleBytes = await readFile(bundlePath);
+    const server = createServer((_req, res) => {
+      res.writeHead(200);
+      res.end(bundleBytes);
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as { port: number };
+    try {
+      const prepared = await prepare({
+        ...good,
+        taskId: 'checkoutbr01',
+        checkoutBranch: 'code-agent/ws-1',
+        bundleUrl: `http://127.0.0.1:${port}/bundle`,
+        runKey: 'rk',
+      });
+      const headFile = await readFile(join(prepared.path, 'README.md'), 'utf8');
+      assert.equal(headFile, 'on-target-branch\n');
+      const subject = (await run('git', ['log', '-1', '--format=%s'], { cwd: prepared.path })).stdout.trim();
+      assert.equal(subject, 'on target');
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close(err => (err ? reject(err) : resolve())));
+    }
+  } finally {
+    await rm(seedDir, { recursive: true, force: true });
   }
 });

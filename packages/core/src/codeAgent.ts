@@ -1,5 +1,6 @@
 import { ApplicationFailure } from '@temporalio/workflow';
 import {
+  DEFAULT_MAX_REVISIONS,
   DEFAULT_MAX_VERIFY_ATTEMPTS,
   type AgentResult,
   type VerifyResult,
@@ -24,11 +25,25 @@ type Artifact = { name: string; description?: string };
 
 export type CodeAgentWorkflowDeps = {
   orchestrator: Pick<OrchestratorActivities, 'verifyGrant' | 'issueRunKey' | 'sourceFor' | 'revokeRunKey'>;
-  git: Pick<OrchestratorActivities, 'pushAndOpenPR'>;
+  git: Pick<OrchestratorActivities, 'pushAndOpenPR' | 'countAgentRevisions'>;
   sandboxProvider: SandboxProvider;
   workflowInfo: () => { workflowId: string; runId: string };
   nonCancellable: <T>(fn: () => Promise<T>) => Promise<T>;
 };
+
+/**
+ * Ends the run with a conclusion when a human is needed.
+ */
+async function concludeNeedsHuman(
+  outcome: { reason: string; summary: string; artifacts?: Artifact[]; usedTokens?: number },
+): Promise<CodeAgentResult> {
+  return {
+    summary: outcome.summary,
+    artifacts: outcome.artifacts ?? [],
+    usedTokens: outcome.usedTokens ?? 0,
+    reason: outcome.reason,
+  };
+}
 
 function formatVerifyArtifact(round: number, maxAttempts: number, verify: VerifyResult): Artifact {
   if (verify.skipped) {
@@ -88,6 +103,20 @@ export async function runCodeAgentWorkflow(
 
   const coder = input.subagentType === 'coder';
   const maxAttempts = input.maxVerifyAttempts ?? DEFAULT_MAX_VERIFY_ATTEMPTS;
+  const maxRevisions = input.maxRevisions ?? DEFAULT_MAX_REVISIONS;
+  if (coder && input.targetBranch) {
+    const revisionCount = await deps.git.countAgentRevisions({
+      repo: input.repo,
+      baseBranch: input.baseBranch,
+      targetBranch: input.targetBranch,
+    });
+    if (revisionCount >= maxRevisions) {
+      return concludeNeedsHuman({
+        reason: 'revision_limit',
+        summary: `來回次數達上限（${revisionCount}/${maxRevisions}）`,
+      });
+    }
+  }
   const runId = `${info.workflowId}/${info.runId}`;
   // Size TTL across failover attempts (which reset coder verify rounds from 1: up to
   // (MAX_SANDBOX_RETRIES + 1) * maxAttempts * 60m for coder, (MAX_SANDBOX_RETRIES + 1) * 45m
@@ -125,7 +154,8 @@ export async function runCodeAgentWorkflow(
   let completedRounds = 0;
 
   try {
-    const source = await deps.orchestrator.sourceFor({ repo: input.repo, branch: input.baseBranch });
+    const checkoutBranch = coder && input.targetBranch ? input.targetBranch : input.baseBranch;
+    const source = await deps.orchestrator.sourceFor({ repo: input.repo, branch: checkoutBranch });
 
     for (let attempt = 0; attempt <= MAX_SANDBOX_RETRIES; attempt++) {
       // Reset per-sandbox state before each attempt so failover starts cleanly on the surviving shard.
@@ -140,6 +170,7 @@ export async function runCodeAgentWorkflow(
           repo: input.repo,
           baseBranch: input.baseBranch,
           taskId,
+          ...(checkoutBranch !== input.baseBranch ? { checkoutBranch } : {}),
           ...(source.bundleUrl ? { bundleUrl: source.bundleUrl, runKey: key } : {}),
         });
 
@@ -218,9 +249,10 @@ export async function runCodeAgentWorkflow(
     const pushed = await deps.git.pushAndOpenPR({
       repo: input.repo,
       baseBranch: input.baseBranch,
-      branch: `code-agent/${input.workspaceKey}-${taskId}`,
+      branch: input.targetBranch ?? `code-agent/${input.workspaceKey}-${taskId}`,
       patchRef: result.patchRef!,
       title: input.spec.split('\n')[0],
+      ...(input.targetBranch ? { revise: true } : {}),
     });
     const filesPart = truncateHeadTail(pushed.files.join(', '), MAX_FILES_LIST_CHARS);
     const changeLine = pushed.changeUrl ? `PR／MR：${pushed.changeUrl}` : `開 PR：${pushed.compareUrl}`;

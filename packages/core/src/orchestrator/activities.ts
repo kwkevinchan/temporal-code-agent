@@ -9,7 +9,7 @@ import {
 } from './grant';
 import { resolveRunUpstreams, servableUpstreams, type McpGatewayConfig } from './mcp/config';
 import type { LlmProxy } from './proxy';
-import { isAllowed, pushPatch } from './git';
+import { countAgentRevisions as countAgentCommits, isAllowed, pushPatch } from './git';
 import { PatchStore } from './patchStore';
 import type { McpRunStore, PatchStoreBackend } from './store';
 
@@ -82,6 +82,7 @@ export function orchestratorActivities(
       branch: string;
       patchRef: PatchRef;
       title: string;
+      revise?: boolean;
     }) {
       let patch: Buffer;
       try {
@@ -107,10 +108,19 @@ export function orchestratorActivities(
         branch: args.branch,
         patch,
         title: args.title,
+        ...(args.revise ? { revise: true } : {}),
       });
       // Only remove after push succeeds so Temporal activity retries still find the patch.
       await patchStore.remove(args.patchRef.id).catch(() => {});
       return pushed;
+    },
+    /** Counts code-agent commits on `targetBranch` that are not on `baseBranch`. */
+    async countAgentRevisions(args: {
+      repo: string;
+      baseBranch: string;
+      targetBranch: string;
+    }): Promise<number> {
+      return countAgentCommits(args);
     },
     async revokeRunKey(args: { runId: string }): Promise<{ usedTokens: number }> {
       return { usedTokens: (await proxy?.revoke(args.runId))?.used ?? 0 };

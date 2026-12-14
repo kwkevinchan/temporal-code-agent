@@ -25,6 +25,7 @@ spec:
   taskQueue: code-agent
   namespace: default
   lifecycle: experimental
+  # Optional coder fields: targetBranch (code-agent/*), maxRevisions (default 3, max 10)
   exampleInput:
     subagentType: coder
     workspaceKey: demo

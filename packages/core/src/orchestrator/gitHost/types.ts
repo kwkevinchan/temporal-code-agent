@@ -38,4 +38,6 @@ export interface GitHost {
   getRemoteCredential(repo: string): Promise<GitRemoteCredential>;
   branchUrls(repo: string, baseBranch: string, branch: string): BranchUrls;
   openChange(input: OpenChangeInput): Promise<OpenChangeResult>;
+  /** Look up an existing open PR/MR for `headBranch` without creating one. */
+  findChange(repo: string, headBranch: string): Promise<OpenChangeResult>;
 }

@@ -37,6 +37,7 @@ function makeDeps(
     pushedFiles?: string[];
     changeUrl?: string;
     changeNumber?: number;
+    revisionCount?: number;
   } = {},
 ) {
   const events: string[] = [];
@@ -45,7 +46,15 @@ function makeDeps(
     issued: [] as IssueRunKeyArgs[],
     sources: [] as Array<{ repo: string; branch: string }>,
     revoked: [] as string[],
-    pushed: [] as Array<{ repo: string; baseBranch: string; branch: string; patchRef: PatchRef; title: string }>,
+    pushed: [] as Array<{
+      repo: string;
+      baseBranch: string;
+      branch: string;
+      patchRef: PatchRef;
+      title: string;
+      revise?: boolean;
+    }>,
+    revisions: [] as Array<{ repo: string; baseBranch: string; targetBranch: string }>,
   };
 
   const trackedProvider: CodeAgentWorkflowDeps['sandboxProvider'] = {
@@ -113,6 +122,11 @@ function makeDeps(
           ...(options.changeUrl ? { changeUrl: options.changeUrl } : {}),
           ...(options.changeNumber !== undefined ? { changeNumber: options.changeNumber } : {}),
         };
+      },
+      async countAgentRevisions(args) {
+        events.push('countAgentRevisions');
+        calls.revisions.push(args);
+        return options.revisionCount ?? 0;
       },
     },
     sandboxProvider: trackedProvider,
@@ -640,4 +654,51 @@ test('unverified run with no aiChat passes a null requestedBy', async () => {
     deps,
   );
   assert.deepEqual(calls.issued[0].mcp, { verified: false, requestedBy: null });
+});
+
+test('coder workflow with targetBranch checks out that branch and pushes a fast-forward revise commit', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: { summary: 'revised the PR', artifacts: [], patchRef: samplePatchRef },
+    verifyResult: { passed: true, steps: [{ command: 'npm test', ok: true, exitCode: 0, output: 'ok' }] },
+  });
+  const prUrl = 'https://github.com/owner/repo/pull/12';
+  const { deps, calls, events } = makeDeps(sandbox, { changeUrl: prUrl, changeNumber: 12 });
+  const targetBranch = 'code-agent/billing-prev';
+
+  const result = await runCodeAgentWorkflow([{ ...baseCoderInput, targetBranch }], deps);
+  assert.deepEqual(calls.revisions, [
+    { repo: 'owner/repo', baseBranch: 'main', targetBranch },
+  ]);
+  assert.deepEqual(calls.sources, [{ repo: 'owner/repo', branch: targetBranch }]);
+  assert.equal(sandbox.created.length, 1);
+  assert.equal(sandbox.created[0].checkoutBranch, targetBranch);
+  assert.equal(sandbox.created[0].baseBranch, 'main');
+  assert.equal(calls.pushed.length, 1);
+  assert.equal(calls.pushed[0].branch, targetBranch);
+  assert.equal(calls.pushed[0].revise, true);
+  assert.ok(result.summary.includes(`PR／MR：${prUrl}`));
+  assert.ok(result.summary.includes(`分支：https://github.com/owner/repo/tree/${targetBranch}`));
+  assert.ok(events.includes('countAgentRevisions'));
+  assert.ok(events.includes('pushAndOpenPR'));
+});
+
+test('coder workflow stops without running the agent when the revision cap is reached', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: { summary: 'should not run', artifacts: [], patchRef: samplePatchRef },
+  });
+  const { deps, calls, events } = makeDeps(sandbox, { revisionCount: 3 });
+
+  const result = await runCodeAgentWorkflow(
+    [{ ...baseCoderInput, targetBranch: 'code-agent/billing-prev' }],
+    deps,
+  );
+
+  assert.equal(result.reason, 'revision_limit');
+  assert.match(result.summary, /來回次數達上限（3\/3）/);
+  assert.equal(sandbox.created.length, 0);
+  assert.equal(sandbox.executed.length, 0);
+  assert.equal(calls.issued.length, 0);
+  assert.equal(calls.pushed.length, 0);
+  assert.equal(calls.revoked.length, 0);
+  assert.deepEqual(events, ['verifyGrant', 'countAgentRevisions']);
 });

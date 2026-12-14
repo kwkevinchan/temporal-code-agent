@@ -97,6 +97,20 @@ The orchestrator has no vendor defaults. All three environment variables are req
 
 If any of these variables is unset or blank, the orchestrator exits immediately naming the missing variable(s).
 
+## Workflow input
+
+`codeAgentWorkflow` takes:
+
+- `subagentType`: `researcher` or `coder`
+- `workspaceKey`, `repo` (`owner/name`), `baseBranch`, `spec`
+- optional `verifyCommands`, `verifyCwd`, `maxVerifyAttempts` (default 3, max 10)
+- optional `targetBranch`: existing `code-agent/*` branch to revise (coder checks that
+  branch out and fast-forward pushes; does not open a new PR)
+- optional `maxRevisions`: max code-agent commits on `targetBranch` not in `baseBranch`
+  (default 3, max 10). At the cap the run ends without starting the agent.
+
+A large `spec` (review comments, CI logs) is truncated to `MAX_SPEC_CHARS` in `readInput`.
+
 ## Grant Verification
 
 Core depends only on the `GrantVerifier` interface in `@temporal-code-agent/core/grant`:

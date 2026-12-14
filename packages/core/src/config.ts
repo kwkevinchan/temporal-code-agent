@@ -54,6 +54,9 @@ export function parseSandboxShard(raw: string | undefined): number {
 /** Default max patch size (20 MiB); patches stay out of Temporal workflow history. */
 export const DEFAULT_MAX_PATCH_BYTES = 20 * 1024 * 1024;
 
+/** Max `spec` length in workflow input; `readInput` truncates with `truncateHeadTail`. */
+export const MAX_SPEC_CHARS = 32_000;
+
 export function parseMaxPatchBytes(raw: string | undefined): number {
   if (!raw) return DEFAULT_MAX_PATCH_BYTES;
   const parsed = Number(raw);
@@ -106,12 +109,25 @@ export type RunKey = {
 /** Repo (`owner/name`) and branch checks shared by the orchestrator and the sandbox. Callers also reject `..`. */
 export const REPO_RE = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/;
 export const BRANCH_RE = /^[A-Za-z0-9_][A-Za-z0-9._/-]{0,99}$/;
+/** Agent-owned branches that `pushPatch` and `targetBranch` may write. Callers also reject `..`. */
+export const AGENT_BRANCH_RE = /^code-agent\/[A-Za-z0-9._/-]+$/;
+
+/** True when `branch` is a writable `code-agent/*` name (same rule `pushPatch` uses). */
+export function isAgentBranch(branch: string): boolean {
+  return AGENT_BRANCH_RE.test(branch) && !branch.includes('..');
+}
+
+/** Identity `pushPatch` commits with; revision cap counts these committers on `targetBranch`. */
+export const AGENT_COMMITTER_NAME = 'code-agent';
+export const AGENT_COMMITTER_EMAIL = 'code-agent@users.noreply.github.com';
 
 export type PrepareInput = {
   workspaceKey: string;
   repo: string;
   baseBranch: string;
   taskId: string;
+  /** When set, the sandbox checks out this branch instead of `baseBranch` (revise mode). */
+  checkoutBranch?: string;
   /** For a private repo: the orchestrator serves a one-branch bundle here; the run key is the bearer. */
   bundleUrl?: string;
   runKey?: string;
@@ -131,6 +147,7 @@ export type RunAgentInput = {
   maxSeconds: number;
 };
 export const DEFAULT_MAX_VERIFY_ATTEMPTS = 3;
+export const DEFAULT_MAX_REVISIONS = 3;
 
 export type AgentResult = {
   summary: string;

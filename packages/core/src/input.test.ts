@@ -1,5 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
+import { MAX_SPEC_CHARS } from './config';
 import { readInput } from './input';
 
 const body = { subagentType: 'coder', workspaceKey: 'w', repo: 'o/r', baseBranch: 'main', spec: 's' };
@@ -39,4 +40,49 @@ test('rejects subagentType other than researcher or coder', () => {
       subagentType,
     );
   }
+});
+
+test('targetBranch must be a code-agent/* branch', () => {
+  const input = readInput([{ ...body, targetBranch: 'code-agent/billing-1' }]);
+  assert.equal(input.targetBranch, 'code-agent/billing-1');
+  assert.throws(() => readInput([{ ...body, targetBranch: 'main' }]), /targetBranch must be a code-agent\/\*/);
+  assert.throws(
+    () => readInput([{ ...body, targetBranch: 'code-agent/../escape' }]),
+    /targetBranch must be a code-agent\/\*/,
+  );
+  assert.throws(() => readInput([{ ...body, targetBranch: '' }]), /targetBranch must be a code-agent\/\*/);
+  assert.throws(
+    () => readInput([{ ...body, subagentType: 'researcher', targetBranch: 'code-agent/billing-1' }]),
+    /only valid for coder/,
+  );
+});
+
+test('maxRevisions defaults to unset (workflow uses 3) and rejects values outside 1..10', () => {
+  assert.equal(readInput([body]).maxRevisions, undefined);
+  assert.equal(readInput([{ ...body, maxRevisions: 1 }]).maxRevisions, 1);
+  assert.equal(readInput([{ ...body, maxRevisions: 10 }]).maxRevisions, 10);
+  for (const maxRevisions of [0, 11, 1.5, -1]) {
+    assert.throws(() => readInput([{ ...body, maxRevisions }]), /maxRevisions/, String(maxRevisions));
+  }
+});
+
+test('readInput truncates a very large spec with truncateHeadTail', () => {
+  const spec = `HEAD_SPEC_${'x'.repeat(MAX_SPEC_CHARS)}_TAIL_END`;
+  const input = readInput([{ ...body, spec }]);
+  assert.ok(Array.from(input.spec).length <= MAX_SPEC_CHARS);
+  assert.ok(input.spec.startsWith('HEAD_SPEC_'));
+  assert.ok(input.spec.endsWith('_TAIL_END'));
+  assert.match(input.spec, /省略 \d+ 字/);
+  assert.equal(readInput([{ ...body, spec: 'short' }]).spec, 'short');
+});
+
+test('targetBranch rejects a code-agent/* baseBranch so the revision cap cannot be bypassed', () => {
+  assert.throws(
+    () => readInput([{ ...body, baseBranch: 'code-agent/billing-1', targetBranch: 'code-agent/billing-1' }]),
+    /baseBranch must not be a code-agent/,
+  );
+  assert.throws(
+    () => readInput([{ ...body, targetBranch: 'code-agent/' + 'a'.repeat(120) }]),
+    /targetBranch must be a code-agent/,
+  );
 });

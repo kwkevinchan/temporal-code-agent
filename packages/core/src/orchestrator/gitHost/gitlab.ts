@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { GITLAB_BLOCKED_PATHS } from './blockedPaths';
-import { branchUrlsFor, isRepoPath, openChangeIdempotent, tokenRemoteCredential } from './common';
+import { branchUrlsFor, findOpenChange, isRepoPath, openChangeIdempotent, tokenRemoteCredential } from './common';
 import type { BranchUrls, GitHost, GitRemoteCredential, OpenChangeInput, OpenChangeResult } from './types';
 
 export type GitLabHostOptions = {
@@ -58,5 +58,9 @@ export class GitLabHost implements GitHost {
 
   async openChange(input: OpenChangeInput): Promise<OpenChangeResult> {
     return openChangeIdempotent('gitlab', this.fetchImpl, this.baseUrl, await this.loadToken(), input);
+  }
+
+  async findChange(repo: string, headBranch: string): Promise<OpenChangeResult> {
+    return findOpenChange('gitlab', this.fetchImpl, this.baseUrl, await this.loadToken(), repo, headBranch);
   }
 }
