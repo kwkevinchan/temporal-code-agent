@@ -65,12 +65,21 @@ export class LlmProxy {
     res.end(JSON.stringify({ error: { message } }));
   }
 
+  private runFromBearer(req: IncomingMessage) {
+    const token = /^Bearer (.+)$/.exec(req.headers.authorization ?? '')?.[1] ?? '';
+    return this.runKeys.findByKey(token);
+  }
+
+  private payloadTooLarge(res: ServerResponse, limit: number) {
+    res.writeHead(413, { 'content-type': 'application/json', connection: 'close' });
+    res.end(JSON.stringify({ error: { message: `patch is larger than ${limit} bytes` } }));
+  }
+
   private async handle(req: IncomingMessage, res: ServerResponse) {
     if (req.method === 'GET' && req.url === '/health') return void res.writeHead(200).end('ok');
     const bundle = req.method === 'GET' ? /^\/bundle\/(.+)\/([^/]+)$/.exec(req.url ?? '') : null;
     if (bundle && this.options.bundle) {
-      const given = /^Bearer (.+)$/.exec(req.headers.authorization ?? '')?.[1] ?? '';
-      const holder = await this.runKeys.findByKey(given);
+      const holder = await this.runFromBearer(req);
       if (!holder || holder.revoked || this.now() > holder.expiresAt) return this.deny(res, 401, 'unknown or expired key');
       try {
         const data = await this.options.bundle(bundle[1], decodeURIComponent(bundle[2]));
@@ -81,24 +90,17 @@ export class LlmProxy {
       }
     }
     if (req.method === 'POST' && req.url === '/patches' && this.options.savePatch) {
-      const given = /^Bearer (.+)$/.exec(req.headers.authorization ?? '')?.[1] ?? '';
-      const holder = await this.runKeys.findByKey(given);
+      const holder = await this.runFromBearer(req);
       if (!holder || holder.revoked || this.now() > holder.expiresAt) return this.deny(res, 401, 'unknown or expired key');
       const limit = this.options.maxPatchBytes ?? DEFAULT_MAX_PATCH_BYTES;
       const declared = Number(req.headers['content-length']);
-      if (Number.isFinite(declared) && declared > limit) {
-        res.writeHead(413, { 'content-type': 'application/json', connection: 'close' });
-        return void res.end(JSON.stringify({ error: { message: `patch is larger than ${limit} bytes` } }));
-      }
+      if (Number.isFinite(declared) && declared > limit) return void this.payloadTooLarge(res, limit);
       const chunks: Buffer[] = [];
       let total = 0;
       for await (const part of req) {
         const buf = Buffer.isBuffer(part) ? part : Buffer.from(part);
         total += buf.byteLength;
-        if (total > limit) {
-          res.writeHead(413, { 'content-type': 'application/json', connection: 'close' });
-          return void res.end(JSON.stringify({ error: { message: `patch is larger than ${limit} bytes` } }));
-        }
+        if (total > limit) return void this.payloadTooLarge(res, limit);
         chunks.push(buf);
       }
       try {
@@ -112,8 +114,7 @@ export class LlmProxy {
     if (req.method !== 'POST' || !req.url?.endsWith('/chat/completions')) {
       return this.deny(res, 404, 'only chat completions');
     }
-    const bearer = /^Bearer (.+)$/.exec(req.headers.authorization ?? '')?.[1] ?? '';
-    const run = await this.runKeys.findByKey(bearer);
+    const run = await this.runFromBearer(req);
     if (!run) return this.deny(res, 401, 'unknown key');
     if (run.revoked || this.now() > run.expiresAt) return this.deny(res, 401, 'key expired or revoked');
     if (run.used >= run.maxTokens) return this.deny(res, 429, `token limit of ${run.maxTokens} reached for this run`);

@@ -1,5 +1,5 @@
 import { ApplicationFailure } from '@temporalio/activity';
-import { execFile, spawn } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { mkdir, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -13,25 +13,13 @@ import {
   type GitHost,
   type GitRemoteCredential,
 } from './gitHost';
-import { configuredMaxPatchBytes } from './patchStore';
+import { truncateHeadTail } from '../truncate';
 
 const run = promisify(execFile);
 const DEFAULT_DIR = process.env.ORCHESTRATOR_DIR ?? '/tmp/orchestrator';
 
 /** Repos the orchestrator may read and push with its own credential (env: GIT_ALLOWED_REPOS, comma list). */
-export function allowedRepos(): string[] {
-  return parseExtraBlockedPaths(process.env.GIT_ALLOWED_REPOS);
-}
-export const isAllowed = (repo: string) => allowedRepos().includes(repo);
-
-function gitEnv(extra?: Record<string, string>) {
-  return {
-    PATH: process.env.PATH ?? '/usr/bin:/bin',
-    HOME: process.env.HOME ?? '/tmp',
-    GIT_TERMINAL_PROMPT: '0',
-    ...extra,
-  };
-}
+export const isAllowed = (repo: string) => parseExtraBlockedPaths(process.env.GIT_ALLOWED_REPOS).includes(repo);
 
 function checked(repo: string, branch: string, host: GitHost) {
   if (!host.validateRepo(repo) || !isAllowed(repo)) {
@@ -51,33 +39,30 @@ async function execGit(
   cwd: string | undefined,
   args: string[],
   cred?: GitRemoteCredential,
-  extraOpts: { encoding?: 'buffer'; maxBuffer?: number; hostName?: GitHost['name'] } = {},
+  extraOpts: { encoding?: 'buffer'; maxBuffer?: number; input?: string | Buffer } = {},
 ) {
+  // promisify(execFile) attaches the ChildProcess; `git apply -` reads the patch from that stdin.
+  const pending = run('git', args, {
+    ...(cwd ? { cwd } : {}),
+    env: {
+      PATH: process.env.PATH ?? '/usr/bin:/bin',
+      HOME: process.env.HOME ?? '/tmp',
+      GIT_TERMINAL_PROMPT: '0',
+      ...cred?.env,
+    },
+    maxBuffer: extraOpts.maxBuffer ?? 64 << 20,
+    ...(extraOpts.encoding ? { encoding: extraOpts.encoding } : {}),
+  });
   try {
-    return await run('git', args, {
-      ...(cwd ? { cwd } : {}),
-      env: gitEnv(cred?.env),
-      maxBuffer: extraOpts.maxBuffer ?? 64 << 20,
-      ...(extraOpts.encoding ? { encoding: extraOpts.encoding } : {}),
-    });
+    if (extraOpts.input !== undefined) pending.child.stdin!.end(extraOpts.input);
+    return await pending;
   } catch (error) {
     const err = error as Error & { stderr?: string | Buffer; stdout?: string | Buffer };
-    const rawMsg = [
-      err.message,
-      err.stderr ? String(err.stderr) : '',
-    ]
-      .filter(Boolean)
-      .join('\n');
-    const safe = redactSecrets(rawMsg, cred?.redactTokens);
-    if (
-      extraOpts.hostName === 'gitlab' &&
-      /401|403|Authentication failed|Access denied/i.test(safe)
-    ) {
-      throw new Error(
-        `GitLab git operation failed: access token may be expired, revoked, or missing write_repository scope.\n${safe}`,
-      );
-    }
-    throw new Error(safe);
+    const stderr = err.stderr ? String(err.stderr) : '';
+    // execFile's "Command failed" message already ends with stderr; append it only when it is missing.
+    const rawMsg = stderr && !err.message.includes(stderr) ? `${err.message}\n${stderr}` : err.message;
+    // Redact before truncating so a token cut in half by truncation can never leak.
+    throw new Error(truncateHeadTail(redactSecrets(rawMsg, cred?.redactTokens), 2000));
   }
 }
 
@@ -94,18 +79,13 @@ async function mirror(
   await mkdir(join(dir, 'mirrors'), { recursive: true });
   const exists = await stat(path).then(() => true, () => false);
   if (!exists) {
-    await execGit(undefined, ['clone', '--mirror', '--quiet', cred.url, path], cred, { hostName: host.name });
+    await execGit(undefined, ['clone', '--mirror', '--quiet', cred.url, path], cred);
     // Keep persistent .git/config free of short-lived tokens.
     if (cred.cleanUrl !== cred.url) {
-      await execGit(path, ['remote', 'set-url', 'origin', cred.cleanUrl], cred, { hostName: host.name });
+      await execGit(path, ['remote', 'set-url', 'origin', cred.cleanUrl], cred);
     }
   } else {
-    await execGit(
-      path,
-      ['fetch', '--prune', '--quiet', cred.url, '+refs/heads/*:refs/heads/*'],
-      cred,
-      { hostName: host.name },
-    );
+    await execGit(path, ['fetch', '--prune', '--quiet', cred.url, '+refs/heads/*:refs/heads/*'], cred);
   }
   return { path, cred };
 }
@@ -129,24 +109,9 @@ export async function bundle(
     path,
     ['bundle', 'create', '-', `refs/heads/${branch}`],
     cred,
-    { encoding: 'buffer', maxBuffer: 256 << 20, hostName: host.name },
+    { encoding: 'buffer', maxBuffer: 256 << 20 },
   );
   return out.stdout as unknown as Buffer;
-}
-
-function withInput(cwd: string, args: string[], input: string | Buffer, cred?: GitRemoteCredential) {
-  return new Promise<void>((resolve, reject) => {
-    const child = spawn('git', args, { cwd, env: gitEnv(cred?.env), stdio: ['pipe', 'ignore', 'pipe'] });
-    let err = '';
-    child.stderr.on('data', d => (err += d));
-    child.on('error', error => reject(new Error(redactSecrets(error.message, cred?.redactTokens))));
-    child.on('close', code =>
-      code === 0
-        ? resolve()
-        : reject(new Error(`git ${args[0]} failed: ${redactSecrets(err.trim().slice(-500), cred?.redactTokens)}`)),
-    );
-    child.stdin.end(input);
-  });
 }
 
 export type PushInput = { repo: string; baseBranch: string; branch: string; patch: string | Buffer; title: string };
@@ -172,11 +137,6 @@ export async function pushPatch(
 ): Promise<PushResult> {
   const host = options.host ?? hostFromEnv();
   const dir = options.dir ?? DEFAULT_DIR;
-  const limit = configuredMaxPatchBytes();
-  const patchBytes = Buffer.isBuffer(input.patch) ? input.patch.byteLength : Buffer.byteLength(input.patch);
-  if (patchBytes > limit) throw new Error(`patch is larger than ${limit} bytes`);
-  const patchText = Buffer.isBuffer(input.patch) ? input.patch.toString('utf8') : input.patch;
-  if (!patchText.trim()) throw new Error('empty patch');
   if (!/^code-agent\/[A-Za-z0-9._/-]+$/.test(input.branch) || input.branch.includes('..')) {
     throw new Error('bad target branch name');
   }
@@ -187,7 +147,7 @@ export async function pushPatch(
   await execGit(path, ['worktree', 'prune'], cred);
   await execGit(path, ['worktree', 'add', '--detach', work, `refs/heads/${input.baseBranch}`], cred);
   try {
-    await withInput(work, ['apply', '--index', '--whitespace=nowarn', '-'], input.patch, cred);
+    await execGit(work, ['apply', '--index', '--whitespace=nowarn', '-'], cred, { input: input.patch });
 
     const nameStatusOut = String(
       (await execGit(work, ['diff', '--cached', '--name-status', '-z', '-M'], cred)).stdout,
@@ -215,15 +175,13 @@ export async function pushPatch(
 
     const localTree = String((await execGit(work, ['write-tree'], cred)).stdout).trim();
     const existing = String(
-      (await execGit(path, ['ls-remote', '--heads', cred.url, input.branch], cred, { hostName: host.name })).stdout,
+      (await execGit(path, ['ls-remote', '--heads', cred.url, input.branch], cred)).stdout,
     ).trim();
 
     let sha: string;
     if (existing) {
       const remoteSha = existing.split(/\s+/)[0];
-      await execGit(path, ['fetch', '--quiet', cred.url, `refs/heads/${input.branch}`], cred, {
-        hostName: host.name,
-      });
+      await execGit(path, ['fetch', '--quiet', cred.url, `refs/heads/${input.branch}`], cred);
       const remoteTree = String((await execGit(path, ['rev-parse', 'FETCH_HEAD^{tree}'], cred)).stdout).trim();
       if (remoteTree !== localTree) {
         throw ApplicationFailure.nonRetryable(
@@ -250,9 +208,7 @@ export async function pushPatch(
         cred,
       );
       // A --mirror clone sets remote.origin.mirror, which forbids refspecs: push to the URL itself.
-      await execGit(work, ['push', '--quiet', cred.url, `HEAD:refs/heads/${input.branch}`], cred, {
-        hostName: host.name,
-      });
+      await execGit(work, ['push', '--quiet', cred.url, `HEAD:refs/heads/${input.branch}`], cred);
       sha = String((await execGit(work, ['rev-parse', 'HEAD'], cred)).stdout).trim();
     }
 
