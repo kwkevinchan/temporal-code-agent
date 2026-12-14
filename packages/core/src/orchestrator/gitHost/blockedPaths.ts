@@ -8,10 +8,15 @@ function normalizePath(p: string): string {
   return p.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
 }
 
-/** POSIX glob (`**`, `*`, `?`) matched against the full normalized repo-relative path. */
+/**
+ * Converts a POSIX-style glob (`**`, `*`, `?`) into a RegExp matching the full
+ * normalized repository-relative path.
+ */
 function globToRegExp(pattern: string): RegExp {
   let norm = normalizePath(pattern.trim());
-  if (norm.endsWith('/')) norm = `${norm}**`;
+  if (norm.endsWith('/')) {
+    norm = `${norm}**`;
+  }
   let re = '^';
   let i = 0;
   while (i < norm.length) {
@@ -21,10 +26,14 @@ function globToRegExp(pattern: string): RegExp {
       re += '(?:/.*)?';
       i += 3;
     } else if (ch === '*' && norm[i + 1] === '*') {
-      // `**/` matches zero or more directories; a bare `**` matches any sequence.
-      const dir = norm[i + 2] === '/';
-      re += dir ? '(?:.*/)?' : '.*';
-      i += dir ? 3 : 2;
+      if (norm[i + 2] === '/') {
+        // `**/` matches zero or more directories.
+        re += '(?:.*/)?';
+        i += 3;
+      } else {
+        re += '.*';
+        i += 2;
+      }
     } else if (ch === '*') {
       re += '[^/]*';
       i += 1;
@@ -44,33 +53,55 @@ function globToRegExp(pattern: string): RegExp {
 }
 
 export function parseExtraBlockedPaths(raw: string | undefined): string[] {
-  return (raw ?? '').split(',').map(s => s.trim()).filter(Boolean);
+  return (raw ?? '')
+    .split(',')
+    .map(s => s.trim())
+    .filter(Boolean);
 }
 
-export function findBlockedPaths(paths: readonly string[], patterns: readonly string[]): string[] {
-  const regexes = patterns.map(p => p.trim()).filter(Boolean).map(globToRegExp);
+export function findBlockedPaths(
+  paths: readonly string[],
+  patterns: readonly string[],
+): string[] {
+  const active = patterns.map(p => p.trim()).filter(Boolean);
+  if (active.length === 0) return [];
+  const regexes = active.map(globToRegExp);
   const matched = new Set<string>();
   for (const rawPath of paths) {
     const norm = normalizePath(rawPath);
-    if (regexes.some(re => re.test(norm))) matched.add(norm);
+    if (regexes.some(re => re.test(norm))) {
+      matched.add(norm);
+    }
   }
   return Array.from(matched);
 }
 
-/** Paths from `git diff --cached --name-status -z -M`, including both sides of a rename or copy. */
+/**
+ * Parses `git diff --cached --name-status -z -M` output and returns every
+ * touched path, including BOTH source and destination paths of renames/copies.
+ */
 export function parseNameStatusZ(output: string): string[] {
   const tokens = output.split('\0');
   const paths = new Set<string>();
-  for (let i = 0; i < tokens.length;) {
+  let i = 0;
+  while (i < tokens.length) {
     const status = tokens[i];
     if (!status) {
       i += 1;
       continue;
     }
-    const rename = status[0] === 'R' || status[0] === 'C';
-    if (tokens[i + 1]) paths.add(normalizePath(tokens[i + 1]));
-    if (rename && tokens[i + 2]) paths.add(normalizePath(tokens[i + 2]));
-    i += rename ? 3 : 2;
+    const code = status[0];
+    if (code === 'R' || code === 'C') {
+      const from = tokens[i + 1];
+      const to = tokens[i + 2];
+      if (from) paths.add(normalizePath(from));
+      if (to) paths.add(normalizePath(to));
+      i += 3;
+    } else {
+      const file = tokens[i + 1];
+      if (file) paths.add(normalizePath(file));
+      i += 2;
+    }
   }
   return Array.from(paths);
 }

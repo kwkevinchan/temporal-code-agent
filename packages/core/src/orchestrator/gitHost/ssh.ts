@@ -7,7 +7,10 @@ export type SshGitHostOptions = {
   orchestratorDir?: string;
 };
 
-/** SSH fallback when `GIT_HOST` is unset: push over SSH and return a compare link, no pull request. */
+/**
+ * Legacy SSH fallback used when `GIT_HOST` is unset (e.g. local docker compose).
+ * Pushes a branch over SSH and returns a compare link without opening a PR.
+ */
 export class SshGitHost implements GitHost {
   readonly name = 'ssh' as const;
   readonly defaultBlockedPaths = SSH_BLOCKED_PATHS;
@@ -27,10 +30,15 @@ export class SshGitHost implements GitHost {
   async getRemoteCredential(repo: string): Promise<GitRemoteCredential> {
     const key = this.sshKeyFile ?? process.env.GIT_SSH_KEY_FILE;
     const url = `git@github.com:${repo}.git`;
-    const knownHosts = `${this.orchestratorDir}/known_hosts`;
-    const flags = '-o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new';
-    const command = key ? `ssh -i ${key} ${flags} -o UserKnownHostsFile=${knownHosts}` : 'ssh';
-    return { url, cleanUrl: url, env: { GIT_SSH_COMMAND: command } };
+    return {
+      url,
+      cleanUrl: url,
+      env: {
+        GIT_SSH_COMMAND: key
+          ? `ssh -i ${key} -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=${this.orchestratorDir}/known_hosts`
+          : 'ssh',
+      },
+    };
   }
 
   branchUrls(repo: string, baseBranch: string, branch: string): BranchUrls {

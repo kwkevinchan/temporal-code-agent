@@ -10,7 +10,12 @@ export type GitLabHostOptions = {
   fetchImpl?: typeof fetch;
 };
 
-/** GitLab host: access token, multi-level groups, HTTPS `oauth2`, idempotent merge requests. */
+/**
+ * GitLab `GitHost` implementation using a Project or Group Access Token
+ * (`write_repository` + `api` scopes). Supports self-hosted instances,
+ * multi-level groups (`group/subgroup/project`), HTTPS (`oauth2:<token>`),
+ * and idempotent MR creation via the Merge Requests REST API.
+ */
 export class GitLabHost implements GitHost {
   readonly name = 'gitlab' as const;
   readonly defaultBlockedPaths = GITLAB_BLOCKED_PATHS;
@@ -21,7 +26,9 @@ export class GitLabHost implements GitHost {
   private readonly fetchImpl: typeof fetch;
 
   constructor(options: GitLabHostOptions) {
-    if (!options.token && !options.tokenFile) throw new Error('GITLAB_TOKEN_FILE is required when GIT_HOST=gitlab');
+    if (!options.token && !options.tokenFile) {
+      throw new Error('GITLAB_TOKEN_FILE is required when GIT_HOST=gitlab');
+    }
     this.baseUrl = (options.baseUrl || 'https://gitlab.com').replace(/\/+$/, '');
     this.tokenFile = options.tokenFile;
     this.staticToken = options.token;
@@ -39,7 +46,9 @@ export class GitLabHost implements GitHost {
   private async loadToken(): Promise<string> {
     const raw = this.staticToken ?? (await readFile(this.tokenFile!, 'utf8'));
     const token = raw.trim();
-    if (!token) throw new Error('GitLab access token is empty');
+    if (!token) {
+      throw new Error('GitLab access token is empty');
+    }
     return token;
   }
 

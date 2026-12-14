@@ -13,6 +13,11 @@ import type { BranchUrls, GitHost, GitRemoteCredential, OpenChangeInput, OpenCha
 
 const REFRESH_MARGIN_MS = 5 * 60 * 1000;
 
+type CachedToken = {
+  token: string;
+  expiresAtMs: number;
+};
+
 export type GitHubHostOptions = {
   appId: string;
   privateKeyFile?: string;
@@ -25,10 +30,15 @@ export type GitHubHostOptions = {
 
 function deriveWebUrl(apiUrl: string): string {
   const normalized = apiUrl.replace(/\/+$/, '');
-  return normalized === 'https://api.github.com' ? 'https://github.com' : normalized.replace(/\/api\/v3$/, '');
+  if (normalized === 'https://api.github.com') return 'https://github.com';
+  return normalized.replace(/\/api\/v3$/, '');
 }
 
-/** GitHub App host: RS256 JWTs, installation tokens, HTTPS `x-access-token` push, idempotent PRs. */
+/**
+ * GitHub App `GitHost` implementation: mints short-lived RS256 App JWTs,
+ * exchanges them for repo-scoped installation access tokens (refreshed before
+ * expiry), pushes over HTTPS (`x-access-token`), and opens Pull Requests.
+ */
 export class GitHubHost implements GitHost {
   readonly name = 'github' as const;
   readonly defaultBlockedPaths = GITHUB_BLOCKED_PATHS;
@@ -41,10 +51,12 @@ export class GitHubHost implements GitHost {
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => number;
   private readonly installationIds = new Map<string, number>();
-  private readonly tokens = new Map<string, { token: string; expiresAtMs: number }>();
+  private readonly tokens = new Map<string, CachedToken>();
 
   constructor(options: GitHubHostOptions) {
-    if (!options.appId?.trim()) throw new Error('GITHUB_APP_ID is required when GIT_HOST=github');
+    if (!options.appId?.trim()) {
+      throw new Error('GITHUB_APP_ID is required when GIT_HOST=github');
+    }
     if (!options.privateKeyPem && !options.privateKeyFile) {
       throw new Error('GITHUB_APP_PRIVATE_KEY_FILE is required when GIT_HOST=github');
     }
@@ -65,8 +77,15 @@ export class GitHubHost implements GitHost {
     return branchUrlsFor(this.webUrl, repo, baseBranch, branch, 'github');
   }
 
+  private async loadPrivateKey(): Promise<string> {
+    if (!this.cachedPem) {
+      this.cachedPem = await readFile(this.privateKeyFile!, 'utf8');
+    }
+    return this.cachedPem;
+  }
+
   private async signAppJwt(): Promise<string> {
-    const pem = this.cachedPem ??= await readFile(this.privateKeyFile!, 'utf8');
+    const pem = await this.loadPrivateKey();
     const nowSec = Math.floor(this.now() / 1000);
     const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url');
     const payload = Buffer.from(
@@ -89,14 +108,18 @@ export class GitHubHost implements GitHost {
       [jwt],
       `GitHub installation lookup failed for ${repo}`,
     );
-    if (typeof data.id !== 'number') throw new Error(`GitHub installation lookup returned invalid id for ${repo}`);
+    if (typeof data.id !== 'number') {
+      throw new Error(`GitHub installation lookup returned invalid id for ${repo}`);
+    }
     this.installationIds.set(repo, data.id);
     return data.id;
   }
 
   private async getInstallationToken(repo: string): Promise<string> {
     const cached = this.tokens.get(repo);
-    if (cached && cached.expiresAtMs - REFRESH_MARGIN_MS > this.now()) return cached.token;
+    if (cached && cached.expiresAtMs - REFRESH_MARGIN_MS > this.now()) {
+      return cached.token;
+    }
 
     const installationId = await this.getInstallationId(repo);
     const jwt = await this.signAppJwt();
@@ -112,7 +135,9 @@ export class GitHubHost implements GitHost {
       [jwt],
       'GitHub installation token exchange failed',
     );
-    if (!data.token) throw new Error('GitHub installation token response missing token');
+    if (!data.token) {
+      throw new Error('GitHub installation token response missing token');
+    }
     const parsedExpiry = data.expires_at ? Date.parse(data.expires_at) : NaN;
     const expiresAtMs = Number.isFinite(parsedExpiry) ? parsedExpiry : this.now() + 60 * 60 * 1000;
     this.tokens.set(repo, { token: data.token, expiresAtMs });
