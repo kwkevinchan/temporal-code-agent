@@ -93,7 +93,7 @@ export async function runCodeAgentWorkflow(
   }
 
   const info = deps.workflowInfo();
-  await deps.orchestrator.verifyGrant({
+  const verifiedGrant = await deps.orchestrator.verifyGrant({
     grant: input.aiChatGrant,
     workflowId: info.workflowId,
     runId: info.runId,
@@ -121,12 +121,17 @@ export async function runCodeAgentWorkflow(
   // Size TTL across failover attempts (which reset coder verify rounds from 1: up to
   // (MAX_SANDBOX_RETRIES + 1) * maxAttempts * 60m for coder, (MAX_SANDBOX_RETRIES + 1) * 45m
   // for researcher). Token budget stays shared across failover attempts; finally revokes immediately.
-  const { key, baseUrl } = await deps.orchestrator.issueRunKey({
+  // MCP run context rides on the existing issueRunKey call: a new activity would change the
+  // command sequence and fail replay, extra activity arguments do not. The initiator comes only
+  // from a verified grant; input.aiChat on its own is caller-supplied and never trusted.
+  const requestedBy = verifiedGrant.verified ? verifiedGrant.requestedBy : null;
+  const { key, baseUrl, mcpUrl } = await deps.orchestrator.issueRunKey({
     runId,
     ttlSeconds: coder
       ? (MAX_SANDBOX_RETRIES + 1) * maxAttempts * 60 * 60
       : (MAX_SANDBOX_RETRIES + 1) * ATTEMPT_TTL_SECONDS,
     maxTokens: coder ? 200_000 * maxAttempts : 200_000,
+    mcp: { verified: verifiedGrant.verified, requestedBy },
   });
   // The start of a run id is a timestamp (UUIDv7): only the end is unique.
   const taskId = info.runId.replace(/-/g, '').slice(-12).toLowerCase();
@@ -137,6 +142,7 @@ export async function runCodeAgentWorkflow(
       spec,
       llmBaseUrl: baseUrl,
       runKey: key,
+      ...(mcpUrl ? { mcpUrl } : {}),
       maxSeconds: 40 * 60,
     });
   let usedTokens = 0;

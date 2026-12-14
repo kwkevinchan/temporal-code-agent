@@ -27,6 +27,75 @@ const TOOL_RULES = {
   task: 'deny',
 } as const;
 
+// Added only when the run has the MCP gateway. OpenCode names MCP tools `<server>_<tool>`;
+// hyphens in the server name stay. Both roles may call the gateway; the gateway still blocks write tools.
+const MCP_TOOL_RULES = { 'code-agent_*': 'allow' } as const;
+
+export type OpenCodeConfig = {
+  $schema: string;
+  autoupdate: false;
+  share: 'disabled';
+  model: string;
+  permission: Record<string, string>;
+  provider: {
+    orchestrator: {
+      npm: string;
+      name: string;
+      options: { baseURL: string; apiKey: string };
+      models: { model: { name: string } };
+    };
+  };
+  mcp?: {
+    'code-agent': {
+      type: 'remote';
+      url: string;
+      enabled: true;
+      headers: { Authorization: string };
+    };
+  };
+};
+
+/**
+ * OpenCode config for one run. The run key is never written into the document;
+ * the MCP and provider blocks both use `{env:LLM_RUN_KEY}`.
+ */
+export function buildOpenCodeConfig(input: Pick<AgentRunInput, 'role' | 'llmBaseUrl' | 'runKey' | 'mcpUrl'>): OpenCodeConfig {
+  const writes = input.role === 'coder';
+  const config: OpenCodeConfig = {
+    $schema: 'https://opencode.ai/config.json',
+    autoupdate: false,
+    share: 'disabled',
+    model: 'orchestrator/model',
+    permission: {
+      ...TOOL_RULES,
+      ...(input.mcpUrl ? MCP_TOOL_RULES : {}),
+      ...(writes ? { edit: 'allow', bash: 'allow' } : {}),
+    },
+    provider: {
+      orchestrator: {
+        npm: '@ai-sdk/openai-compatible',
+        name: 'orchestrator proxy',
+        options: { baseURL: input.llmBaseUrl, apiKey: '{env:LLM_RUN_KEY}' },
+        models: { model: { name: 'model' } },
+      },
+    },
+  };
+  if (input.mcpUrl) {
+    config.mcp = {
+      'code-agent': {
+        type: 'remote',
+        url: input.mcpUrl,
+        enabled: true,
+        headers: { Authorization: 'Bearer {env:LLM_RUN_KEY}' },
+      },
+    };
+  }
+  if (input.runKey && JSON.stringify(config).includes(input.runKey)) {
+    throw new Error('OpenCode config must not inline the run key');
+  }
+  return config;
+}
+
 /**
  * `AgentRunner` implementation backed by the `opencode` CLI.
  * Preserves the exact OpenCode configuration, prompts, permission rules,
@@ -40,22 +109,7 @@ export class OpenCodeRunner implements AgentRunner {
       throw ApplicationFailure.retryable('sandbox worker shutting down', 'SandboxShutdown');
     }
 
-    const writes = input.role === 'coder';
-    const config = {
-      $schema: 'https://opencode.ai/config.json',
-      autoupdate: false,
-      share: 'disabled',
-      model: 'orchestrator/model',
-      permission: writes ? { ...TOOL_RULES, edit: 'allow', bash: 'allow' } : TOOL_RULES,
-      provider: {
-        orchestrator: {
-          npm: '@ai-sdk/openai-compatible',
-          name: 'orchestrator proxy',
-          options: { baseURL: input.llmBaseUrl, apiKey: '{env:LLM_RUN_KEY}' },
-          models: { model: { name: 'model' } },
-        },
-      },
-    };
+    const config = buildOpenCodeConfig(input);
     const home = process.env.HOME ?? '/tmp';
     const env = {
       PATH: process.env.PATH ?? '/usr/bin:/bin',
@@ -91,6 +145,7 @@ export class OpenCodeRunner implements AgentRunner {
     if (proc.code !== 0) {
       throw new Error(`opencode exited ${proc.code}: ${truncateHeadTail(proc.stderr.trim(), 500)}`);
     }
+    const writes = input.role === 'coder';
     return {
       summary: truncateHeadTail(parseOpenCode(proc.stdout), 2000),
       bashLog: writes ? bashLog(proc.stdout) : [],

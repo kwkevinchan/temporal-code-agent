@@ -89,8 +89,28 @@ spec:
               valueFrom: { secretKeyRef: { name: {{ . }}, key: ASYNC_TASK_GRANT_AUDIENCE, optional: true } }
             {{- end }}
             - { name: ALLOW_UNVERIFIED_RUNS, value: {{ .Values.grant.allowUnverifiedRuns | toString | quote }} }
+            {{- if (.Values.tokenExchange | default dict).enabled }}
+            - { name: TOKEN_EXCHANGE_ENABLED, value: "true" }
+            {{- with .Values.tokenExchange.existingSecret }}
+            - name: TOKEN_EXCHANGE_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . }}
+                  key: {{ $.Values.tokenExchange.clientSecretKey | default "TOKEN_EXCHANGE_CLIENT_SECRET" }}
+            {{- end }}
+            {{- end }}
             {{- with .Values.orchestrator.extraEnv }}
             {{- toYaml . | nindent 12 }}
+            {{- end }}
+            {{- if .Values.mcp.enabled }}
+            - { name: MCP_UPSTREAMS_FILE, value: /etc/mcp/upstreams.json }
+            {{- with .Values.mcp.publicUrl }}
+            - { name: MCP_PUBLIC_URL, value: {{ . | quote }} }
+            {{- end }}
+            {{- range $name, $ref := .Values.mcp.staticTokens }}
+            - name: {{ $name }}
+              valueFrom: { secretKeyRef: { name: {{ $ref.secretName }}, key: {{ $ref.key }} } }
+            {{- end }}
             {{- end }}
           ports:
             - { name: proxy, containerPort: 8080 }
@@ -104,6 +124,9 @@ spec:
             - { name: git-ssh, mountPath: /run/git-ssh, readOnly: true }
             {{- else }}
             - { name: git-host, mountPath: /run/git-host, readOnly: true }
+            {{- end }}
+            {{- if .Values.mcp.enabled }}
+            - { name: mcp, mountPath: /etc/mcp, readOnly: true }
             {{- end }}
       volumes:
         - name: tmp
@@ -120,6 +143,11 @@ spec:
             secretName: {{ (index $git $git.host).existingSecret }}
             # Readable by the pod's fsGroup (1000) only.
             defaultMode: 0440
+        {{- end }}
+        {{- if .Values.mcp.enabled }}
+        - name: mcp
+          configMap:
+            name: {{ include "tca.orchestrator" . }}-mcp
         {{- end }}
       {{- with .Values.orchestrator.nodeSelector }}
       nodeSelector:

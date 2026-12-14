@@ -5,3 +5,6 @@ Git host:     {{ .Values.git.host }}; store: {{ .Values.store.type }}
 
 No grant secret is set and grant.allowUnverifiedRuns is false, so every run is rejected until you set one of them.
 {{- end }}
+{{- if .Values.mcp.enabled }}
+MCP gateway:  {{ .Values.mcp.publicUrl | default "derived from the LLM public URL" }} ({{ len (.Values.mcp.config.upstreams | default list) }} upstreams)
+{{- end }}

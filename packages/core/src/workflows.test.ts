@@ -4,7 +4,8 @@ import { ActivityFailure, ApplicationFailure, TimeoutFailure } from '@temporalio
 import { MAX_SANDBOX_RETRIES, runCodeAgentWorkflow, type CodeAgentWorkflowDeps } from './codeAgent';
 import type { PatchRef } from './config';
 import { readInput } from './input';
-import type { VerifyGrantInput } from './orchestrator/grant';
+import type { IssueRunKeyArgs } from './orchestrator/activities';
+import type { VerifiedGrant, VerifyGrantInput } from './orchestrator/grant';
 import { FakeSandboxProvider } from './sandbox/fakeProvider';
 
 const samplePatchRef: PatchRef = {
@@ -31,6 +32,8 @@ function makeDeps(
   sandboxProvider: CodeAgentWorkflowDeps['sandboxProvider'],
   options: {
     verifyGrantError?: Error;
+    verifyGrantResult?: VerifiedGrant;
+    mcpUrl?: string;
     pushedFiles?: string[];
     changeUrl?: string;
     changeNumber?: number;
@@ -40,7 +43,7 @@ function makeDeps(
   const events: string[] = [];
   const calls = {
     verified: [] as VerifyGrantInput[],
-    issued: [] as Array<{ runId: string; ttlSeconds: number; maxTokens: number }>,
+    issued: [] as IssueRunKeyArgs[],
     sources: [] as Array<{ repo: string; branch: string }>,
     revoked: [] as string[],
     pushed: [] as Array<{
@@ -79,6 +82,7 @@ function makeDeps(
         events.push('verifyGrant');
         calls.verified.push(args);
         if (options.verifyGrantError) throw options.verifyGrantError;
+        if (options.verifyGrantResult) return options.verifyGrantResult;
         return {
           verified: true,
           jti: 'jti-test',
@@ -90,7 +94,11 @@ function makeDeps(
       async issueRunKey(args) {
         events.push('issueRunKey');
         calls.issued.push(args);
-        return { key: 'rk-test', baseUrl: 'http://orchestrator:8080/v1' };
+        return {
+          key: 'rk-test',
+          baseUrl: 'http://orchestrator:8080/v1',
+          ...(options.mcpUrl ? { mcpUrl: options.mcpUrl } : {}),
+        };
       },
       async sourceFor(args) {
         calls.sources.push(args);
@@ -175,6 +183,7 @@ test('researcher workflow runs through FakeSandboxProvider with extended TTL and
       runId: 'wf-demo-1/01950000-0000-7000-8000-abcdef123456',
       ttlSeconds: (MAX_SANDBOX_RETRIES + 1) * 45 * 60,
       maxTokens: 200_000,
+      mcp: { verified: true, requestedBy: 'user:default/alice' },
     },
   ]);
   assert.equal(sandbox.created.length, 1);
@@ -273,6 +282,7 @@ test('coder workflow passes on first verify, scales runKey limits, and kills onc
       runId: 'wf-demo-1/01950000-0000-7000-8000-abcdef123456',
       ttlSeconds: (MAX_SANDBOX_RETRIES + 1) * 3 * 3600,
       maxTokens: 600_000,
+      mcp: { verified: true, requestedBy: 'user:default/alice' },
     },
   ]);
   assert.equal(sandbox.created.length, 1);
@@ -565,6 +575,7 @@ test('coder workflow honors custom maxVerifyAttempts and readInput validates opt
       runId: 'wf-demo-1/01950000-0000-7000-8000-abcdef123456',
       ttlSeconds: (MAX_SANDBOX_RETRIES + 1) * 2 * 3600,
       maxTokens: 400_000,
+      mcp: { verified: true, requestedBy: 'user:default/alice' },
     },
   ]);
   assert.ok(result.summary.includes('2/2'));
@@ -585,6 +596,64 @@ test('coder workflow displays PR/MR changeUrl and adds change artifact when GitH
   assert.ok(result.summary.includes(`PR／MR：${prUrl}`));
   assert.ok(!result.summary.includes('未開 PR'));
   assert.ok(result.artifacts.some(a => a.name === 'change' && a.description === prUrl));
+});
+
+test('issueRunKey receives the verified grant identity and threads mcpUrl into exec', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: { summary: 'used the gateway', artifacts: [] },
+  });
+  const { deps, calls } = makeDeps(sandbox, { mcpUrl: 'http://orchestrator:8080/mcp' });
+  await runCodeAgentWorkflow(
+    [
+      {
+        subagentType: 'researcher',
+        workspaceKey: 'billing',
+        repo: 'owner/repo',
+        baseBranch: 'main',
+        spec: 'Where is foo?',
+        aiChatGrant: 'grant-token',
+        aiChat: { requestedBy: 'user:default/alice', approvedBy: 'user:default/bob' },
+      },
+    ],
+    deps,
+  );
+  assert.deepEqual(calls.issued[0].mcp, { verified: true, requestedBy: 'user:default/alice' });
+  assert.equal(sandbox.executed[0].input.mcpUrl, 'http://orchestrator:8080/mcp');
+  assert.equal(sandbox.executed[0].input.runKey, 'rk-test');
+});
+
+test('unverified run never passes aiChat.requestedBy as the initiator and omits mcpUrl when the key has none', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: { summary: 'no gateway', artifacts: [] },
+  });
+  const { deps, calls } = makeDeps(sandbox, { verifyGrantResult: { verified: false } });
+  await runCodeAgentWorkflow(
+    [
+      {
+        subagentType: 'researcher',
+        workspaceKey: 'billing',
+        repo: 'owner/repo',
+        baseBranch: 'main',
+        spec: 'q',
+        aiChat: { requestedBy: 'user:default/carol', approvedBy: 'user:default/carol' },
+      },
+    ],
+    deps,
+  );
+  assert.deepEqual(calls.issued[0].mcp, { verified: false, requestedBy: null });
+  assert.equal(sandbox.executed[0].input.mcpUrl, undefined);
+});
+
+test('unverified run with no aiChat passes a null requestedBy', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: { summary: 'anon', artifacts: [] },
+  });
+  const { deps, calls } = makeDeps(sandbox, { verifyGrantResult: { verified: false } });
+  await runCodeAgentWorkflow(
+    [{ subagentType: 'researcher', workspaceKey: 'billing', repo: 'owner/repo', baseBranch: 'main', spec: 'q' }],
+    deps,
+  );
+  assert.deepEqual(calls.issued[0].mcp, { verified: false, requestedBy: null });
 });
 
 test('coder workflow with targetBranch checks out that branch and pushes a fast-forward revise commit', async () => {

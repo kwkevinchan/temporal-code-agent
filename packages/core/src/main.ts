@@ -1,11 +1,15 @@
 import { NativeConnection, Worker } from '@temporalio/worker';
 import { ORCHESTRATOR_QUEUE, parseLlmConfig } from './config';
-import { orchestratorActivities } from './orchestrator/activities';
+import { orchestratorActivities, type McpRuntime } from './orchestrator/activities';
 import { bundle } from './orchestrator/git';
 import {
   createGrantVerifierFromEnv,
   type GrantVerifierFromEnvOptions,
 } from './orchestrator/grant';
+import { deriveMcpPublicUrl, loadMcpGatewayConfig } from './orchestrator/mcp/config';
+import { tokenExchangeEnabled } from './orchestrator/mcp/auth';
+import { McpGateway } from './orchestrator/mcp/gateway';
+import { runContextFromStore } from './orchestrator/mcp/runContext';
 import { LlmProxy } from './orchestrator/proxy';
 import { createOrchestratorStoresFromEnv } from './orchestrator/store';
 
@@ -35,6 +39,25 @@ export async function startOrchestrator(options: StartOrchestratorOptions = {}):
   // The only process that sees the LLM key and the grant secret.
   const stores = await createOrchestratorStoresFromEnv(env);
   console.log(`Orchestrator store: ${stores.kind}`);
+  const llmPublicUrl = env.LLM_PUBLIC_URL ?? 'http://orchestrator:8080/v1';
+  const loadedMcp = loadMcpGatewayConfig(env);
+  // Also checked when no upstream config is set, so a bad value fails startup either way.
+  if (!loadedMcp) tokenExchangeEnabled(env);
+  let mcpGateway: McpGateway | undefined;
+  let mcpRuntime: McpRuntime | undefined;
+  if (loadedMcp) {
+    for (const warning of loadedMcp.warnings) console.warn(warning);
+    const publicMcpUrl = deriveMcpPublicUrl(llmPublicUrl, env.MCP_PUBLIC_URL);
+    mcpGateway = new McpGateway({
+      config: loadedMcp.config,
+      runs: runContextFromStore(stores.mcpRuns),
+      calls: stores.mcpCalls,
+      env,
+    });
+    mcpRuntime = { config: loadedMcp.config, runs: stores.mcpRuns, publicUrl: publicMcpUrl };
+    const names = loadedMcp.config.upstreams.map(upstream => upstream.name);
+    console.log(`MCP gateway enabled (${names.length ? names.join(', ') : 'no upstreams'})`);
+  }
   const proxy = new LlmProxy({
     upstreamBaseUrl: llm.baseUrl,
     upstreamKey: llm.apiKey,
@@ -43,6 +66,7 @@ export async function startOrchestrator(options: StartOrchestratorOptions = {}):
     bundle,
     savePatch: data => stores.patches.save(data),
     maxPatchBytes: stores.patches.maxBytes,
+    mcp: mcpGateway,
   });
   const grantVerifier = await createGrantVerifierFromEnv(env, {
     jtiStore: stores.jtis,
@@ -58,7 +82,7 @@ export async function startOrchestrator(options: StartOrchestratorOptions = {}):
     workflowsPath,
     activities: orchestratorActivities(
       proxy,
-      env.LLM_PUBLIC_URL ?? 'http://orchestrator:8080/v1',
+      llmPublicUrl,
       grantVerifier,
       stores.patches,
       undefined,
@@ -66,6 +90,7 @@ export async function startOrchestrator(options: StartOrchestratorOptions = {}):
         describeTaskQueue: req => connection.workflowService.describeTaskQueue(req),
         namespace,
       },
+      mcpRuntime,
     ),
   });
   try {
