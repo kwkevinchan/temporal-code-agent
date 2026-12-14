@@ -4,17 +4,7 @@ import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { resolveVerifyCwd, resolveVerifyPlan, runVerify, truncateVerifyOutput } from './verify';
-
-test('truncateVerifyOutput keeps both head and tail within maxChars', () => {
-  assert.equal(truncateVerifyOutput('short', 100), 'short');
-  const long = `START_ERR_${'x'.repeat(2000)}_END_ERR`;
-  const out = truncateVerifyOutput(long, 120);
-  assert.ok(out.length <= 120);
-  assert.ok(out.startsWith('START_ERR_'));
-  assert.ok(out.endsWith('_END_ERR'));
-  assert.match(out, /省略 \d+ 字/);
-});
+import { resolveVerifyCwd, resolveVerifyPlan, runVerify } from './verify';
 
 test('runVerify runs explicit commands, fails fast, and truncates long error output', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'verify-explicit-'));

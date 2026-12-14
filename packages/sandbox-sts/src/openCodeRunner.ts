@@ -1,11 +1,10 @@
 import { ApplicationFailure } from '@temporalio/activity';
-import { spawn } from 'node:child_process';
 import { truncateHeadTail } from '@temporal-code-agent/core/truncate';
 import type { AgentRunInput, AgentRunResult, AgentRunner } from '@temporal-code-agent/core/agentRunner';
 import { bashLog, parseOpenCode } from './opencode';
+import { runProc } from './proc';
 
 const MAX_STDERR_BUFFER_CHARS = 16_000;
-const MAX_RAW_OUTPUT_CHARS = 4_000;
 
 const PROMPTS = {
   researcher:
@@ -69,74 +68,32 @@ export class OpenCodeRunner implements AgentRunner {
       LLM_RUN_KEY: input.runKey,
     };
 
-    const output = await new Promise<string>((resolve, reject) => {
-      const child = spawn(
-        'opencode',
-        [
-          'run',
-          '--format',
-          'json',
-          '--model',
-          'orchestrator/model',
-          '--dir',
-          input.workdir,
-          PROMPTS[input.role] + input.spec,
-        ],
-        { env, stdio: ['ignore', 'pipe', 'pipe'], detached: true },
-      );
-      let out = '';
-      let errHead = '';
-      let errTail = '';
-      let errTruncated = false;
-      const halfStderr = Math.floor(MAX_STDERR_BUFFER_CHARS / 2);
-      child.stdout.on('data', d => (out += d));
-      child.stderr.on('data', d => {
-        const chunk = String(d);
-        if (!errTruncated) {
-          errHead += chunk;
-          if (errHead.length > MAX_STDERR_BUFFER_CHARS) {
-            errTruncated = true;
-            errTail = errHead.slice(-halfStderr);
-            errHead = errHead.slice(0, halfStderr);
-          }
-        } else {
-          errTail = (errTail + chunk).slice(-halfStderr);
-        }
-      });
-      const stop = () => {
-        if (child.pid) {
-          try {
-            process.kill(-child.pid, 'SIGKILL');
-          } catch {
-            // Child already exited.
-          }
-        }
-      };
-      const timer = setTimeout(stop, input.maxSeconds * 1000);
-      input.signal?.addEventListener('abort', stop);
-      child.on('error', error => {
-        clearTimeout(timer);
-        input.signal?.removeEventListener('abort', stop);
-        reject(error);
-      });
-      child.on('close', code => {
-        clearTimeout(timer);
-        input.signal?.removeEventListener('abort', stop);
-        if (input.signal?.aborted) {
-          reject(ApplicationFailure.retryable('sandbox worker shutting down', 'SandboxShutdown'));
-          return;
-        }
-        const errText = errTruncated ? `${errHead}\n${errTail}` : errHead;
-        code === 0
-          ? resolve(out)
-          : reject(new Error(`opencode exited ${code}: ${truncateHeadTail(errText.trim(), 500)}`));
-      });
+    const proc = await runProc({
+      command: 'opencode',
+      args: [
+        'run',
+        '--format',
+        'json',
+        '--model',
+        'orchestrator/model',
+        '--dir',
+        input.workdir,
+        PROMPTS[input.role] + input.spec,
+      ],
+      env,
+      timeoutMs: input.maxSeconds * 1000,
+      signal: input.signal,
+      maxStderr: MAX_STDERR_BUFFER_CHARS,
     });
-
+    if (proc.aborted) {
+      throw ApplicationFailure.retryable('sandbox worker shutting down', 'SandboxShutdown');
+    }
+    if (proc.code !== 0) {
+      throw new Error(`opencode exited ${proc.code}: ${truncateHeadTail(proc.stderr.trim(), 500)}`);
+    }
     return {
-      summary: truncateHeadTail(parseOpenCode(output), 2000),
-      bashLog: writes ? bashLog(output) : [],
-      rawOutput: truncateHeadTail(output, MAX_RAW_OUTPUT_CHARS),
+      summary: truncateHeadTail(parseOpenCode(proc.stdout), 2000),
+      bashLog: writes ? bashLog(proc.stdout) : [],
     };
   }
 }
