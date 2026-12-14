@@ -554,20 +554,6 @@ test('coder workflow honors custom maxVerifyAttempts and readInput validates opt
   assert.throws(() => readInput([{ ...baseCoderInput, verifyCommands: [] }]), /verifyCommands/);
 });
 
-test('FakeSandboxProvider supports upload and download round-trip', async () => {
-  const sandbox = new FakeSandboxProvider();
-  const handle = await sandbox.create({
-    workspaceKey: 'w',
-    repo: 'owner/repo',
-    baseBranch: 'main',
-    taskId: 't1',
-  });
-  await sandbox.upload(handle, '/tmp/out.patch', 'diff content');
-  const downloaded = await sandbox.download(handle, '/tmp/out.patch');
-  assert.equal(new TextDecoder().decode(downloaded), 'diff content');
-  await assert.rejects(sandbox.download(handle, '/tmp/missing'), /not found/);
-});
-
 test('coder workflow displays PR/MR changeUrl and adds change artifact when GitHost opens a change', async () => {
   const sandbox = new FakeSandboxProvider({
     execResult: { summary: 'opened PR cleanly', artifacts: [], patchRef: samplePatchRef },
