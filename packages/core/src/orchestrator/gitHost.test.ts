@@ -749,7 +749,7 @@ test('pushPatch revise mode fast-forwards the existing branch and looks up the P
   }
 });
 
-test('pushPatch revise mode raises non-retryable errors for a conflicting patch and a non-fast-forward remote', async () => {
+test('pushPatch revise mode: conflicting patch and non-fast-forward remote are non-retryable', async () => {
   const root = mkdtempSync(join(tmpdir(), 'git-revise-err-'));
   const prevAllowed = process.env.GIT_ALLOWED_REPOS;
   process.env.GIT_ALLOWED_REPOS = 'octo/demo';

@@ -217,7 +217,7 @@ async function commitAndFastForwardPush(
     await execGit(work, ['push', '--quiet', cred.url, `HEAD:refs/heads/${input.branch}`], cred);
   } catch (error) {
     const msg = (error as Error).message;
-    if (/non-fast-forward|rejected|failed to push/i.test(msg)) {
+    if (/non-fast-forward|fetch first|\[rejected\]/i.test(msg)) {
       throw nonFastForwardFailure(input.branch, truncateHeadTail(msg, 500));
     }
     throw error;
@@ -379,8 +379,8 @@ export async function countAgentRevisions(
   if (!isAgentBranch(input.targetBranch)) {
     throw new Error('bad target branch name');
   }
-  const { path, cred } = await mirror(input.repo, input.targetBranch, host, dir);
   checked(input.repo, input.baseBranch, host);
+  const { path, cred } = await mirror(input.repo, input.targetBranch, host, dir);
   try {
     const out = await execGit(
       path,

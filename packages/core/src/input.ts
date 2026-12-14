@@ -89,6 +89,7 @@ export function readInput(args: unknown[]): CodeAgentInput {
     if (typeof value !== 'string' || !isAgentBranch(value)) {
       throw new Error('targetBranch must be a code-agent/* branch');
     }
+    if (subagentType !== 'coder') throw new Error('targetBranch is only valid for coder runs');
     return value;
   });
   const maxRevisions = optional(body.maxRevisions, value => {

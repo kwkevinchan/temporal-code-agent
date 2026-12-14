@@ -51,6 +51,10 @@ test('targetBranch must be a code-agent/* branch', () => {
     /targetBranch must be a code-agent\/\*/,
   );
   assert.throws(() => readInput([{ ...body, targetBranch: '' }]), /targetBranch must be a code-agent\/\*/);
+  assert.throws(
+    () => readInput([{ ...body, subagentType: 'researcher', targetBranch: 'code-agent/billing-1' }]),
+    /only valid for coder/,
+  );
 });
 
 test('maxRevisions defaults to unset (workflow uses 3) and rejects values outside 1..10', () => {
