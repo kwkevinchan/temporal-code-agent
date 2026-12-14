@@ -53,7 +53,6 @@ test('runAgent enforces read-only chmod, restores permissions in finally, and se
         return {
           summary: 'Read-only findings',
           bashLog: [],
-          rawOutput: 'raw',
         };
       },
     };
@@ -110,7 +109,7 @@ test('runAgent serializes same-workspaceKey runs with flock using a fake AgentRu
         timeline.push(`start:${tag}`);
         await new Promise(resolve => setTimeout(resolve, 60));
         timeline.push(`end:${tag}`);
-        return { summary: `done ${tag}`, bashLog: [`$ echo ${tag} -> exit 0`], rawOutput: '' };
+        return { summary: `done ${tag}`, bashLog: [`$ echo ${tag} -> exit 0`] };
       },
     };
 

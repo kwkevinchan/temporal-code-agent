@@ -1,4 +1,3 @@
-import { ActivityFailure, ApplicationFailure, TimeoutFailure } from '@temporalio/workflow';
 import type { AgentResult, PrepareInput, RunAgentInput, VerifyInput, VerifyResult } from '../config';
 
 /**
@@ -9,16 +8,6 @@ import type { AgentResult, PrepareInput, RunAgentInput, VerifyInput, VerifyResul
 export function isSandboxUnavailableError(error: unknown): boolean {
   const check = (err: unknown): boolean => {
     if (!err || typeof err !== 'object') return false;
-    if (err instanceof TimeoutFailure) {
-      const t = err.timeoutType as unknown;
-      return t === 'HEARTBEAT' || t === 'SCHEDULE_TO_START' || t === 4 || t === 2;
-    }
-    if (err instanceof ApplicationFailure) {
-      return err.type === 'SandboxShutdown';
-    }
-    if (err instanceof ActivityFailure) {
-      return check(err.cause);
-    }
     const maybe = err as { cause?: unknown; timeoutType?: unknown; type?: unknown };
     if (maybe.type === 'SandboxShutdown') return true;
     if (maybe.timeoutType !== undefined) {
@@ -66,16 +55,6 @@ export interface SandboxProvider {
 
   /** Runs repository verification commands inside the same provisioned sandbox workspace. */
   verify(handle: SandboxHandle, input: SandboxVerifyInput): Promise<VerifyResult>;
-
-  /** Optional file upload into the sandbox workspace (for future providers). */
-  upload?(
-    handle: SandboxHandle,
-    remotePath: string,
-    content: Uint8Array | string,
-  ): Promise<void>;
-
-  /** Optional file download from the sandbox workspace (for future providers). */
-  download?(handle: SandboxHandle, remotePath: string): Promise<Uint8Array>;
 
   /** Releases sandbox resources after a run finishes, fails, or is cancelled. */
   kill(handle: SandboxHandle): Promise<void>;

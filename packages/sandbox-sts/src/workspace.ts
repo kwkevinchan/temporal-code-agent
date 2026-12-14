@@ -4,7 +4,8 @@ import { createWriteStream } from 'node:fs';
 import { promisify } from 'node:util';
 import { mkdir, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { DEFAULT_MAX_PATCH_BYTES, type PrepareInput, type Prepared } from '@temporal-code-agent/core/config';
+import { BRANCH_RE, DEFAULT_MAX_PATCH_BYTES, REPO_RE } from '@temporal-code-agent/core/config';
+import type { PrepareInput, Prepared } from '@temporal-code-agent/core/config';
 
 const run = promisify(execFile);
 export const ROOT = process.env.WORKSPACE_ROOT ?? '/workspace';
@@ -18,17 +19,16 @@ const GIT_ENV = {
 };
 
 const KEY = /^[a-z0-9][a-z0-9-]{0,62}$/;
-const REPO = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/;
-const BRANCH = /^[A-Za-z0-9_][A-Za-z0-9._/-]{0,99}$/;
+const mkdirp = (...parts: string[]) => mkdir(join(ROOT, ...parts), { recursive: true });
 
 export function check(input: PrepareInput) {
   if (!KEY.test(input.workspaceKey)) throw new Error('workspaceKey: lowercase letters, digits and "-" only');
   if (!KEY.test(input.taskId)) throw new Error('bad taskId');
-  const repo = REPO.exec(input.repo);
+  const repo = REPO_RE.exec(input.repo);
   if (!repo || repo[1] === '.' || repo[1] === '..' || repo[2] === '.' || repo[2] === '..') {
     throw new Error('repo must look like owner/name');
   }
-  if (!BRANCH.test(input.baseBranch) || input.baseBranch.includes('..')) throw new Error('bad baseBranch');
+  if (!BRANCH_RE.test(input.baseBranch) || input.baseBranch.includes('..')) throw new Error('bad baseBranch');
   return { owner: repo[1], name: repo[2] };
 }
 
@@ -40,9 +40,9 @@ export async function prepare(input: PrepareInput): Promise<Prepared> {
   const { owner, name } = check(input);
   const mirror = join(ROOT, 'mirrors', `${owner}__${name}.git`);
   const path = join(ROOT, 'sessions', input.workspaceKey, input.taskId);
-  await mkdir(join(ROOT, 'mirrors'), { recursive: true });
-  await mkdir(join(ROOT, 'locks'), { recursive: true });
-  await mkdir(join(ROOT, 'sessions', input.workspaceKey), { recursive: true });
+  await mkdirp('mirrors');
+  await mkdirp('locks');
+  await mkdirp('sessions', input.workspaceKey);
 
   // Concurrent tasks on one repo wait for each other while the mirror updates.
   await withLock(join(ROOT, 'locks', `mirror-${owner}__${name}.lock`), async () => {

@@ -22,8 +22,6 @@ export type AgentRunResult = {
   summary: string;
   /** One-line summaries of shell commands run by the agent. */
   bashLog: string[];
-  /** Head-tail truncated raw output from the agent process. */
-  rawOutput: string;
 };
 
 /**

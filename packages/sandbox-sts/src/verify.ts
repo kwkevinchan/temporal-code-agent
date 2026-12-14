@@ -1,8 +1,8 @@
-import { spawn } from 'node:child_process';
 import { readFile, stat } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import type { VerifyInput, VerifyResult, VerifyStepResult } from '@temporal-code-agent/core/config';
 import { truncateHeadTail } from '@temporal-code-agent/core/truncate';
+import { runProc } from './proc';
 
 const DEFAULT_VERIFY_TIMEOUT_SECONDS = 10 * 60;
 const DEFAULT_MAX_OUTPUT_CHARS = 3000;
@@ -13,14 +13,6 @@ type RepoVerifyConfig = {
   verify?: unknown;
   cwd?: unknown;
 };
-
-/**
- * Keeps both the head (40%) and tail (60%) of long command output so workflow
- * history stays bounded while preserving both the initial error and final summary.
- */
-export function truncateVerifyOutput(text: string, maxChars: number): string {
-  return truncateHeadTail(text, maxChars);
-}
 
 export function resolveVerifyCwd(worktreePath: string, relativeCwd?: string): string {
   if (!relativeCwd) return worktreePath;
@@ -36,68 +28,52 @@ export function resolveVerifyCwd(worktreePath: string, relativeCwd?: string): st
   return target;
 }
 
-async function readRepoVerifyConfig(worktreePath: string): Promise<{ commands?: string[]; cwd?: string }> {
-  const file = join(worktreePath, CONFIG_FILE);
-  let raw: string;
+async function readOptionalJson(path: string): Promise<unknown> {
   try {
-    raw = await readFile(file, 'utf8');
+    return JSON.parse(await readFile(path, 'utf8'));
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {};
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
     throw error;
   }
-  const parsed = JSON.parse(raw) as RepoVerifyConfig;
+}
+
+async function readRepoVerifyConfig(worktreePath: string): Promise<{ commands?: string[]; cwd?: string }> {
+  const parsed = (await readOptionalJson(join(worktreePath, CONFIG_FILE))) as RepoVerifyConfig | undefined;
+  if (parsed === undefined) return {};
   if (!parsed || typeof parsed !== 'object') {
     throw new Error(`${CONFIG_FILE} must contain a JSON object`);
   }
   let commands: string[] | undefined;
   if (parsed.verify !== undefined) {
-    if (!Array.isArray(parsed.verify) || !parsed.verify.every(c => typeof c === 'string' && c.trim().length > 0)) {
+    if (!Array.isArray(parsed.verify) || parsed.verify.some(item => typeof item !== 'string' || item.trim() === '')) {
       throw new Error(`${CONFIG_FILE}: "verify" must be an array of non-empty strings`);
     }
-    commands = parsed.verify.map(c => c.trim());
+    commands = parsed.verify.map(item => item.trim());
   }
-  let cwd: string | undefined;
-  if (parsed.cwd !== undefined) {
-    if (typeof parsed.cwd !== 'string' || !parsed.cwd.trim()) {
-      throw new Error(`${CONFIG_FILE}: "cwd" must be a non-empty string`);
-    }
-    cwd = parsed.cwd.trim();
+  const cwd = parsed.cwd;
+  if (cwd !== undefined && (typeof cwd !== 'string' || cwd.trim() === '')) {
+    throw new Error(`${CONFIG_FILE}: "cwd" must be a non-empty string`);
   }
-  return { commands, cwd };
+  return { commands, cwd: typeof cwd === 'string' ? cwd.trim() : undefined };
 }
 
 async function detectDefaultNodeCommands(cwd: string): Promise<string[]> {
-  const pkgPath = join(cwd, 'package.json');
-  let raw: string;
-  try {
-    raw = await readFile(pkgPath, 'utf8');
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
-    throw error;
-  }
-  const pkg = JSON.parse(raw) as { scripts?: Record<string, string> };
+  const pkg = (await readOptionalJson(join(cwd, 'package.json'))) as { scripts?: Record<string, string> } | undefined;
+  if (pkg === undefined) return [];
   const scripts = pkg.scripts ?? {};
   const commands: string[] = [];
-
-  const hasLock = await stat(join(cwd, 'package-lock.json')).then(() => true, () => false);
-  const hasNodeModules = await stat(join(cwd, 'node_modules')).then(() => true, () => false);
+  const exists = (name: string) => stat(join(cwd, name)).then(() => true, () => false);
   // Only auto-install when package-lock.json is present; never run `npm install`
   // which would generate an unwanted lockfile or fail on yarn/pnpm workspaces.
-  if (hasLock && !hasNodeModules) {
+  if ((await exists('package-lock.json')) && !(await exists('node_modules'))) {
     commands.push('npm ci --no-audit --no-fund');
   }
-
   if (typeof scripts.typecheck === 'string' && scripts.typecheck.trim()) {
     commands.push('npm run typecheck');
   } else if (typeof scripts.build === 'string' && scripts.build.trim()) {
     commands.push('npm run build');
   }
-
-  if (
-    typeof scripts.test === 'string' &&
-    scripts.test.trim() &&
-    !scripts.test.includes('no test specified')
-  ) {
+  if (typeof scripts.test === 'string' && scripts.test.trim() && !scripts.test.includes('no test specified')) {
     commands.push('npm test');
   }
   return commands;
@@ -123,83 +99,7 @@ export async function resolveVerifyPlan(
   if (repoConfig.commands && repoConfig.commands.length > 0) {
     return { cwd, commands: repoConfig.commands };
   }
-  const detected = await detectDefaultNodeCommands(cwd);
-  return { cwd, commands: detected };
-}
-
-function runShellCommand(
-  command: string,
-  cwd: string,
-  timeoutMs: number,
-  signal?: AbortSignal,
-): Promise<{ exitCode: number; output: string }> {
-  if (signal?.aborted) {
-    return Promise.resolve({ exitCode: 128, output: '' });
-  }
-  return new Promise((resolvePromise, reject) => {
-    const child = spawn('sh', ['-lc', command], {
-      cwd,
-      env: {
-        PATH: process.env.PATH ?? '/usr/bin:/bin',
-        HOME: process.env.HOME ?? '/tmp',
-        CI: '1',
-      },
-      stdio: ['ignore', 'pipe', 'pipe'],
-      detached: true,
-    });
-    let head = '';
-    let tail = '';
-    let truncated = false;
-    const half = Math.floor(MAX_STEP_BUFFER_CHARS / 2);
-    const append = (chunk: Buffer | string) => {
-      const text = String(chunk);
-      if (!truncated) {
-        head += text;
-        if (head.length > MAX_STEP_BUFFER_CHARS) {
-          truncated = true;
-          tail = head.slice(-half);
-          head = head.slice(0, half);
-        }
-      } else {
-        tail = (tail + text).slice(-half);
-      }
-    };
-    child.stdout.on('data', append);
-    child.stderr.on('data', append);
-
-    let timedOut = false;
-    const stop = () => {
-      if (child.pid) {
-        try {
-          process.kill(-child.pid, 'SIGKILL');
-        } catch {
-          // Process already exited.
-        }
-      }
-    };
-    const onTimeout = () => {
-      timedOut = true;
-      stop();
-    };
-    const timer = setTimeout(onTimeout, timeoutMs);
-    signal?.addEventListener('abort', stop, { once: true });
-
-    child.on('error', err => {
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', stop);
-      reject(err);
-    });
-    child.on('close', (code, sig) => {
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', stop);
-      const raw = (truncated ? `${head}\n${tail}` : head).trim();
-      const suffix = timedOut ? `\n[command timed out after ${Math.round(timeoutMs / 1000)}s]` : '';
-      resolvePromise({
-        exitCode: code ?? (sig ? 128 : 1),
-        output: `${raw}${suffix}`.trim(),
-      });
-    });
-  });
+  return { cwd, commands: await detectDefaultNodeCommands(cwd) };
 }
 
 export async function runVerify(
@@ -225,8 +125,23 @@ export async function runVerify(
       };
     }
     const remainingMs = Math.max(1000, deadline - Date.now());
-    const { exitCode, output } = await runShellCommand(command, cwd, remainingMs, options.signal);
-    const truncated = truncateVerifyOutput(output, maxOutputChars);
+    const result = await runProc({
+      command: 'sh',
+      args: ['-lc', command],
+      cwd,
+      env: {
+        PATH: process.env.PATH ?? '/usr/bin:/bin',
+        HOME: process.env.HOME ?? '/tmp',
+        CI: '1',
+      },
+      timeoutMs: remainingMs,
+      signal: options.signal,
+      maxStdout: MAX_STEP_BUFFER_CHARS,
+      mergeStderr: true,
+    });
+    const exitCode = result.code ?? (result.signal ? 128 : 1);
+    const suffix = result.timedOut ? `\n[command timed out after ${Math.round(remainingMs / 1000)}s]` : '';
+    const truncated = truncateHeadTail(`${result.stdout.trim()}${suffix}`.trim(), maxOutputChars);
     const step: VerifyStepResult = {
       command,
       ok: exitCode === 0,
