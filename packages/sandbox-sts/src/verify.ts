@@ -63,7 +63,8 @@ async function detectDefaultNodeCommands(cwd: string): Promise<string[]> {
   const scripts = pkg.scripts ?? {};
   const commands: string[] = [];
   const exists = (name: string) => stat(join(cwd, name)).then(() => true, () => false);
-  // Only `npm ci` when package-lock.json exists; `npm install` writes a lockfile or breaks other managers.
+  // Only auto-install when package-lock.json is present; never run `npm install`
+  // which would generate an unwanted lockfile or fail on yarn/pnpm workspaces.
   if ((await exists('package-lock.json')) && !(await exists('node_modules'))) {
     commands.push('npm ci --no-audit --no-fund');
   }
@@ -78,7 +79,13 @@ async function detectDefaultNodeCommands(cwd: string): Promise<string[]> {
   return commands;
 }
 
-/** Explicit `commands`, else `.code-agent.json`, else package.json scripts. Empty means skip. */
+/**
+ * Resolves verify commands in priority order:
+ * 1. Explicit task parameter (`input.commands`)
+ * 2. Repository config file (`.code-agent.json` `{ verify, cwd }`)
+ * 3. Root `package.json` auto-detection (`npm ci`/install + `typecheck`/`build` + `test`)
+ * 4. Empty list (verify skipped cleanly when no commands are configured or detected)
+ */
 export async function resolveVerifyPlan(
   worktreePath: string,
   inputCommands?: string[],
@@ -132,7 +139,7 @@ export async function runVerify(
       maxStdout: MAX_STEP_BUFFER_CHARS,
       mergeStderr: true,
     });
-    const exitCode = result.code ?? (result.signal || result.aborted ? 128 : 1);
+    const exitCode = result.code ?? (result.signal ? 128 : 1);
     const suffix = result.timedOut ? `\n[command timed out after ${Math.round(remainingMs / 1000)}s]` : '';
     const truncated = truncateHeadTail(`${result.stdout.trim()}${suffix}`.trim(), maxOutputChars);
     const step: VerifyStepResult = {

@@ -6,7 +6,7 @@ export type ProcResult = {
   stdout: string;
   stderr: string;
   timedOut: boolean;
-  /** True when the abort signal fired, including when it was already aborted before spawn. */
+  /** True when the abort signal was set by the time the process closed. */
   aborted: boolean;
 };
 
@@ -54,9 +54,6 @@ function headTail(max = Infinity) {
  * keep a head and a tail when a cap is set.
  */
 export function runProc(options: ProcOptions): Promise<ProcResult> {
-  if (options.signal?.aborted) {
-    return Promise.resolve({ code: null, signal: null, stdout: '', stderr: '', timedOut: false, aborted: true });
-  }
   const stdout = headTail(options.maxStdout);
   const stderr = headTail(options.maxStderr);
   return new Promise((resolve, reject) => {
@@ -74,7 +71,7 @@ export function runProc(options: ProcOptions): Promise<ProcResult> {
       try {
         process.kill(-child.pid, 'SIGKILL');
       } catch {
-        // Already exited.
+        // Child already exited.
       }
     };
     const timer = setTimeout(() => {

@@ -1,6 +1,6 @@
 /**
  * `opencode run --format json` prints one JSON event per line. The answer is the
- * text the model wrote after its last tool call. Shell commands are "$ command -> exit N".
+ * text the model wrote after its last tool call.
  */
 function readOpenCode(output: string, maxBash: number): { answer: string[]; bash: string[] } {
   let answer: string[] = [];
@@ -33,7 +33,7 @@ export function parseOpenCode(output: string): string {
   return text;
 }
 
-/** One line per shell command the agent ran, for the report. */
+/** One line per shell command the agent ran: "$ command -> exit N", for the report. */
 export function bashLog(output: string, max = 30): string[] {
   return readOpenCode(output, max).bash;
 }
