@@ -89,8 +89,9 @@ export async function runCodeAgentWorkflow(
   const coder = input.subagentType === 'coder';
   const maxAttempts = input.maxVerifyAttempts ?? DEFAULT_MAX_VERIFY_ATTEMPTS;
   const runId = `${info.workflowId}/${info.runId}`;
-  // Failover restarts coder verification from round 1, so TTL covers every attempt.
-  // Token budget stays shared across those attempts.
+  // Size TTL across failover attempts (which reset coder verify rounds from 1: up to
+  // (MAX_SANDBOX_RETRIES + 1) * maxAttempts * 60m for coder, (MAX_SANDBOX_RETRIES + 1) * 45m
+  // for researcher). Token budget stays shared across failover attempts; finally revokes immediately.
   const { key, baseUrl } = await deps.orchestrator.issueRunKey({
     runId,
     ttlSeconds: coder
@@ -147,7 +148,10 @@ export async function runCodeAgentWorkflow(
                 : buildRetrySpec(input.spec, round, maxAttempts, lastVerify);
             result = await execAgent(handle, roundSpec);
             collectedArtifacts.push(...result.artifacts);
-            if (!result.patchRef) break;
+            if (!result.patchRef) {
+              // No file changes to verify or push.
+              break;
+            }
             const verified = await deps.sandboxProvider.verify(handle, {
               workspaceKey: input.workspaceKey,
               ...(input.verifyCommands ? { commands: input.verifyCommands } : {}),
@@ -198,7 +202,7 @@ export async function runCodeAgentWorkflow(
       const budget = Math.max(0, MAX_FINAL_SUMMARY_CHARS - Array.from(header).length);
       const reason = truncateHeadTail(lastVerify?.errorOutput ?? '(no output)', budget);
       return {
-        summary: `${header}${reason}`,
+        summary: truncateHeadTail(`${header}${reason}`, MAX_FINAL_SUMMARY_CHARS),
         artifacts: collectedArtifacts,
         usedTokens,
       };

@@ -90,6 +90,7 @@ export function parseLlmConfig(env: NodeJS.ProcessEnv = process.env): LlmConfig 
 export type PatchRef = {
   /** Opaque id in the orchestrator patch store. */
   id: string;
+  /** Exact patch size in bytes. */
   bytes: number;
   /** Lowercase hex SHA-256 of the patch bytes. */
   sha256: string;

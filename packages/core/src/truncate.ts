@@ -17,7 +17,7 @@ export function truncateHeadTail(
   const headRatio = options.headRatio ?? 0.4;
   const markerFor = (omitted: number) => `\n... [省略 ${omitted} 字] ...\n`;
 
-  // Converge on the exact omitted count, including the marker's own length.
+  // Converge on the exact omitted count including the marker's own length.
   let omitted = chars.length - maxChars + Array.from(markerFor(chars.length)).length;
   let keep = maxChars - Array.from(markerFor(omitted)).length;
   for (let i = 0; i < 4 && keep > 0; i++) {
