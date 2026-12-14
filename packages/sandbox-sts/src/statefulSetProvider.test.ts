@@ -32,7 +32,14 @@ function makeDeps(sandboxProvider: CodeAgentWorkflowDeps['sandboxProvider']) {
     verified: [] as VerifyGrantInput[],
     issued: [] as Array<{ runId: string; ttlSeconds: number; maxTokens: number }>,
     revoked: [] as string[],
-    pushed: [] as Array<{ repo: string; baseBranch: string; branch: string; patchRef: PatchRef; title: string }>,
+    pushed: [] as Array<{
+      repo: string;
+      baseBranch: string;
+      branch: string;
+      patchRef: PatchRef;
+      title: string;
+      revise?: boolean;
+    }>,
   };
 
   const trackedProvider: CodeAgentWorkflowDeps['sandboxProvider'] = {
@@ -91,6 +98,10 @@ function makeDeps(sandboxProvider: CodeAgentWorkflowDeps['sandboxProvider']) {
           sha: 'abc1234',
           files: ['src/hello.ts'],
         };
+      },
+      async countAgentRevisions() {
+        events.push('countAgentRevisions');
+        return 0;
       },
     },
     sandboxProvider: trackedProvider,

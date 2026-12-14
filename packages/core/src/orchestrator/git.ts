@@ -3,7 +3,12 @@ import { execFile } from 'node:child_process';
 import { mkdir, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import { BRANCH_RE } from '../config';
+import {
+  AGENT_COMMITTER_EMAIL,
+  AGENT_COMMITTER_NAME,
+  BRANCH_RE,
+  isAgentBranch,
+} from '../config';
 import {
   createGitHostFromEnv,
   findBlockedPaths,
@@ -94,6 +99,8 @@ export type GitOperationOptions = {
   host?: GitHost;
   dir?: string;
   extraBlockedPaths?: string[];
+  /** Test seam: runs after the local commit is created and before the push. */
+  beforePush?: () => Promise<void>;
 };
 
 /** A bundle with just one branch, for a sandbox that has no credential of its own. */
@@ -114,7 +121,15 @@ export async function bundle(
   return out.stdout as unknown as Buffer;
 }
 
-export type PushInput = { repo: string; baseBranch: string; branch: string; patch: string | Buffer; title: string };
+export type PushInput = {
+  repo: string;
+  baseBranch: string;
+  branch: string;
+  patch: string | Buffer;
+  title: string;
+  /** Apply on the current head of `branch` and fast-forward push; never open a new PR/MR. */
+  revise?: boolean;
+};
 
 export type PushResult = {
   branchUrl: string;
@@ -125,11 +140,115 @@ export type PushResult = {
   changeNumber?: number;
 };
 
+async function commitLocal(work: string, cred: GitRemoteCredential, title: string): Promise<void> {
+  await execGit(
+    work,
+    [
+      '-c',
+      `user.name=${AGENT_COMMITTER_NAME}`,
+      '-c',
+      `user.email=${AGENT_COMMITTER_EMAIL}`,
+      'commit',
+      '--quiet',
+      '-m',
+      title.slice(0, 200),
+    ],
+    cred,
+  );
+}
+
+function nonFastForwardFailure(branch: string, detail?: string): ApplicationFailure {
+  const suffix = detail ? `: ${detail}` : ' (remote moved)';
+  return ApplicationFailure.nonRetryable(`push to ${branch} is not a fast-forward${suffix}`, 'NonFastForward');
+}
+
+/**
+ * Applies the patch on `work`. Returns true when revise mode sees the patch already
+ * on HEAD (idempotent activity retry) so the caller can skip commit/push.
+ */
+async function applyPatch(
+  work: string,
+  cred: GitRemoteCredential,
+  patch: string | Buffer,
+  revise: boolean,
+  branch: string,
+): Promise<boolean> {
+  try {
+    await execGit(work, ['apply', '--index', '--whitespace=nowarn', '-'], cred, { input: patch });
+    return false;
+  } catch (error) {
+    if (!revise) throw error;
+    try {
+      await execGit(work, ['apply', '--reverse', '--check', '--whitespace=nowarn', '-'], cred, {
+        input: patch,
+      });
+      return true;
+    } catch {
+      throw ApplicationFailure.nonRetryable(
+        `patch does not apply on ${branch}: ${truncateHeadTail((error as Error).message, 800)}`,
+        'PatchApplyFailed',
+      );
+    }
+  }
+}
+
+async function commitAndFastForwardPush(
+  work: string,
+  mirrorPath: string,
+  cred: GitRemoteCredential,
+  input: PushInput,
+  options: GitOperationOptions,
+): Promise<string> {
+  await commitLocal(work, cred, input.title);
+  if (options.beforePush) await options.beforePush();
+  await execGit(mirrorPath, ['fetch', '--quiet', cred.url, `refs/heads/${input.branch}`], cred);
+  const latestRemote = String((await execGit(mirrorPath, ['rev-parse', 'FETCH_HEAD'], cred)).stdout).trim();
+  const localSha = String((await execGit(work, ['rev-parse', 'HEAD'], cred)).stdout).trim();
+  const isAncestor = await execGit(
+    mirrorPath,
+    ['merge-base', '--is-ancestor', latestRemote, localSha],
+    cred,
+  ).then(
+    () => true,
+    () => false,
+  );
+  if (!isAncestor) throw nonFastForwardFailure(input.branch);
+  try {
+    await execGit(work, ['push', '--quiet', cred.url, `HEAD:refs/heads/${input.branch}`], cred);
+  } catch (error) {
+    const msg = (error as Error).message;
+    if (/non-fast-forward|rejected|failed to push/i.test(msg)) {
+      throw nonFastForwardFailure(input.branch, truncateHeadTail(msg, 500));
+    }
+    throw error;
+  }
+  return localSha;
+}
+
+function withChange(
+  urls: { branchUrl: string; compareUrl: string },
+  sha: string,
+  files: string[],
+  change: { changeUrl?: string; changeNumber?: number },
+): PushResult {
+  return {
+    branchUrl: urls.branchUrl,
+    compareUrl: urls.compareUrl,
+    sha,
+    files,
+    ...(change.changeUrl ? { changeUrl: change.changeUrl } : {}),
+    ...(change.changeNumber !== undefined ? { changeNumber: change.changeNumber } : {}),
+  };
+}
+
 /**
  * Applies the sandbox's patch on a fresh checkout of the base branch, enforces
  * blocked CI/config path rules before committing, pushes a new branch (or
  * reuses an identical already-pushed branch on activity retry), and opens a
  * PR/MR when using an API-backed `GitHost`.
+ *
+ * With `revise: true`, applies on the current head of `branch`, pushes
+ * fast-forward only, and returns the existing PR/MR via `GitHost.findChange`.
  */
 export async function pushPatch(
   input: PushInput,
@@ -137,17 +256,37 @@ export async function pushPatch(
 ): Promise<PushResult> {
   const host = options.host ?? hostFromEnv();
   const dir = options.dir ?? DEFAULT_DIR;
-  if (!/^code-agent\/[A-Za-z0-9._/-]+$/.test(input.branch) || input.branch.includes('..')) {
+  if (!isAgentBranch(input.branch)) {
     throw new Error('bad target branch name');
   }
 
-  const { path, cred } = await mirror(input.repo, input.baseBranch, host, dir);
+  const checkout = input.revise ? input.branch : input.baseBranch;
+  const { path, cred } = await mirror(input.repo, checkout, host, dir);
   const work = join(dir, 'work', input.branch.replace(/[^A-Za-z0-9]/g, '_'));
   await rm(work, { recursive: true, force: true });
   await execGit(path, ['worktree', 'prune'], cred);
-  await execGit(path, ['worktree', 'add', '--detach', work, `refs/heads/${input.baseBranch}`], cred);
   try {
-    await execGit(work, ['apply', '--index', '--whitespace=nowarn', '-'], cred, { input: input.patch });
+    await execGit(path, ['worktree', 'add', '--detach', work, `refs/heads/${checkout}`], cred);
+  } catch (error) {
+    const msg = (error as Error).message;
+    if (input.revise && /invalid reference|unknown revision|not a valid/i.test(msg)) {
+      throw ApplicationFailure.nonRetryable(`branch ${input.branch} does not exist`, 'BranchNotFound');
+    }
+    throw error;
+  }
+  try {
+    const alreadyApplied = await applyPatch(work, cred, input.patch, input.revise === true, input.branch);
+    const urls = host.branchUrls(input.repo, input.baseBranch, input.branch);
+
+    if (alreadyApplied) {
+      const sha = String((await execGit(work, ['rev-parse', 'HEAD'], cred)).stdout).trim();
+      const files = String(
+        (await execGit(work, ['diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD'], cred)).stdout,
+      )
+        .split('\n')
+        .filter(Boolean);
+      return withChange(urls, sha, files, await host.findChange(input.repo, input.branch));
+    }
 
     const nameStatusOut = String(
       (await execGit(work, ['diff', '--cached', '--name-status', '-z', '-M'], cred)).stdout,
@@ -179,7 +318,19 @@ export async function pushPatch(
     ).trim();
 
     let sha: string;
-    if (existing) {
+    if (input.revise) {
+      if (!existing) {
+        throw ApplicationFailure.nonRetryable(`branch ${input.branch} does not exist`, 'BranchNotFound');
+      }
+      const remoteSha = existing.split(/\s+/)[0];
+      await execGit(path, ['fetch', '--quiet', cred.url, `refs/heads/${input.branch}`], cred);
+      const remoteTree = String((await execGit(path, ['rev-parse', 'FETCH_HEAD^{tree}'], cred)).stdout).trim();
+      if (remoteTree === localTree) {
+        sha = remoteSha;
+      } else {
+        sha = await commitAndFastForwardPush(work, path, cred, input, options);
+      }
+    } else if (existing) {
       const remoteSha = existing.split(/\s+/)[0];
       await execGit(path, ['fetch', '--quiet', cred.url, `refs/heads/${input.branch}`], cred);
       const remoteTree = String((await execGit(path, ['rev-parse', 'FETCH_HEAD^{tree}'], cred)).stdout).trim();
@@ -193,44 +344,61 @@ export async function pushPatch(
       // skip commit/push and proceed directly to idempotent openChange.
       sha = remoteSha;
     } else {
-      await execGit(
-        work,
-        [
-          '-c',
-          'user.name=code-agent',
-          '-c',
-          'user.email=code-agent@users.noreply.github.com',
-          'commit',
-          '--quiet',
-          '-m',
-          input.title.slice(0, 200),
-        ],
-        cred,
-      );
+      await commitLocal(work, cred, input.title);
       // A --mirror clone sets remote.origin.mirror, which forbids refspecs: push to the URL itself.
       await execGit(work, ['push', '--quiet', cred.url, `HEAD:refs/heads/${input.branch}`], cred);
       sha = String((await execGit(work, ['rev-parse', 'HEAD'], cred)).stdout).trim();
     }
 
-    const change = await host.openChange({
-      repo: input.repo,
-      baseBranch: input.baseBranch,
-      headBranch: input.branch,
-      title: input.title,
-    });
-    const urls = host.branchUrls(input.repo, input.baseBranch, input.branch);
-
-    return {
-      branchUrl: urls.branchUrl,
-      compareUrl: urls.compareUrl,
-      sha,
-      files,
-      ...(change.changeUrl ? { changeUrl: change.changeUrl } : {}),
-      ...(change.changeNumber !== undefined ? { changeNumber: change.changeNumber } : {}),
-    };
+    const change = input.revise
+      ? await host.findChange(input.repo, input.branch)
+      : await host.openChange({
+          repo: input.repo,
+          baseBranch: input.baseBranch,
+          headBranch: input.branch,
+          title: input.title,
+        });
+    return withChange(urls, sha, files, change);
   } finally {
     await execGit(path, ['worktree', 'remove', '--force', work], cred).catch(() =>
       rm(work, { recursive: true, force: true }),
     );
+  }
+}
+
+/**
+ * Counts commits on `targetBranch` that are not on `baseBranch` and whose
+ * committer email is the code-agent identity used by `pushPatch`.
+ */
+export async function countAgentRevisions(
+  input: { repo: string; baseBranch: string; targetBranch: string },
+  options: GitOperationOptions = {},
+): Promise<number> {
+  const host = options.host ?? hostFromEnv();
+  const dir = options.dir ?? DEFAULT_DIR;
+  if (!isAgentBranch(input.targetBranch)) {
+    throw new Error('bad target branch name');
+  }
+  const { path, cred } = await mirror(input.repo, input.targetBranch, host, dir);
+  checked(input.repo, input.baseBranch, host);
+  try {
+    const out = await execGit(
+      path,
+      ['log', '--format=%ce', `refs/heads/${input.baseBranch}..refs/heads/${input.targetBranch}`],
+      cred,
+    );
+    return String(out.stdout)
+      .split('\n')
+      .map(line => line.trim())
+      .filter(email => email === AGENT_COMMITTER_EMAIL).length;
+  } catch (error) {
+    const msg = (error as Error).message;
+    if (/unknown revision|bad revision|invalid/i.test(msg)) {
+      throw ApplicationFailure.nonRetryable(
+        `cannot count revisions on ${input.targetBranch}: ${truncateHeadTail(msg, 500)}`,
+        'BranchNotFound',
+      );
+    }
+    throw error;
   }
 }

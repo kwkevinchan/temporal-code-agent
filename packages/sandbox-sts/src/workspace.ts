@@ -21,6 +21,15 @@ const GIT_ENV = {
 const KEY = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const mkdirp = (...parts: string[]) => mkdir(join(ROOT, ...parts), { recursive: true });
 
+/** Branch the sandbox worktree should check out (`checkoutBranch` in revise mode). */
+export function checkoutRef(input: PrepareInput): string {
+  return input.checkoutBranch ?? input.baseBranch;
+}
+
+function assertBranch(name: string, label: string) {
+  if (!BRANCH_RE.test(name) || name.includes('..')) throw new Error(`bad ${label}`);
+}
+
 export function check(input: PrepareInput) {
   if (!KEY.test(input.workspaceKey)) throw new Error('workspaceKey: lowercase letters, digits and "-" only');
   if (!KEY.test(input.taskId)) throw new Error('bad taskId');
@@ -28,7 +37,8 @@ export function check(input: PrepareInput) {
   if (!repo || repo[1] === '.' || repo[1] === '..' || repo[2] === '.' || repo[2] === '..') {
     throw new Error('repo must look like owner/name');
   }
-  if (!BRANCH_RE.test(input.baseBranch) || input.baseBranch.includes('..')) throw new Error('bad baseBranch');
+  assertBranch(input.baseBranch, 'baseBranch');
+  if (input.checkoutBranch !== undefined) assertBranch(input.checkoutBranch, 'checkoutBranch');
   return { owner: repo[1], name: repo[2] };
 }
 
@@ -38,6 +48,7 @@ export const lockFile = (workspaceKey: string) => join(ROOT, 'locks', `${workspa
 /** One bare mirror per repo, one detached worktree per task. */
 export async function prepare(input: PrepareInput): Promise<Prepared> {
   const { owner, name } = check(input);
+  const branch = checkoutRef(input);
   const mirror = join(ROOT, 'mirrors', `${owner}__${name}.git`);
   const path = join(ROOT, 'sessions', input.workspaceKey, input.taskId);
   await mkdirp('mirrors');
@@ -55,7 +66,7 @@ export async function prepare(input: PrepareInput): Promise<Prepared> {
       await writeFile(file, Buffer.from(await response.arrayBuffer()));
       try {
         if (!exists) await run('git', ['init', '--bare', '--quiet', mirror], { env: GIT_ENV });
-        await git(mirror, 'fetch', '--quiet', '--force', file, `refs/heads/${input.baseBranch}:refs/heads/${input.baseBranch}`);
+        await git(mirror, 'fetch', '--quiet', '--force', file, `refs/heads/${branch}:refs/heads/${branch}`);
       } finally {
         await rm(file, { force: true });
       }
@@ -68,7 +79,7 @@ export async function prepare(input: PrepareInput): Promise<Prepared> {
     // Only a retry of this very task finds a leftover here; its files may be read-only.
     await run('chmod', ['-R', 'u+w', path]).catch(() => {});
     await rm(path, { recursive: true, force: true });
-    await git(mirror, 'worktree', 'add', '--detach', path, `refs/heads/${input.baseBranch}`);
+    await git(mirror, 'worktree', 'add', '--detach', path, `refs/heads/${branch}`);
   });
   const sha = (await git(path, 'rev-parse', 'HEAD')).stdout.trim();
   return { path, sha };

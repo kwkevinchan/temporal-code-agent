@@ -1,3 +1,6 @@
+import { isAgentBranch, MAX_SPEC_CHARS } from './config';
+import { truncateHeadTail } from './truncate';
+
 export type Envelope = {
   /** Written by ai-chat, never by the model. */
   aiChat?: { requestedBy: string; approvedBy: string };
@@ -17,10 +20,15 @@ export type CodeAgentInput = Envelope & {
   verifyCwd?: string;
   /** Maximum runAgent -> verify attempts for coder runs (default 3, max 10). */
   maxVerifyAttempts?: number;
+  /** Existing `code-agent/*` branch to revise instead of opening a new PR. */
+  targetBranch?: string;
+  /** Max code-agent commits on `targetBranch` not in `baseBranch` (default 3, max 10). */
+  maxRevisions?: number;
 };
 
 const FIELDS = ['subagentType', 'workspaceKey', 'repo', 'baseBranch', 'spec'] as const;
 const MAX_ALLOWED_VERIFY_ATTEMPTS = 10;
+const MAX_ALLOWED_REVISIONS = 10;
 
 function optional<T>(value: unknown, parse: (value: unknown) => T): T | undefined {
   if (value === undefined) return undefined;
@@ -77,14 +85,30 @@ export function readInput(args: unknown[]): CodeAgentInput {
     }
     return value;
   });
+  const targetBranch = optional(body.targetBranch, value => {
+    if (typeof value !== 'string' || !isAgentBranch(value)) {
+      throw new Error('targetBranch must be a code-agent/* branch');
+    }
+    return value;
+  });
+  const maxRevisions = optional(body.maxRevisions, value => {
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > MAX_ALLOWED_REVISIONS) {
+      throw new Error(`maxRevisions must be an integer between 1 and ${MAX_ALLOWED_REVISIONS}`);
+    }
+    return value;
+  });
+  const spec = truncateHeadTail(body.spec as string, MAX_SPEC_CHARS);
 
   return {
     ...(body as unknown as CodeAgentInput),
     subagentType,
+    spec,
     aiChat,
     aiChatGrant,
     ...(verifyCommands ? { verifyCommands } : {}),
     ...(verifyCwd ? { verifyCwd } : {}),
     ...(maxVerifyAttempts !== undefined ? { maxVerifyAttempts } : {}),
+    ...(targetBranch ? { targetBranch } : {}),
+    ...(maxRevisions !== undefined ? { maxRevisions } : {}),
   };
 }

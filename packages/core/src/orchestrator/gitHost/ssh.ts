@@ -48,4 +48,8 @@ export class SshGitHost implements GitHost {
   async openChange(): Promise<OpenChangeResult> {
     return {};
   }
+
+  async findChange(): Promise<OpenChangeResult> {
+    return {};
+  }
 }
