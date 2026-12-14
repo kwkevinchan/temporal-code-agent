@@ -1,11 +1,22 @@
 import { createSign } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { GITHUB_BLOCKED_PATHS } from './blockedPaths';
-import { redactSecrets } from './redact';
+import {
+  apiJson,
+  branchUrlsFor,
+  githubApiHeaders,
+  isRepoPath,
+  openChangeIdempotent,
+  tokenRemoteCredential,
+} from './common';
 import type { BranchUrls, GitHost, GitRemoteCredential, OpenChangeInput, OpenChangeResult } from './types';
 
-const GITHUB_REPO_RE = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/;
 const REFRESH_MARGIN_MS = 5 * 60 * 1000;
+
+type CachedToken = {
+  token: string;
+  expiresAtMs: number;
+};
 
 export type GitHubHostOptions = {
   appId: string;
@@ -16,19 +27,6 @@ export type GitHubHostOptions = {
   fetchImpl?: typeof fetch;
   now?: () => number;
 };
-
-type CachedToken = {
-  token: string;
-  expiresAtMs: number;
-};
-
-function base64Url(input: string | Buffer): string {
-  return Buffer.from(input)
-    .toString('base64')
-    .replace(/=/g, '')
-    .replace(/\+/g, '-')
-    .replace(/\//g, '_');
-}
 
 function deriveWebUrl(apiUrl: string): string {
   const normalized = apiUrl.replace(/\/+$/, '');
@@ -72,17 +70,11 @@ export class GitHubHost implements GitHost {
   }
 
   validateRepo(repo: string): boolean {
-    const m = GITHUB_REPO_RE.exec(repo);
-    if (!m) return false;
-    return m[1] !== '.' && m[1] !== '..' && m[2] !== '.' && m[2] !== '..';
+    return isRepoPath(repo, 2);
   }
 
   branchUrls(repo: string, baseBranch: string, branch: string): BranchUrls {
-    const base = `${this.webUrl}/${repo}`;
-    return {
-      branchUrl: `${base}/tree/${branch}`,
-      compareUrl: `${base}/compare/${baseBranch}...${branch}?expand=1`,
-    };
+    return branchUrlsFor(this.webUrl, repo, baseBranch, branch, 'github');
   }
 
   private async loadPrivateKey(): Promise<string> {
@@ -95,19 +87,12 @@ export class GitHubHost implements GitHost {
   private async signAppJwt(): Promise<string> {
     const pem = await this.loadPrivateKey();
     const nowSec = Math.floor(this.now() / 1000);
-    const header = base64Url(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
-    const payload = base64Url(
-      JSON.stringify({
-        iat: nowSec - 60,
-        exp: nowSec + 9 * 60,
-        iss: this.appId,
-      }),
-    );
+    const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url');
+    const payload = Buffer.from(
+      JSON.stringify({ iat: nowSec - 60, exp: nowSec + 9 * 60, iss: this.appId }),
+    ).toString('base64url');
     const signingInput = `${header}.${payload}`;
-    const signer = createSign('RSA-SHA256');
-    signer.update(signingInput);
-    signer.end();
-    const signature = base64Url(signer.sign(pem));
+    const signature = createSign('RSA-SHA256').update(signingInput).end().sign(pem, 'base64url');
     return `${signingInput}.${signature}`;
   }
 
@@ -116,18 +101,13 @@ export class GitHubHost implements GitHost {
     if (cached !== undefined) return cached;
 
     const jwt = await this.signAppJwt();
-    const res = await this.fetchImpl(`${this.apiUrl}/repos/${repo}/installation`, {
-      headers: {
-        accept: 'application/vnd.github+json',
-        authorization: `Bearer ${jwt}`,
-        'user-agent': 'code-agent-worker',
-      },
-    });
-    if (!res.ok) {
-      const body = redactSecrets(await res.text().catch(() => ''), [jwt]);
-      throw new Error(`GitHub installation lookup failed for ${repo} (HTTP ${res.status}): ${body.slice(0, 200)}`);
-    }
-    const data = (await res.json()) as { id?: number };
+    const data = await apiJson<{ id?: number }>(
+      this.fetchImpl,
+      `${this.apiUrl}/repos/${repo}/installation`,
+      { headers: githubApiHeaders(jwt) },
+      [jwt],
+      `GitHub installation lookup failed for ${repo}`,
+    );
     if (typeof data.id !== 'number') {
       throw new Error(`GitHub installation lookup returned invalid id for ${repo}`);
     }
@@ -144,24 +124,17 @@ export class GitHubHost implements GitHost {
     const installationId = await this.getInstallationId(repo);
     const jwt = await this.signAppJwt();
     const [, repoName] = repo.split('/');
-    const res = await this.fetchImpl(
+    const data = await apiJson<{ token?: string; expires_at?: string }>(
+      this.fetchImpl,
       `${this.apiUrl}/app/installations/${installationId}/access_tokens`,
       {
         method: 'POST',
-        headers: {
-          accept: 'application/vnd.github+json',
-          authorization: `Bearer ${jwt}`,
-          'content-type': 'application/json',
-          'user-agent': 'code-agent-worker',
-        },
+        headers: { ...githubApiHeaders(jwt), 'content-type': 'application/json' },
         body: JSON.stringify({ repositories: [repoName] }),
       },
+      [jwt],
+      'GitHub installation token exchange failed',
     );
-    if (!res.ok) {
-      const body = redactSecrets(await res.text().catch(() => ''), [jwt]);
-      throw new Error(`GitHub installation token exchange failed (HTTP ${res.status}): ${body.slice(0, 200)}`);
-    }
-    const data = (await res.json()) as { token?: string; expires_at?: string };
     if (!data.token) {
       throw new Error('GitHub installation token response missing token');
     }
@@ -173,79 +146,11 @@ export class GitHubHost implements GitHost {
 
   async getRemoteCredential(repo: string): Promise<GitRemoteCredential> {
     const token = await this.getInstallationToken(repo);
-    const parsed = new URL(this.webUrl);
-    const hostPath = `${parsed.host}${parsed.pathname.replace(/\/+$/, '')}`;
-    return {
-      url: `${parsed.protocol}//x-access-token:${encodeURIComponent(token)}@${hostPath}/${repo}.git`,
-      cleanUrl: `${this.webUrl}/${repo}.git`,
-      redactTokens: [token, encodeURIComponent(token)],
-    };
-  }
-
-  private async findOpenPr(
-    repo: string,
-    owner: string,
-    headBranch: string,
-    baseBranch: string,
-    token: string,
-  ): Promise<OpenChangeResult | undefined> {
-    const params = new URLSearchParams({
-      state: 'open',
-      head: `${owner}:${headBranch}`,
-      base: baseBranch,
-    });
-    const res = await this.fetchImpl(`${this.apiUrl}/repos/${repo}/pulls?${params}`, {
-      headers: {
-        accept: 'application/vnd.github+json',
-        authorization: `Bearer ${token}`,
-        'user-agent': 'code-agent-worker',
-      },
-    });
-    if (!res.ok) {
-      const body = redactSecrets(await res.text().catch(() => ''), [token]);
-      throw new Error(`GitHub list PRs failed (HTTP ${res.status}): ${body.slice(0, 200)}`);
-    }
-    const prs = (await res.json()) as Array<{ html_url?: string; number?: number }>;
-    if (prs.length > 0 && prs[0].html_url) {
-      return { changeUrl: prs[0].html_url, changeNumber: prs[0].number };
-    }
-    return undefined;
+    return tokenRemoteCredential(this.webUrl, repo, 'x-access-token', token);
   }
 
   async openChange(input: OpenChangeInput): Promise<OpenChangeResult> {
-    const [owner] = input.repo.split('/');
     const token = await this.getInstallationToken(input.repo);
-
-    const existing = await this.findOpenPr(input.repo, owner, input.headBranch, input.baseBranch, token);
-    if (existing) return existing;
-
-    const res = await this.fetchImpl(`${this.apiUrl}/repos/${input.repo}/pulls`, {
-      method: 'POST',
-      headers: {
-        accept: 'application/vnd.github+json',
-        authorization: `Bearer ${token}`,
-        'content-type': 'application/json',
-        'user-agent': 'code-agent-worker',
-      },
-      body: JSON.stringify({
-        title: input.title.slice(0, 200),
-        head: input.headBranch,
-        base: input.baseBranch,
-        body: input.body ?? '',
-      }),
-    });
-    if (res.status === 422) {
-      const raceExisting = await this.findOpenPr(input.repo, owner, input.headBranch, input.baseBranch, token);
-      if (raceExisting) return raceExisting;
-    }
-    if (!res.ok) {
-      const body = redactSecrets(await res.text().catch(() => ''), [token]);
-      throw new Error(`GitHub create PR failed (HTTP ${res.status}): ${body.slice(0, 200)}`);
-    }
-    const created = (await res.json()) as { html_url?: string; number?: number };
-    return {
-      changeUrl: created.html_url,
-      changeNumber: created.number,
-    };
+    return openChangeIdempotent('github', this.fetchImpl, this.apiUrl, token, input);
   }
 }
