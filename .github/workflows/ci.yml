@@ -48,39 +48,42 @@ jobs:
 
   container-and-manifests:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
       - name: Validate docker-compose configuration
         run: docker compose -f deploy/docker-compose.yaml config -q
-      - name: Validate Kubernetes manifests with kubeconform
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.16.4
+      - name: Lint and render the Helm chart, validate with kubeconform
+        shell: bash
         run: |
           curl -sSL https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz \
             | tar -xz -C /usr/local/bin kubeconform
-          kubeconform -strict -summary \
-            deploy/k8s/*.yaml \
-            examples/sandbox-pg/*.yaml
+          chart=charts/temporal-code-agent
+          for values in "$chart"/ci/*.yaml; do
+            helm lint "$chart" --strict -f "$values"
+            helm template ci "$chart" --kube-version 1.30.0 -f "$values" \
+              | kubeconform -strict -summary -kubernetes-version 1.30.0 -
+          done
+          if helm template ci "$chart" --kube-version 1.30.0 >/dev/null 2>&1; then
+            echo "Expected the chart to fail without required values"
+            exit 1
+          fi
+          kubeconform -strict -summary examples/sandbox-pg/*.yaml
       - name: Hardened read-only container smoke tests
         run: |
-          docker build -t temporal-code-agent:smoke .
-          docker run --rm \
-            --read-only \
-            --tmpfs /tmp \
-            --cap-drop ALL \
-            --security-opt no-new-privileges \
-            --user 1000 \
-            -e HOME=/tmp \
-            temporal-code-agent:smoke opencode --version
+          docker build --target orchestrator -t temporal-code-agent-orchestrator:smoke .
+          docker build --target sandbox -t temporal-code-agent-sandbox:smoke .
+          hardened() {
+            docker run --rm --read-only --tmpfs /tmp --cap-drop ALL \
+              --security-opt no-new-privileges --user 1000 -e HOME=/tmp "$@"
+          }
+          hardened temporal-code-agent-sandbox:smoke opencode --version
+          hardened temporal-code-agent-orchestrator:smoke ssh -V
           set +e
-          ORCH_OUT=$(docker run --rm \
-            --read-only \
-            --tmpfs /tmp \
-            --cap-drop ALL \
-            --security-opt no-new-privileges \
-            --user 1000 \
-            -e HOME=/tmp \
-            -e WORKER_ROLE=orchestrator \
-            temporal-code-agent:smoke 2>&1)
+          ORCH_OUT=$(hardened temporal-code-agent-orchestrator:smoke 2>&1)
           ORCH_STATUS=$?
           set -e
           echo "$ORCH_OUT"
@@ -90,20 +93,13 @@ jobs:
           fi
           echo "$ORCH_OUT" | grep -q "Missing required LLM environment variable"
           set +e
-          ORCH_GRANT_OUT=$(docker run --rm \
-            --read-only \
-            --tmpfs /tmp \
-            --cap-drop ALL \
-            --security-opt no-new-privileges \
-            --user 1000 \
-            -e HOME=/tmp \
-            -e WORKER_ROLE=orchestrator \
+          ORCH_GRANT_OUT=$(hardened \
             -e LLM_BASE_URL=https://llm.example.com/v1 \
             -e LLM_API_KEY=sk-test-fake \
             -e LLM_MODEL=example/model \
             -e ASYNC_TASK_GRANT_SECRET=0123456789abcdef0123456789abcdef \
             -e TEMPORAL_ADDRESS=127.0.0.1:1 \
-            temporal-code-agent:smoke 2>&1)
+            temporal-code-agent-orchestrator:smoke 2>&1)
           ORCH_GRANT_STATUS=$?
           set -e
           echo "$ORCH_GRANT_OUT"
@@ -117,17 +113,10 @@ jobs:
           fi
           echo "$ORCH_GRANT_OUT" | grep -qiE "TransportError|connect|Connection|Temporal|Failed to connect|127\.0\.0\.1:1"
           set +e
-          OUT=$(docker run --rm \
-            --read-only \
-            --tmpfs /tmp \
-            --cap-drop ALL \
-            --security-opt no-new-privileges \
-            --user 1000 \
-            -e HOME=/tmp \
-            -e WORKER_ROLE=sandbox \
+          OUT=$(hardened \
             -e WORKSPACE_ROOT=/tmp/workspace \
             -e TEMPORAL_ADDRESS=127.0.0.1:1 \
-            temporal-code-agent:smoke 2>&1)
+            temporal-code-agent-sandbox:smoke 2>&1)
           STATUS=$?
           set -e
           echo "$OUT"

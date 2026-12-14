@@ -1,0 +1,34 @@
+# Self-managed GitLab, external Postgres, two orchestrators, three sandboxes.
+temporal:
+  address: temporal-frontend.temporal:7233
+  namespace: code-agent
+llm:
+  existingSecret: llm
+git:
+  host: gitlab
+  allowedRepos: [platform/service-a, platform/service-b]
+  blockedPaths: ['ci/**', scripts/release.sh]
+  gitlab:
+    baseUrl: https://gitlab.example.com
+    existingSecret: gitlab-token
+store:
+  type: postgres
+  postgres:
+    existingSecret: orchestrator-db
+grant:
+  existingSecret: ai-chat-grant
+orchestrator:
+  replicas: 2
+sandbox:
+  replicas: 3
+  persistence:
+    size: 50Gi
+    storageClass: standard-rwo
+networkPolicy:
+  temporalPeers:
+    - namespaceSelector:
+        matchLabels: { kubernetes.io/metadata.name: temporal }
+admissionPolicy:
+  enabled: true
+imagePullSecrets:
+  - name: ghcr

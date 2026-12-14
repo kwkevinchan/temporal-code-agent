@@ -1,0 +1,7 @@
+Orchestrator: {{ include "tca.orchestrator" . }} (Temporal {{ .Values.temporal.address }}, namespace {{ .Values.temporal.namespace }})
+Sandboxes:    {{ .Values.sandbox.replicas }} x {{ include "tca.sandbox" . }}, task queues agent-sandbox-0..{{ sub (int .Values.sandbox.replicas) 1 }}
+Git host:     {{ .Values.git.host }}; store: {{ .Values.store.type }}
+{{- if and (not .Values.grant.existingSecret) (not .Values.grant.allowUnverifiedRuns) }}
+
+No grant secret is set and grant.allowUnverifiedRuns is false, so every run is rejected until you set one of them.
+{{- end }}

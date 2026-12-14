@@ -1,0 +1,15 @@
+# GitHub App with GitHub Enterprise URLs.
+temporal:
+  address: temporal-frontend.temporal:7233
+llm:
+  existingSecret: llm
+git:
+  host: github
+  allowedRepos: [example-org/service]
+  github:
+    appId: '123456'
+    existingSecret: github-app
+    apiUrl: https://ghe.example.com/api/v3
+    webUrl: https://ghe.example.com
+grant:
+  allowUnverifiedRuns: true
