@@ -4,6 +4,7 @@ import { GITHUB_BLOCKED_PATHS } from './blockedPaths';
 import {
   apiJson,
   branchUrlsFor,
+  findOpenChange,
   githubApiHeaders,
   isRepoPath,
   openChangeIdempotent,
@@ -152,5 +153,10 @@ export class GitHubHost implements GitHost {
   async openChange(input: OpenChangeInput): Promise<OpenChangeResult> {
     const token = await this.getInstallationToken(input.repo);
     return openChangeIdempotent('github', this.fetchImpl, this.apiUrl, token, input);
+  }
+
+  async findChange(repo: string, headBranch: string): Promise<OpenChangeResult> {
+    const token = await this.getInstallationToken(repo);
+    return findOpenChange('github', this.fetchImpl, this.apiUrl, token, repo, headBranch);
   }
 }

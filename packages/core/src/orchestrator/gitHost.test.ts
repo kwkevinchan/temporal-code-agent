@@ -7,7 +7,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { ApplicationFailure } from '@temporalio/activity';
-import { pushPatch } from './git';
+import { AGENT_COMMITTER_EMAIL, AGENT_COMMITTER_NAME } from '../config';
+import { countAgentRevisions, pushPatch } from './git';
 import {
   createGitHostFromEnv,
   findBlockedPaths,
@@ -56,6 +57,7 @@ function wrapHostWithLocalBareRemote(inner: GitHost, bareDir: string): GitHost {
     validateRepo: repo => inner.validateRepo(repo),
     branchUrls: (repo, base, branch) => inner.branchUrls(repo, base, branch),
     openChange: input => inner.openChange(input),
+    findChange: (repo, head) => inner.findChange(repo, head),
     async getRemoteCredential(): Promise<GitRemoteCredential> {
       return { url: bareDir, cleanUrl: bareDir };
     },
@@ -102,7 +104,9 @@ test('GitHubHost exchanges RS256 App JWT for installation token, refreshes befor
     }
 
     if (url.startsWith('https://api.github.com/repos/octo/demo/pulls?') && method === 'GET') {
-      return new Response(JSON.stringify(openPrs), { status: 200 });
+      const head = new URL(url).searchParams.get('head');
+      const items = !head || head === 'octo:code-agent/ws-1' ? openPrs : [];
+      return new Response(JSON.stringify(items), { status: 200 });
     }
 
     if (url === 'https://api.github.com/repos/octo/demo/pulls' && method === 'POST') {
@@ -156,6 +160,12 @@ test('GitHubHost exchanges RS256 App JWT for installation token, refreshes befor
   });
   assert.deepEqual(prRetry, pr1);
   assert.equal(createPrCalls, 1, 'must not reopen PR when one is already open for the branch');
+
+  const found = await host.findChange('octo/demo', 'code-agent/ws-1');
+  assert.deepEqual(found, pr1);
+  assert.equal(createPrCalls, 1, 'findChange must not create a PR');
+  const missing = await host.findChange('octo/demo', 'code-agent/no-pr');
+  assert.deepEqual(missing, {});
 });
 
 test('GitLabHost supports self-hosted URL, multi-level groups, idempotent MR creation, and clear auth errors without leaking token', async () => {
@@ -178,7 +188,9 @@ test('GitLabHost supports self-hosted URL, multi-level groups, idempotent MR cre
     const base = `https://gitlab.internal.example.com/api/v4/projects/${encodedProject}/merge_requests`;
 
     if (url.startsWith(`${base}?`) && method === 'GET') {
-      return new Response(JSON.stringify(openMrs), { status: 200 });
+      const source = new URL(url).searchParams.get('source_branch');
+      const items = !source || source === 'code-agent/pay-1' ? openMrs : [];
+      return new Response(JSON.stringify(items), { status: 200 });
     }
     if (url === base && method === 'POST') {
       createMrCalls += 1;
@@ -231,6 +243,12 @@ test('GitLabHost supports self-hosted URL, multi-level groups, idempotent MR cre
   });
   assert.deepEqual(mrRetry, mr1);
   assert.equal(createMrCalls, 1, 'must reuse existing open MR on retry');
+
+  const found = await host.findChange(repo, 'code-agent/pay-1');
+  assert.deepEqual(found, mr1);
+  assert.equal(createMrCalls, 1, 'findChange must not create an MR');
+  const missing = await host.findChange(repo, 'code-agent/no-mr');
+  assert.deepEqual(missing, {});
 
   // Expired/unauthorized token throws clear error without leaking token value.
   forceAuthStatus = 401;
@@ -397,6 +415,7 @@ test('createGitHostFromEnv defaults to SSH fallback when GIT_HOST is unset and r
   const ssh = createGitHostFromEnv({});
   assert.equal(ssh.name, 'ssh');
   assert.deepEqual(await ssh.openChange({ repo: 'o/r', baseBranch: 'main', headBranch: 'b', title: 't' }), {});
+  assert.deepEqual(await ssh.findChange('o/r', 'code-agent/b'), {});
 
   const scrubbed = redactSecrets(
     'fatal: unable to access https://oauth2:glpat-xyz999@gitlab.example.com/a/b.git/ token=glpat-xyz999',
@@ -440,6 +459,9 @@ test('pushPatch is idempotent on retry for identical tree and rejects different 
         const created = { changeUrl: 'https://github.com/octo/demo/pull/88', changeNumber: 88 };
         openPrs.push(created);
         return created;
+      },
+      async findChange() {
+        return openPrs[0] ?? {};
       },
     };
 
@@ -598,5 +620,348 @@ test('LlmProxy /bundle endpoint parses multi-level GitLab group repo paths and e
     assert.deepEqual(seen, [{ repo: 'corp/platform/payments/api', branch: 'release/v1.2' }]);
   } finally {
     await proxy.close();
+  }
+});
+
+function commitAsAgent(cwd: string, message: string) {
+  execFileSync(
+    'git',
+    [
+      '-c',
+      `user.name=${AGENT_COMMITTER_NAME}`,
+      '-c',
+      `user.email=${AGENT_COMMITTER_EMAIL}`,
+      'commit',
+      '-q',
+      '-m',
+      message,
+    ],
+    { cwd },
+  );
+}
+
+function trackingSshHost(bareDir: string, change: { changeUrl?: string; changeNumber?: number } = {}) {
+  const stats = { opens: 0, finds: 0 };
+  const host: GitHost = {
+    name: 'ssh',
+    defaultBlockedPaths: [],
+    validateRepo: () => true,
+    branchUrls: (repo, base, branch) => ({
+      branchUrl: `https://github.com/${repo}/tree/${branch}`,
+      compareUrl: `https://github.com/${repo}/compare/${base}...${branch}?expand=1`,
+    }),
+    async getRemoteCredential() {
+      return { url: bareDir, cleanUrl: bareDir };
+    },
+    async openChange() {
+      stats.opens += 1;
+      return {};
+    },
+    async findChange() {
+      stats.finds += 1;
+      return change;
+    },
+  };
+  return { host, stats };
+}
+
+test('pushPatch revise mode fast-forwards the existing branch and looks up the PR instead of opening one', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'git-revise-test-'));
+  const prevAllowed = process.env.GIT_ALLOWED_REPOS;
+  process.env.GIT_ALLOWED_REPOS = 'octo/demo';
+  try {
+    const { bareDir, seedDir } = initBareAndSeedRepo(root);
+    const orchDir = join(root, 'orch');
+    await mkdir(orchDir, { recursive: true });
+    const branch = 'code-agent/revise-1';
+
+    execFileSync('git', ['checkout', '-q', '-b', branch], { cwd: seedDir });
+    execFileSync('sh', ['-c', 'echo "export const v = 1;" >> src/app.ts'], { cwd: seedDir });
+    execFileSync('git', ['add', '-A'], { cwd: seedDir });
+    commitAsAgent(seedDir, 'agent v1');
+    execFileSync('git', ['push', '-q', 'origin', branch], { cwd: seedDir });
+    const parentSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: seedDir, encoding: 'utf8' }).trim();
+
+    const patch = makePatchFromSeed(seedDir, () => {
+      execFileSync('sh', ['-c', 'echo "export const v = 2;" >> src/app.ts'], { cwd: seedDir });
+    });
+
+    const { host, stats } = trackingSshHost(bareDir, {
+      changeUrl: 'https://github.com/octo/demo/pull/12',
+      changeNumber: 12,
+    });
+    const pushed = await pushPatch(
+      {
+        repo: 'octo/demo',
+        baseBranch: 'main',
+        branch,
+        patch,
+        title: 'agent v2',
+        revise: true,
+      },
+      { host, dir: orchDir, extraBlockedPaths: [] },
+    );
+
+    assert.equal(stats.opens, 0, 'revise mode must not call openChange');
+    assert.equal(stats.finds, 1);
+    assert.equal(pushed.changeUrl, 'https://github.com/octo/demo/pull/12');
+    assert.equal(pushed.changeNumber, 12);
+    assert.deepEqual(pushed.files, ['src/app.ts']);
+    assert.equal(pushed.branchUrl, `https://github.com/octo/demo/tree/${branch}`);
+
+    execFileSync('git', ['fetch', '-q', 'origin', branch], { cwd: seedDir });
+    const remoteSha = execFileSync('git', ['rev-parse', `origin/${branch}`], {
+      cwd: seedDir,
+      encoding: 'utf8',
+    }).trim();
+    assert.equal(remoteSha, pushed.sha);
+    execFileSync('git', ['merge-base', '--is-ancestor', parentSha, remoteSha], { cwd: seedDir });
+    const log = execFileSync('git', ['rev-list', '--count', `${parentSha}..${remoteSha}`], {
+      cwd: seedDir,
+      encoding: 'utf8',
+    }).trim();
+    assert.equal(log, '1', 'revise push must add exactly one fast-forward commit');
+
+    // Idempotent retry: same tree already on remote head -> skip push, still findChange.
+    const retried = await pushPatch(
+      {
+        repo: 'octo/demo',
+        baseBranch: 'main',
+        branch,
+        patch,
+        title: 'agent v2',
+        revise: true,
+      },
+      { host, dir: orchDir, extraBlockedPaths: [] },
+    );
+    assert.equal(retried.sha, pushed.sha);
+    assert.equal(stats.opens, 0);
+    assert.equal(stats.finds, 2);
+    const countAfterRetry = execFileSync('git', ['rev-list', '--count', `origin/main..origin/${branch}`], {
+      cwd: seedDir,
+      encoding: 'utf8',
+    }).trim();
+    assert.equal(countAfterRetry, '2'); // original agent v1 + v2, no third commit
+  } finally {
+    if (prevAllowed === undefined) delete process.env.GIT_ALLOWED_REPOS;
+    else process.env.GIT_ALLOWED_REPOS = prevAllowed;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('pushPatch revise mode: conflicting patch and non-fast-forward remote are non-retryable', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'git-revise-err-'));
+  const prevAllowed = process.env.GIT_ALLOWED_REPOS;
+  process.env.GIT_ALLOWED_REPOS = 'octo/demo';
+  try {
+    const { bareDir, seedDir } = initBareAndSeedRepo(root);
+    const orchDir = join(root, 'orch');
+    await mkdir(orchDir, { recursive: true });
+    const { host } = trackingSshHost(bareDir);
+
+    const conflictBranch = 'code-agent/conflict-1';
+    execFileSync('git', ['checkout', '-q', '-b', conflictBranch], { cwd: seedDir });
+    execFileSync('sh', ['-c', 'echo "export const v = 1;" >> src/app.ts'], { cwd: seedDir });
+    execFileSync('git', ['add', '-A'], { cwd: seedDir });
+    commitAsAgent(seedDir, 'agent v1');
+    execFileSync('git', ['push', '-q', 'origin', conflictBranch], { cwd: seedDir });
+
+    const stalePatch = makePatchFromSeed(seedDir, () => {
+      execFileSync('sh', ['-c', 'echo "export const v = 2;" >> src/app.ts'], { cwd: seedDir });
+    });
+    execFileSync('sh', ['-c', 'echo "export const v = 9;" >> src/app.ts'], { cwd: seedDir });
+    execFileSync('git', ['add', '-A'], { cwd: seedDir });
+    commitAsAgent(seedDir, 'someone else');
+    execFileSync('git', ['push', '-q', 'origin', conflictBranch], { cwd: seedDir });
+
+    await assert.rejects(
+      pushPatch(
+        {
+          repo: 'octo/demo',
+          baseBranch: 'main',
+          branch: conflictBranch,
+          patch: stalePatch,
+          title: 'stale',
+          revise: true,
+        },
+        { host, dir: orchDir, extraBlockedPaths: [] },
+      ),
+      (err: unknown) => {
+        assert.ok(err instanceof ApplicationFailure);
+        assert.equal(err.nonRetryable, true);
+        assert.equal(err.type, 'PatchApplyFailed');
+        assert.match(err.message, /does not apply/);
+        return true;
+      },
+    );
+
+    const raceBranch = 'code-agent/race-1';
+    execFileSync('git', ['checkout', '-q', 'main'], { cwd: seedDir });
+    execFileSync('git', ['checkout', '-q', '-b', raceBranch], { cwd: seedDir });
+    execFileSync('sh', ['-c', 'echo "export const race = 1;" >> src/app.ts'], { cwd: seedDir });
+    execFileSync('git', ['add', '-A'], { cwd: seedDir });
+    commitAsAgent(seedDir, 'race base');
+    execFileSync('git', ['push', '-q', 'origin', raceBranch], { cwd: seedDir });
+    const racePatch = makePatchFromSeed(seedDir, () => {
+      execFileSync('sh', ['-c', 'echo "export const extra = true;" >> src/other.ts'], { cwd: seedDir });
+    });
+
+    await assert.rejects(
+      pushPatch(
+        {
+          repo: 'octo/demo',
+          baseBranch: 'main',
+          branch: raceBranch,
+          patch: racePatch,
+          title: 'race',
+          revise: true,
+        },
+        {
+          host,
+          dir: orchDir,
+          extraBlockedPaths: [],
+          beforePush: async () => {
+            execFileSync('sh', ['-c', 'echo competing >> src/app.ts'], { cwd: seedDir });
+            execFileSync('git', ['add', '-A'], { cwd: seedDir });
+            commitAsAgent(seedDir, 'competing push');
+            execFileSync('git', ['push', '-q', 'origin', raceBranch], { cwd: seedDir });
+          },
+        },
+      ),
+      (err: unknown) => {
+        assert.ok(err instanceof ApplicationFailure);
+        assert.equal(err.nonRetryable, true);
+        assert.equal(err.type, 'NonFastForward');
+        assert.match(err.message, /fast-forward/);
+        return true;
+      },
+    );
+  } finally {
+    if (prevAllowed === undefined) delete process.env.GIT_ALLOWED_REPOS;
+    else process.env.GIT_ALLOWED_REPOS = prevAllowed;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('pushPatch revise mode uses findChange on GitHub and GitLab and never POSTs a new PR/MR', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'git-revise-hosts-'));
+  const prevAllowed = process.env.GIT_ALLOWED_REPOS;
+  process.env.GIT_ALLOWED_REPOS = 'octo/demo,corp/sub/app';
+  try {
+    const { bareDir, seedDir } = initBareAndSeedRepo(root);
+    const orchDir = join(root, 'orch');
+    await mkdir(orchDir, { recursive: true });
+    const branch = 'code-agent/host-rev';
+    execFileSync('git', ['checkout', '-q', '-b', branch], { cwd: seedDir });
+    execFileSync('sh', ['-c', 'echo "export const h = 1;" >> src/app.ts'], { cwd: seedDir });
+    execFileSync('git', ['add', '-A'], { cwd: seedDir });
+    commitAsAgent(seedDir, 'agent start');
+    execFileSync('git', ['push', '-q', 'origin', branch], { cwd: seedDir });
+    const patch = makePatchFromSeed(seedDir, () => {
+      execFileSync('sh', ['-c', 'echo "export const h = 2;" >> src/app.ts'], { cwd: seedDir });
+    });
+
+    let ghPosts = 0;
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const github = wrapHostWithLocalBareRemote(
+      new GitHubHost({
+        appId: '1',
+        privateKeyPem: privateKey.export({ type: 'pkcs1', format: 'pem' }).toString(),
+        fetchImpl: async (input, init) => {
+          const url = String(input);
+          const method = init?.method ?? 'GET';
+          if (url.endsWith('/installation')) return new Response(JSON.stringify({ id: 1 }), { status: 200 });
+          if (url.endsWith('/access_tokens')) {
+            return new Response(
+              JSON.stringify({ token: 'ghs_unused', expires_at: '2099-01-01T00:00:00.000Z' }),
+              { status: 201 },
+            );
+          }
+          if (url.includes('/pulls') && method === 'POST') {
+            ghPosts += 1;
+            return new Response('should not create', { status: 500 });
+          }
+          if (url.includes('/pulls?') && method === 'GET') {
+            return new Response(
+              JSON.stringify([{ html_url: 'https://github.com/octo/demo/pull/5', number: 5 }]),
+              { status: 200 },
+            );
+          }
+          throw new Error(`unexpected fetch: ${method} ${url}`);
+        },
+      }),
+      bareDir,
+    );
+    const ghPushed = await pushPatch(
+      { repo: 'octo/demo', baseBranch: 'main', branch, patch, title: 'revise gh', revise: true },
+      { host: github, dir: orchDir, extraBlockedPaths: [] },
+    );
+    assert.equal(ghPosts, 0);
+    assert.equal(ghPushed.changeUrl, 'https://github.com/octo/demo/pull/5');
+
+    let glPosts = 0;
+    const gitlab = wrapHostWithLocalBareRemote(
+      new GitLabHost({
+        token: 'glpat-unused',
+        fetchImpl: async (input, init) => {
+          const url = String(input);
+          const method = init?.method ?? 'GET';
+          if (method === 'POST') {
+            glPosts += 1;
+            return new Response('should not create', { status: 500 });
+          }
+          return new Response(
+            JSON.stringify([{ web_url: 'https://gitlab.example.com/corp/sub/app/-/merge_requests/8', iid: 8 }]),
+            { status: 200 },
+          );
+        },
+      }),
+      bareDir,
+    );
+    const glPushed = await pushPatch(
+      { repo: 'corp/sub/app', baseBranch: 'main', branch, patch, title: 'revise gl', revise: true },
+      { host: gitlab, dir: join(root, 'orch-gl'), extraBlockedPaths: [] },
+    );
+    assert.equal(glPosts, 0);
+    assert.equal(glPushed.changeUrl, 'https://gitlab.example.com/corp/sub/app/-/merge_requests/8');
+  } finally {
+    if (prevAllowed === undefined) delete process.env.GIT_ALLOWED_REPOS;
+    else process.env.GIT_ALLOWED_REPOS = prevAllowed;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('countAgentRevisions counts code-agent commits on targetBranch that are not on baseBranch', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'git-count-rev-'));
+  const prevAllowed = process.env.GIT_ALLOWED_REPOS;
+  process.env.GIT_ALLOWED_REPOS = 'octo/demo';
+  try {
+    const { bareDir, seedDir } = initBareAndSeedRepo(root);
+    const orchDir = join(root, 'orch');
+    await mkdir(orchDir, { recursive: true });
+    const { host } = trackingSshHost(bareDir);
+    const branch = 'code-agent/count-1';
+
+    execFileSync('git', ['checkout', '-q', '-b', branch], { cwd: seedDir });
+    execFileSync('sh', ['-c', 'echo "a" >> src/app.ts'], { cwd: seedDir });
+    execFileSync('git', ['add', '-A'], { cwd: seedDir });
+    commitAsAgent(seedDir, 'agent 1');
+    execFileSync('sh', ['-c', 'echo "human" >> src/app.ts'], { cwd: seedDir });
+    execFileSync('git', ['add', '-A'], { cwd: seedDir });
+    execFileSync('git', ['commit', '-q', '-m', 'human tweak'], { cwd: seedDir });
+    execFileSync('sh', ['-c', 'echo "b" >> src/app.ts'], { cwd: seedDir });
+    execFileSync('git', ['add', '-A'], { cwd: seedDir });
+    commitAsAgent(seedDir, 'agent 2');
+    execFileSync('git', ['push', '-q', 'origin', branch], { cwd: seedDir });
+
+    const count = await countAgentRevisions(
+      { repo: 'octo/demo', baseBranch: 'main', targetBranch: branch },
+      { host, dir: orchDir },
+    );
+    assert.equal(count, 2);
+  } finally {
+    if (prevAllowed === undefined) delete process.env.GIT_ALLOWED_REPOS;
+    else process.env.GIT_ALLOWED_REPOS = prevAllowed;
+    await rm(root, { recursive: true, force: true });
   }
 });

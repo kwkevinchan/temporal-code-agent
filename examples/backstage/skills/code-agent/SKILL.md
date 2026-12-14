@@ -22,6 +22,8 @@ description: 把讀程式、寫程式的工作派給後台的程式 Agent（rese
    - `args`: 直接給 JSON 物件，**不要轉成字串**。
      對：`"args": { "subagentType": "coder", "workspaceKey": "billing", "repo": "owner/name", "baseBranch": "main", "spec": "..." }`
      錯：`"args": "{\"subagentType\": \"coder\", ...}"`
+   - 要在既有 PR 上繼續修時加 `targetBranch`（必須是 `code-agent/*`）。此時 `baseBranch` 請設為既有 PR 的 base。
+     可選 `maxRevisions`（預設 3，上限 10）。
 4. `workspaceKey` 只用小寫英數與 `-`，同一件工作（含後續修正）沿用同一個。
 5. `spec` 要能獨立讀懂：目標、驗收條件、不能動的範圍。Agent 看不到這段對話。
 
