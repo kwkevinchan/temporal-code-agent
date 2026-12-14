@@ -91,3 +91,23 @@ networkPolicy:
 # Needs cluster admin and Kubernetes 1.30+.
 admissionPolicy:
   enabled: false
+
+# MCP gateway on the orchestrator proxy. Off by default: no ConfigMap, no extra
+# env, and no orchestrator NetworkPolicy, so a stock render is unchanged.
+# Upstream names, URLs and tool allowlists live in mcp.config (a ConfigMap).
+# The process does not ship a default upstream.
+mcp:
+  enabled: false
+  # Sandbox-facing URL. Empty derives it from the in-cluster LLM public URL
+  # (a trailing /v1 is replaced with /mcp).
+  publicUrl: ''
+  # Extra TCP ports the orchestrator may open for upstreams, besides 443.
+  egressPorts: []
+  # Env name -> existing Secret, one entry per upstream auth.tokenEnv.
+  # Example:
+  #   MCP_TOKEN_DOCS:
+  #     secretName: mcp-docs
+  #     key: token
+  staticTokens: {}
+  # Gateway document. See the README for the schema. Rendered only when enabled.
+  config: {}

@@ -17,7 +17,7 @@ Temporal-based coding agent worker split into an orchestrator (holds LLM credent
 - `deploy/` — `docker-compose.yaml` for local runs
 - `examples/` — optional examples:
   - `examples/sandbox-pg/` — isolated disposable PostgreSQL for repository test suites
-  - `examples/backstage/` — Backstage `TemporalWorkflow` entity and agent skill definition
+  - `examples/backstage/` — Backstage `TemporalWorkflow` entity, agent skill definition, and an MCP gateway sample
   - `examples/github-action/` — minimal GitHub Actions workflow dispatching `codeAgentWorkflow` on issue labels
 - `Dockerfile` — two targets: `orchestrator` (git, ssh) and `sandbox` (git, OpenCode)
 
@@ -78,7 +78,7 @@ Required values: `temporal.address`, the LLM settings (`llm.existingSecret` or a
 
 - **Scaling sandboxes**: change `sandbox.replicas`. Each pod serves the task queue `agent-sandbox-<pod index>`, so install one release per Temporal namespace.
 - **Scaling the orchestrator**: more than one replica needs `store.type=postgres`.
-- **Network**: the sandbox `NetworkPolicy` allows DNS, Temporal (`networkPolicy.temporalPeers`), the orchestrator proxy, and HTTPS outside private ranges. Narrow `temporalPeers` to the namespace that runs Temporal.
+- **Network**: the sandbox `NetworkPolicy` allows DNS, Temporal (`networkPolicy.temporalPeers`), the orchestrator proxy, and HTTPS outside private ranges. Narrow `temporalPeers` to the namespace that runs Temporal. When `mcp.enabled` is true the chart also adds an egress-only policy for the orchestrator (DNS, Temporal, HTTPS, `mcp.egressPorts`, TCP 5432 when the store is Postgres, and TCP 22 when `git.host` is ssh). Link-local addresses are excluded. Ingress is not denied, so the proxy stays reachable.
 - **Private images**: while the packages are private, set `imagePullSecrets` to a secret that can read GHCR.
 
 ## Run locally
@@ -116,6 +116,61 @@ Set `GIT_HOST` on the orchestrator (`github`, `gitlab`, or unset for SSH fallbac
 ## Orchestrator Store
 
 By default, run keys, consumed grant `jti` entries, and uploaded patches are stored in memory/local disk (`ORCHESTRATOR_STORE=memory`). For multi-replica or restart-safe deployments, set `ORCHESTRATOR_STORE=postgres` and `DATABASE_URL`.
+
+## MCP gateway
+
+The orchestrator can expose `POST /mcp` (MCP Streamable HTTP, no session) on the same proxy as `/v1`. The sandbox sees one remote MCP server. Its tools are named `<upstream>__<tool>`. The run key is the only credential the sandbox holds; it is never forwarded upstream.
+
+The gateway is off unless `MCP_UPSTREAMS_FILE` (a path, what the chart mounts) or `MCP_UPSTREAMS` (inline JSON) is set. Setting both is an error. When neither is set, sandboxes are not given an `mcpUrl` and `POST /mcp` returns 404 `mcp gateway is disabled` without checking the key. `MCP_PUBLIC_URL` is the URL handed to sandboxes. If it is unset, a trailing `/v1` on `LLM_PUBLIC_URL` is replaced with `/mcp`.
+
+### Config
+
+```json
+{
+  "limits": { "maxCallsPerRun": 30, "maxResponseBytes": 16384, "maxRunBytes": 262144, "timeoutMs": 10000 },
+  "access": { "verified": "all", "unverified": [], "byAction": {} },
+  "upstreams": [
+    {
+      "name": "docs",
+      "url": "https://mcp.example.com/mcp",
+      "tools": ["search"],
+      "writeTools": [],
+      "limits": { "timeoutMs": 5000 },
+      "auth": { "type": "static", "tokenEnv": "MCP_TOKEN_DOCS" }
+    }
+  ]
+}
+```
+
+`name` matches `^[a-z0-9][a-z0-9-]{0,31}$` so the `__` separator stays unambiguous. `tools` is the allowlist. `limits` on an upstream override the document defaults, which override the built-in defaults (30 calls per run, 16 KiB per response, 256 KiB per run, 10 s per call). Unknown fields fail startup. A static `tokenEnv` must already be set in the environment; the chart fills it from `mcp.staticTokens`. `auth.type` `none` sends no `Authorization` header.
+
+`token-exchange` is reserved for a later change and is rejected at startup with `auth type token-exchange is not supported yet`. The auth provider interface takes the run id and initiator so that flow can be added without a new endpoint.
+
+### Which upstreams a run may call
+
+This does not come from the grant. Grant claims are a fixed set of strings in the grant library; adding a claim would need a new release of that library. `VerifiedGrant` has no action claim (the action is the fixed default `temporal:start-workflow`).
+
+`access.verified` is a list of upstream names or `"all"`. `access.unverified` is the list for runs started with `ALLOW_UNVERIFIED_RUNS` and no grant; it defaults to none. `access.byAction` is accepted and validated so a later per-action map can be turned on without a config break. It is not applied, and startup logs that. A name that is not a configured upstream fails startup. Omitted `access` means verified runs get every upstream and unverified runs get none.
+
+The chosen list, the initiator (`requestedBy` from the verified grant, otherwise `aiChat.requestedBy`, otherwise null), and the verified flag are stored once per run in `orchestrator_mcp_runs` (`ON CONFLICT DO NOTHING`). A later run-key reissue for the same run id does not change them. That table is temporary: it will be folded into the run table planned with the run-state work. Nothing about MCP is stored on the run key. `issueRunKey` adds `mcpUrl` to the activity result only when the stored list is non-empty. Workflows already in flight keep the previous `issueRunKey` arguments.
+
+### Limits and the call log
+
+Call and byte totals are derived from `orchestrator_mcp_calls`, not from the run key, so reissuing a key does not reset them. A forwarded call (`success`, `error`, `timeout`, an in-flight `pending` row, and `over_limit` when the response itself was too large) counts as one call. `blocked`, `denied`, and `over_limit` with `bytes = 0` (rejected before the call) are logged and do not count. Bytes are the sum of the `bytes` column on the counted rows.
+
+Postgres takes `pg_advisory_xact_lock(hashtextextended(run_id, 0))` and inserts the `pending` row before the upstream call, so two replicas cannot both pass the call cap. The lock is not held for the whole call: two in-flight responses can together pass the byte cap, and the one that lands second is still recorded. The memory store serializes the same check per run id. Exceeding a limit returns a tool error (`isError: true`) and the run continues. `tools/list` does not spend the budget. One upstream failing `tools/list` is skipped and logged; the rest of the list is still returned.
+
+The call log keeps one row per `tools/call`, including denied and blocked calls: run, initiator, upstream, tool, params, result count (upstream content items, or 0 when the gateway produced the result), bytes, duration ms, and outcome `success | blocked | over_limit | timeout | error | denied`. Params are redacted (the run key, the static token, bearer tokens, JWTs, and obvious token prefixes) and then truncated. Rows older than 30 days are deleted by the same sweep as the other stores. Tokens are not written to the log or to errors returned to the sandbox.
+
+### Untrusted results and write tools
+
+Text from an upstream is wrapped as `<untrusted-content source="<upstream>__<tool>">` with a one-line notice that it is data, not instructions. A marker inside the body is neutralized so it cannot close the wrapper early. Non-text content is dropped and replaced with `[non-text content omitted (<type>)]`.
+
+Write tools are not listed and are not forwarded. A tool is a write when it is named in `writeTools`, or when the upstream annotations set `readOnlyHint: false` or `destructiveHint: true`. Missing annotations are not treated as a write. The call returns `requires human approval, not available yet` and is logged as `blocked`. `classifyTool` is the only function a later approval flow should change.
+
+### Chart
+
+`mcp.enabled` defaults to false. When true, `mcp.config` is rendered into a ConfigMap mounted at `/etc/mcp/upstreams.json`, `MCP_UPSTREAMS_FILE` is set, `mcp.publicUrl` becomes `MCP_PUBLIC_URL` when non-empty, and each `mcp.staticTokens` entry is an env var from an existing Secret. `charts/temporal-code-agent/ci/mcp-gateway-values.yaml` is an example render, not a default. A sample that points at a Backstage MCP actions server lives in `examples/backstage/mcp-gateway.md`.
 
 ## Development
 

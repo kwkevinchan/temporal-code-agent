@@ -1,0 +1,12 @@
+{{- if .Values.mcp.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "tca.orchestrator" . }}-mcp
+  labels:
+    {{- include "tca.labels" . | nindent 4 }}
+    app.kubernetes.io/component: orchestrator
+data:
+  upstreams.json: |
+{{ .Values.mcp.config | toPrettyJson | indent 4 }}
+{{- end }}

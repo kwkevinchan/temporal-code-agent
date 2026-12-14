@@ -84,4 +84,45 @@ securityContext:
 {{- if and (gt (int $v.orchestrator.replicas) 1) (ne $v.store.type "postgres") -}}
 {{- fail "orchestrator.replicas > 1 needs store.type=postgres" -}}
 {{- end -}}
+{{- if $v.mcp.enabled }}
+{{- if not (kindIs "slice" (($v.mcp.config).upstreams)) }}
+{{- fail "mcp.config.upstreams must be a list when mcp.enabled is true" }}
+{{- end }}
+{{- range $name, $ref := $v.mcp.staticTokens }}
+{{- if not (regexMatch "^[A-Z_][A-Z0-9_]*$" $name) }}
+{{- fail (printf "mcp.staticTokens key %s is not an environment variable name" $name) }}
+{{- end }}
+{{- if or (not $ref.secretName) (not $ref.key) }}
+{{- fail (printf "mcp.staticTokens.%s needs secretName and key" $name) }}
+{{- end }}
+{{- end }}
+{{- range $port := $v.mcp.egressPorts }}
+{{- if not (and (kindIs "float64" $port) (ge (int $port) 1) (le (int $port) 65535)) }}
+{{- fail "mcp.egressPorts entries must be TCP ports" }}
+{{- end }}
+{{- end }}
+{{- range $i, $up := $v.mcp.config.upstreams }}
+{{- if not (regexMatch "^[a-z0-9][a-z0-9-]{0,31}$" ($up.name | default "")) }}
+{{- fail (printf "upstreams[%d].name must match ^[a-z0-9][a-z0-9-]{0,31}$" $i) }}
+{{- end }}
+{{- if not $up.url }}
+{{- fail (printf "upstreams[%d].url is required" $i) }}
+{{- end }}
+{{- if not (kindIs "slice" $up.tools) }}
+{{- fail (printf "upstreams[%d].tools must be a list" $i) }}
+{{- end }}
+{{- $auth := $up.auth | default dict }}
+{{- $type := $auth.type | default "" }}
+{{- if eq $type "token-exchange" }}
+{{- fail (printf "upstreams[%d].auth: auth type token-exchange is not supported yet" $i) }}
+{{- else if eq $type "static" }}
+{{- $tok := index $v.mcp.staticTokens ($auth.tokenEnv | default "") }}
+{{- if or (not $auth.tokenEnv) (not $tok) (not $tok.secretName) (not $tok.key) }}
+{{- fail (printf "upstreams[%d].auth.tokenEnv needs mcp.staticTokens.%s with secretName and key" $i ($auth.tokenEnv | default "")) }}
+{{- end }}
+{{- else if ne $type "none" }}
+{{- fail (printf "upstreams[%d].auth.type must be static or none" $i) }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- end -}}
