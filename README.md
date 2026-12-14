@@ -43,6 +43,7 @@ kubectl -n code-agent create secret generic llm \
   --from-literal=LLM_MODEL=example/model
 kubectl -n code-agent create secret generic gitlab-token --from-file=token=./gitlab-token
 
+# While the chart is private, log in first: helm registry login ghcr.io
 helm install code-agent oci://ghcr.io/kwkevinchan/temporal-code-agent/charts/temporal-code-agent \
   --version <version> --namespace code-agent -f values.yaml
 ```

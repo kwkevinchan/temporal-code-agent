@@ -52,6 +52,18 @@ test('discoverLiveSandboxes reads shards from release-prefixed StatefulSet pod n
   assert.deepEqual(found, ['agent-sandbox-1', 'agent-sandbox-3']);
 });
 
+test('discoverLiveSandboxes ignores sandbox-N outside the pod hostname', async () => {
+  const found = await discoverLiveSandboxes({
+    describeTaskQueue: async () => ({ pollers: [] }),
+    dnsHost: 'sandbox',
+    dns: {
+      resolve4: async () => ['10.0.0.11'],
+      reverse: async () => ['10-0-0-11.svc.team-sandbox-2.svc.cluster.local'],
+    },
+  });
+  assert.deepEqual(found, ['agent-sandbox-0']);
+});
+
 test('discoverLiveSandboxes falls back to 0..N-1 when DNS has no StatefulSet PTR', async () => {
   const found = await discoverLiveSandboxes({
     describeTaskQueue: async () => ({ pollers: [] }),

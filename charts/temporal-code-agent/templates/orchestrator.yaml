@@ -59,7 +59,7 @@ spec:
             - { name: GIT_SSH_KEY_FILE, value: /tmp/id }
             {{- else if eq $git.host "github" }}
             - { name: GIT_HOST, value: github }
-            - { name: GITHUB_APP_ID, value: {{ $git.github.appId | quote }} }
+            - { name: GITHUB_APP_ID, value: {{ $git.github.appId | int64 | quote }} }
             - { name: GITHUB_APP_PRIVATE_KEY_FILE, value: /run/git-host/{{ $git.github.key }} }
             {{- with $git.github.apiUrl }}
             - { name: GITHUB_API_URL, value: {{ . | quote }} }
