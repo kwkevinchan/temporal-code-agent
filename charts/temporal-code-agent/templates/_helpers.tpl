@@ -109,8 +109,14 @@ securityContext:
 {{- $auth := $up.auth | default dict }}
 {{- $type := $auth.type | default "" }}
 {{- if eq $type "token-exchange" }}
+{{- if not (($v.tokenExchange | default dict).enabled | default false) }}
+{{- fail (printf "upstreams[%d].auth: auth type token-exchange needs tokenExchange.enabled=true (TOKEN_EXCHANGE_ENABLED)" $i) }}
+{{- end }}
 {{- if not $auth.audience }}
 {{- fail (printf "upstreams[%d].auth.audience is required for token-exchange" $i) }}
+{{- end }}
+{{- if and (hasKey $auth "twoStageExchange") (not (kindIs "bool" $auth.twoStageExchange)) }}
+{{- fail (printf "upstreams[%d].auth.twoStageExchange must be a boolean" $i) }}
 {{- end }}
 {{- else if eq $type "static" }}
 {{- $tok := index $v.mcp.staticTokens ($auth.tokenEnv | default "") }}

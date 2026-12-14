@@ -93,9 +93,44 @@ test('memory orchestrator stores handle runKeys, patches, jtis, and expiry sweep
     maxCalls: 10,
     maxBytes: 40,
   });
-  assert.deepEqual(overBytes, { ok: false, reason: 'bytes' });
+  assert.deepEqual(overBytes, { ok: false, reason: 'bytes', scope: 'upstream' });
   assert.equal((await stores.mcpCalls.usage('wf/1')).calls, 1, 'a rejected call does not add to the count');
   assert.equal((await stores.mcpCalls.usage('wf/1')).bytes, 40);
+
+  const seeded = await stores.mcpCalls.reserveOrReject({
+    runId: 'wf/limits',
+    initiator: 'alice',
+    upstream: 'docs',
+    tool: 'search',
+    params: {},
+    maxCalls: 2,
+    maxBytes: 100,
+  });
+  assert.equal(seeded.ok, true);
+  if (!seeded.ok) return;
+  await stores.mcpCalls.finalize(seeded.id, { outcome: 'success', bytes: 40, durationMs: 1, resultCount: 1 });
+  const otherUpstream = await stores.mcpCalls.reserveOrReject({
+    runId: 'wf/limits',
+    initiator: 'alice',
+    upstream: 'notes',
+    tool: 'read',
+    params: {},
+    maxCalls: 1,
+    maxBytes: 40,
+  });
+  assert.equal(otherUpstream.ok, true, 'usage of docs does not count against the notes limits');
+  const overRun = await stores.mcpCalls.reserveOrReject({
+    runId: 'wf/limits',
+    initiator: 'alice',
+    upstream: 'other',
+    tool: 'read',
+    params: {},
+    maxCalls: 100,
+    maxBytes: 1000,
+    runMaxCalls: 2,
+    runMaxBytes: 1000,
+  });
+  assert.deepEqual(overRun, { ok: false, reason: 'calls', scope: 'run' });
 
   clock += 20_000;
   const swept = await stores.sweepExpired(clock);
@@ -108,7 +143,7 @@ test('memory orchestrator stores handle runKeys, patches, jtis, and expiry sweep
 
   clock += 31 * 24 * 60 * 60 * 1000;
   const sweptCalls = await stores.sweepExpired(clock);
-  assert.equal(sweptCalls.mcpCalls, 3);
+  assert.equal(sweptCalls.mcpCalls, 6);
   assert.equal((await stores.mcpCalls.listByRun('wf/1')).length, 0);
   await stores.close();
 });

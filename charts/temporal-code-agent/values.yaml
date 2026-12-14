@@ -110,3 +110,13 @@ mcp:
   staticTokens: {}
   # Gateway document. See the README for the schema. Rendered only when enabled.
   config: {}
+
+# Master switch for token exchange. Off by default: no env is rendered, and an
+# upstream with auth type token-exchange fails rendering. The exchange itself
+# arrives in a later change.
+tokenExchange:
+  enabled: false
+  # Existing Secret that holds the Keycloak client secret (shared with ai-chat).
+  # Rendered as TOKEN_EXCHANGE_CLIENT_SECRET only when enabled and set.
+  existingSecret: ''
+  clientSecretKey: TOKEN_EXCHANGE_CLIENT_SECRET

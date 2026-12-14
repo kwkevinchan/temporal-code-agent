@@ -586,12 +586,15 @@ test('call and byte limits return a tool error and the run keeps going', async (
   });
   try {
     const key = (await issue(stack.acts, 'run-limit', true)).key;
+    // Calls to another upstream first must not use up this upstream's own cap.
+    const other = await post(stack.port, key, rpc('tools/call', { name: 'notes__read', arguments: {} }));
+    assert.equal(other.json?.result?.isError, false);
     const first = await post(stack.port, key, rpc('tools/call', { name: 'calls__search', arguments: { q: '1' } }));
     assert.equal(first.json?.result?.isError, false);
     const second = await post(stack.port, key, rpc('tools/call', { name: 'calls__search', arguments: { q: '2' } }));
     assert.equal(second.json?.result?.isError, true);
     assert.match(toolText(second), /Call limit of 1 per run reached/);
-    assert.equal((await stack.stores.mcpCalls.usage('run-limit')).calls, 1);
+    assert.equal((await stack.stores.mcpCalls.usage('run-limit')).calls, 2);
     const listed = await post(stack.port, key, rpc('tools/list'));
     assert.equal(listed.status, 200);
     assert.ok((listed.json?.result?.tools ?? []).some(tool => tool.name === 'calls__search'));
@@ -775,6 +778,7 @@ test('runs without a ticket are automatic: no token-exchange upstream, and no in
   const notes = await startUpstream({ tools: [{ name: 'read', inputSchema: { type: 'object' } }] });
   const people = await startUpstream({ tools: [{ name: 'lookup', inputSchema: { type: 'object' } }] });
   const stack = await startStack({
+    env: { TOKEN_EXCHANGE_ENABLED: 'true' },
     access: { default: 'all', unverified: ['notes'] },
     upstreams: [
       up('notes', notes.url, ['read']),

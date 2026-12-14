@@ -7,6 +7,7 @@ import {
   type GrantVerifierFromEnvOptions,
 } from './orchestrator/grant';
 import { deriveMcpPublicUrl, loadMcpGatewayConfig } from './orchestrator/mcp/config';
+import { tokenExchangeEnabled } from './orchestrator/mcp/auth';
 import { McpGateway } from './orchestrator/mcp/gateway';
 import { runContextFromStore } from './orchestrator/mcp/runContext';
 import { LlmProxy } from './orchestrator/proxy';
@@ -40,6 +41,8 @@ export async function startOrchestrator(options: StartOrchestratorOptions = {}):
   console.log(`Orchestrator store: ${stores.kind}`);
   const llmPublicUrl = env.LLM_PUBLIC_URL ?? 'http://orchestrator:8080/v1';
   const loadedMcp = loadMcpGatewayConfig(env);
+  // Also checked when no upstream config is set, so a bad value fails startup either way.
+  if (!loadedMcp) tokenExchangeEnabled(env);
   let mcpGateway: McpGateway | undefined;
   let mcpRuntime: McpRuntime | undefined;
   if (loadedMcp) {

@@ -92,3 +92,19 @@ export function splitPrefixedToolName(name: string): { upstream: string; tool: s
   if (!UPSTREAM_NAME_RE.test(upstream) || tool.length === 0) return undefined;
   return { upstream, tool };
 }
+
+/**
+ * Decide whether a new call is over budget. The run total is checked against
+ * the run-wide limits and this upstream's usage against the upstream limits.
+ */
+export function limitRejection(
+  run: { calls: number; bytes: number },
+  upstream: { calls: number; bytes: number },
+  limits: { maxCalls: number; maxBytes: number; runMaxCalls?: number; runMaxBytes?: number },
+): { reason: 'calls' | 'bytes'; scope: 'run' | 'upstream' } | undefined {
+  if (limits.runMaxCalls !== undefined && run.calls >= limits.runMaxCalls) return { reason: 'calls', scope: 'run' };
+  if (limits.runMaxBytes !== undefined && run.bytes >= limits.runMaxBytes) return { reason: 'bytes', scope: 'run' };
+  if (upstream.calls >= limits.maxCalls) return { reason: 'calls', scope: 'upstream' };
+  if (upstream.bytes >= limits.maxBytes) return { reason: 'bytes', scope: 'upstream' };
+  return undefined;
+}

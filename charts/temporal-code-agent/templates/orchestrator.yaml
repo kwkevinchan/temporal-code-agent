@@ -89,6 +89,16 @@ spec:
               valueFrom: { secretKeyRef: { name: {{ . }}, key: ASYNC_TASK_GRANT_AUDIENCE, optional: true } }
             {{- end }}
             - { name: ALLOW_UNVERIFIED_RUNS, value: {{ .Values.grant.allowUnverifiedRuns | toString | quote }} }
+            {{- if (.Values.tokenExchange | default dict).enabled }}
+            - { name: TOKEN_EXCHANGE_ENABLED, value: "true" }
+            {{- with .Values.tokenExchange.existingSecret }}
+            - name: TOKEN_EXCHANGE_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . }}
+                  key: {{ $.Values.tokenExchange.clientSecretKey | default "TOKEN_EXCHANGE_CLIENT_SECRET" }}
+            {{- end }}
+            {{- end }}
             {{- with .Values.orchestrator.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

@@ -1,0 +1,56 @@
+# MCP gateway on, with one static token and one unauthenticated upstream,
+# Not a production default: mcp.enabled stays false in values.yaml.
+temporal:
+  address: temporal-frontend.temporal:7233
+llm:
+  baseUrl: https://llm.example.com/v1
+  apiKey: example-key
+  model: example/model
+git:
+  allowedRepos: [example-org/service]
+  ssh:
+    existingSecret: git-ssh
+grant:
+  allowUnverifiedRuns: true
+mcp:
+  enabled: true
+  publicUrl: http://code-agent-orchestrator:8080/mcp
+  staticTokens:
+    MCP_TOKEN_DOCS:
+      secretName: mcp-docs
+      key: token
+  config:
+    limits:
+      maxCallsPerRun: 30
+      maxResponseBytes: 16384
+      maxRunBytes: 262144
+      timeoutMs: 10000
+    access:
+      default: [docs, notes]
+      byAction:
+        temporal:start-workflow: [docs]
+      unverified: [notes]
+    upstreams:
+      - name: docs
+        url: https://mcp.example.com/mcp
+        tools: [search]
+        auth:
+          type: static
+          tokenEnv: MCP_TOKEN_DOCS
+      - name: notes
+        url: http://notes.example.com:8443/mcp
+        tools: [read]
+        auth:
+          type: none
+      - name: catalog
+        url: http://backstage.example.com/api/mcp-actions/v1/code-agent
+        tools: [search.query]
+        auth:
+          type: token-exchange
+          audience: code-agent
+          twoStageExchange: true
+# Token exchange switch on, with a token-exchange upstream (two-stage option set).
+# The exchange itself is not implemented yet; this only checks the chart.
+tokenExchange:
+  enabled: true
+  existingSecret: keycloak-code-agent

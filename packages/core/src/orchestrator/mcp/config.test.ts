@@ -3,6 +3,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { tokenExchangeEnabled } from './auth';
 import { deriveMcpPublicUrl, loadMcpGatewayConfig, parseMcpGatewayConfig, resolveRunUpstreams, servableUpstreams } from './config';
 
 const docs = {
@@ -59,7 +60,7 @@ test('gateway config is strict and access lists must name real upstreams', () =>
   );
 });
 
-test('static tokens are required at startup; token-exchange is parsed but not servable', () => {
+test('static tokens are required at startup; token-exchange needs the master switch', () => {
   assert.throws(
     () =>
       parseMcpGatewayConfig({
@@ -74,16 +75,31 @@ test('static tokens are required at startup; token-exchange is parsed but not se
   assert.deepEqual(loaded.config.upstreams[0].auth, { type: 'static', tokenEnv: 'MCP_TOKEN_DOCS' });
   // token-exchange is parsed so access rules can name it, but it is not served yet.
   const exchange = { ...docs, name: 'people', auth: { type: 'token-exchange', audience: 'people-api' } };
-  const withExchange = parseMcpGatewayConfig({ upstreams: [docs, exchange] });
+  // Off by default: a token-exchange upstream fails startup and says what to enable.
+  assert.throws(
+    () => parseMcpGatewayConfig({ upstreams: [docs, exchange] }),
+    /upstream "people" uses auth type token-exchange, but token exchange is disabled\. Set TOKEN_EXCHANGE_ENABLED=true/,
+  );
+  assert.throws(
+    () => parseMcpGatewayConfig({ upstreams: [docs, exchange] }, { TOKEN_EXCHANGE_ENABLED: 'false' }),
+    /token exchange is disabled/,
+  );
+  assert.throws(() => parseMcpGatewayConfig({ upstreams: [docs] }, { TOKEN_EXCHANGE_ENABLED: 'yes' }), /must be "true" or "false"/);
+  assert.equal(tokenExchangeEnabled({}), false);
+  assert.equal(tokenExchangeEnabled({ TOKEN_EXCHANGE_ENABLED: 'true' }), true);
+  // On: parsed, startup warns, not served yet.
+  const on = { TOKEN_EXCHANGE_ENABLED: 'true' };
+  const withExchange = parseMcpGatewayConfig({ upstreams: [docs, exchange] }, on);
   assert.match(withExchange.warnings[0], /people.*token-exchange, which is not supported yet/);
   assert.deepEqual(servableUpstreams(withExchange.config, ['docs', 'people']), ['docs']);
   assert.throws(
-    () => parseMcpGatewayConfig({ upstreams: [{ ...exchange, auth: { type: 'token-exchange' } }] }),
+    () => parseMcpGatewayConfig({ upstreams: [{ ...exchange, auth: { type: 'token-exchange' } }] }, on),
     /audience is required/,
   );
   // Automatic runs have no user identity, so they can never be given a token-exchange upstream.
   assert.throws(
-    () => parseMcpGatewayConfig({ upstreams: [docs, exchange], access: { default: 'all', unverified: ['people'] } }),
+    () =>
+      parseMcpGatewayConfig({ upstreams: [docs, exchange], access: { default: 'all', unverified: ['people'] } }, on),
     /access.unverified names "people", whose auth type token-exchange needs a user identity/,
   );
   assert.throws(
@@ -121,4 +137,21 @@ test('deriveMcpPublicUrl prefers MCP_PUBLIC_URL and otherwise rewrites a trailin
   assert.equal(deriveMcpPublicUrl('http://orchestrator:8080/v1', 'http://public.example/mcp/'), 'http://public.example/mcp');
   assert.equal(deriveMcpPublicUrl('http://orchestrator:8080/v1/'), 'http://orchestrator:8080/mcp');
   assert.throws(() => deriveMcpPublicUrl('http://orchestrator:8080/llm'), /does not end with \/v1/);
+});
+
+test('twoStageExchange is an optional boolean that only token-exchange upstreams may set', () => {
+  const on = { TOKEN_EXCHANGE_ENABLED: 'true' };
+  const two = { ...docs, name: 'catalog', auth: { type: 'token-exchange', audience: 'code-agent', twoStageExchange: true } };
+  assert.deepEqual(parseMcpGatewayConfig({ upstreams: [two] }, on).config.upstreams[0].auth, two.auth);
+  const off = { ...two, auth: { ...two.auth, twoStageExchange: false } };
+  assert.equal((parseMcpGatewayConfig({ upstreams: [off] }, on).config.upstreams[0].auth as { twoStageExchange?: boolean }).twoStageExchange, false);
+  assert.throws(
+    () => parseMcpGatewayConfig({ upstreams: [{ ...two, auth: { ...two.auth, twoStageExchange: 'yes' } }] }, on),
+    /twoStageExchange must be a boolean/,
+  );
+  for (const auth of [{ type: 'none', twoStageExchange: true }, { type: 'static', tokenEnv: 'T', twoStageExchange: true }]) {
+    assert.throws(() => parseMcpGatewayConfig({ upstreams: [{ ...docs, auth }] }, { T: 'x' }), /unknown field "twoStageExchange"/);
+  }
+  // With the switch off the master-switch error comes first.
+  assert.throws(() => parseMcpGatewayConfig({ upstreams: [two] }), /token exchange is disabled/);
 });

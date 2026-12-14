@@ -226,12 +226,14 @@ export class McpGateway {
       ...base,
       maxCalls: upstream.limits.maxCallsPerRun,
       maxBytes: upstream.limits.maxRunBytes,
+      runMaxCalls: this.options.config.limits.maxCallsPerRun,
+      runMaxBytes: this.options.config.limits.maxRunBytes,
     });
     if (!reserved.ok) {
       const message =
         reserved.reason === 'calls'
-          ? `Call limit of ${upstream.limits.maxCallsPerRun} per run reached.`
-          : `Byte limit of ${upstream.limits.maxRunBytes} per run reached.`;
+          ? `Call limit of ${reserved.scope === 'run' ? this.options.config.limits.maxCallsPerRun : upstream.limits.maxCallsPerRun} per run reached.`
+          : `Byte limit of ${reserved.scope === 'run' ? this.options.config.limits.maxRunBytes : upstream.limits.maxRunBytes} per run reached.`;
       return toolError(message);
     }
 

@@ -27,12 +27,33 @@ export type NoneAuthConfig = { type: 'none' };
  * Parsed so access rules and errors can name it. The provider is not
  * implemented yet: calls return "not supported yet".
  */
-export type TokenExchangeAuthConfig = { type: 'token-exchange'; audience: string; scope?: string };
+export type TokenExchangeAuthConfig = {
+  type: 'token-exchange';
+  audience: string;
+  scope?: string;
+  /**
+   * Exchange the run's Keycloak token a second time for a Backstage user token
+   * (Backstage keycloak-bearer provider). Parsed and validated only; the second
+   * exchange is not implemented yet.
+   */
+  twoStageExchange?: boolean;
+};
 export type McpAuthConfig = StaticAuthConfig | NoneAuthConfig | TokenExchangeAuthConfig;
 
 /** True for auth types that act as the run's initiator (only `token-exchange` today). */
 export function authNeedsUser(auth: McpAuthConfig): boolean {
   return auth.type === 'token-exchange';
+}
+
+/**
+ * Master switch for token exchange (`TOKEN_EXCHANGE_ENABLED`), off by default.
+ * Only "true" and "false" are accepted.
+ */
+export function tokenExchangeEnabled(env: NodeJS.ProcessEnv): boolean {
+  const raw = env.TOKEN_EXCHANGE_ENABLED?.trim();
+  if (!raw || raw === 'false') return false;
+  if (raw === 'true') return true;
+  throw new Error(`TOKEN_EXCHANGE_ENABLED must be "true" or "false" (got ${JSON.stringify(raw)})`);
 }
 
 export function createAuthProvider(auth: McpAuthConfig, env: NodeJS.ProcessEnv): UpstreamAuthProvider {

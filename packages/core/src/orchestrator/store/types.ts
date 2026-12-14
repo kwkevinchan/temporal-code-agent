@@ -95,7 +95,7 @@ export type McpRunRegister = {
  * `register` is insert-once (`ON CONFLICT DO NOTHING`): a later key reissue
  * for the same runId must not change initiator, verified, or the upstream list.
  * Interim: read only through `RunContextSource` (mcp/runContext.ts) and
- * replaced by the shared run table planned in #458 PR B.
+ * replaced by a shared run table.
  */
 export interface McpRunStore extends ExpiringStore {
   register(input: McpRunRegister): Promise<McpRunRecord>;
@@ -124,7 +124,7 @@ export type McpCallUsage = {
   bytes: number;
 };
 
-export type McpReserveResult = { ok: true; id: string } | { ok: false; reason: 'calls' | 'bytes' };
+export type McpReserveResult = { ok: true; id: string } | { ok: false; reason: 'calls' | 'bytes'; scope: 'run' | 'upstream' };
 
 export type McpCallDraft = {
   runId: string;
@@ -157,8 +157,12 @@ export interface McpCallLogStore extends ExpiringStore {
     upstream: string | null;
     tool: string;
     params: unknown;
+    /** Limits on this upstream's usage within the run. */
     maxCalls: number;
     maxBytes: number;
+    /** Limits on the whole run across all upstreams. Not checked when omitted. */
+    runMaxCalls?: number;
+    runMaxBytes?: number;
   }): Promise<McpReserveResult>;
   finalize(
     id: string,

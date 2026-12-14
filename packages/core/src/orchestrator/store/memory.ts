@@ -1,5 +1,5 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { callCountsTowardLimit } from '../mcp/limits';
+import { callCountsTowardLimit, limitRejection } from '../mcp/limits';
 import { PatchStore, type PatchStoreOptions } from '../patchStore';
 import type {
   JtiStore,
@@ -153,10 +153,14 @@ export class MemoryMcpCallLogStore implements McpCallLogStore {
     params: unknown;
     maxCalls: number;
     maxBytes: number;
+    runMaxCalls?: number;
+    runMaxBytes?: number;
   }): Promise<McpReserveResult> {
     return this.lock(args.runId, async () => {
-      const usage = this.usageOf(args.runId);
-      if (usage.calls >= args.maxCalls || usage.bytes >= args.maxBytes) {
+      const runUsage = this.usageOf(args.runId);
+      const upstreamUsage = args.upstream === null ? runUsage : this.usageOf(args.runId, args.upstream);
+      const rejection = limitRejection(runUsage, upstreamUsage, args);
+      if (rejection) {
         this.insert({
           runId: args.runId,
           initiator: args.initiator,
@@ -169,7 +173,7 @@ export class MemoryMcpCallLogStore implements McpCallLogStore {
           outcome: 'over_limit',
           createdAt: this.now(),
         });
-        return { ok: false as const, reason: usage.calls >= args.maxCalls ? 'calls' : 'bytes' };
+        return { ok: false as const, ...rejection };
       }
       const row = this.insert({
         runId: args.runId,
@@ -219,11 +223,11 @@ export class MemoryMcpCallLogStore implements McpCallLogStore {
     return removed;
   }
 
-  private usageOf(runId: string): McpCallUsage {
+  private usageOf(runId: string, upstream?: string): McpCallUsage {
     let calls = 0;
     let bytes = 0;
     for (const row of this.rows.values()) {
-      if (row.runId !== runId || !callCountsTowardLimit(row.outcome, row.bytes)) continue;
+      if (row.runId !== runId || (upstream !== undefined && row.upstream !== upstream) || !callCountsTowardLimit(row.outcome, row.bytes)) continue;
       calls += 1;
       bytes += row.bytes;
     }

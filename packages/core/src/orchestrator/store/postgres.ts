@@ -23,6 +23,7 @@ import type {
   RunKeyRecord,
   RunKeyStore,
 } from './types';
+import { limitRejection } from '../mcp/limits';
 import { MCP_CALL_RETENTION_MS } from './types';
 
 const DEFAULT_PATCH_TTL_MS = 24 * 3600_000;
@@ -272,7 +273,7 @@ const USAGE_SQL = `
          OR (outcome = 'over_limit' AND bytes > 0)
     ), 0)::int AS bytes
   FROM orchestrator_mcp_calls
-  WHERE run_id = $1
+  WHERE run_id = $1 AND ($2::text IS NULL OR upstream = $2)
 `;
 
 function mcpRunFromRow(row: {
@@ -401,13 +402,17 @@ export class PostgresMcpCallLogStore implements McpCallLogStore {
     params: unknown;
     maxCalls: number;
     maxBytes: number;
+    runMaxCalls?: number;
+    runMaxBytes?: number;
   }): Promise<McpReserveResult> {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
       await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [args.runId]);
-      const usage = await this.usageOn(client, args.runId);
-      const over = usage.calls >= args.maxCalls || usage.bytes >= args.maxBytes;
+      const runUsage = await this.usageOn(client, args.runId);
+      const upstreamUsage = args.upstream === null ? runUsage : await this.usageOn(client, args.runId, args.upstream);
+      const rejection = limitRejection(runUsage, upstreamUsage, args);
+      const over = rejection !== undefined;
       const res = await client.query(
         `INSERT INTO orchestrator_mcp_calls
            (run_id, initiator, upstream, tool, params, result_count, bytes, duration_ms, outcome, created_at)
@@ -424,7 +429,7 @@ export class PostgresMcpCallLogStore implements McpCallLogStore {
         ],
       );
       await client.query('COMMIT');
-      if (over) return { ok: false, reason: usage.calls >= args.maxCalls ? 'calls' : 'bytes' };
+      if (rejection) return { ok: false, ...rejection };
       return { ok: true, id: String(res.rows[0].id) };
     } catch (error) {
       await client.query('ROLLBACK').catch(() => undefined);
@@ -468,8 +473,8 @@ export class PostgresMcpCallLogStore implements McpCallLogStore {
     return res.rowCount ?? 0;
   }
 
-  private async usageOn(queryable: Pool | PoolClient, runId: string): Promise<McpCallUsage> {
-    const res = await queryable.query(USAGE_SQL, [runId]);
+  private async usageOn(queryable: Pool | PoolClient, runId: string, upstream?: string): Promise<McpCallUsage> {
+    const res = await queryable.query(USAGE_SQL, [runId, upstream ?? null]);
     return { calls: Number(res.rows[0]?.calls ?? 0), bytes: Number(res.rows[0]?.bytes ?? 0) };
   }
 }

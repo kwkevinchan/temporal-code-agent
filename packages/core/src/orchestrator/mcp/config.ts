@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { DEFAULT_GRANT_ACTION } from '../grant';
-import { authNeedsUser, type McpAuthConfig } from './auth';
+import { authNeedsUser, tokenExchangeEnabled, type McpAuthConfig } from './auth';
 import {
   DEFAULT_MCP_LIMITS,
   MCP_LIMIT_CEILINGS,
@@ -129,10 +129,18 @@ function parseAuth(value: unknown, path: string, env: NodeJS.ProcessEnv): McpAut
   const obj = asObject(value, path);
   const type = obj.type;
   if (type === 'token-exchange') {
-    rejectUnknown(obj, ['type', 'audience', 'scope'], path);
+    rejectUnknown(obj, ['type', 'audience', 'scope', 'twoStageExchange'], path);
     if (typeof obj.audience !== 'string' || !obj.audience.trim()) fail(`${path}.audience is required`);
     if (obj.scope !== undefined && typeof obj.scope !== 'string') fail(`${path}.scope must be a string`);
-    return { type: 'token-exchange', audience: obj.audience, ...(obj.scope ? { scope: obj.scope } : {}) };
+    if (obj.twoStageExchange !== undefined && typeof obj.twoStageExchange !== 'boolean') {
+      fail(`${path}.twoStageExchange must be a boolean`);
+    }
+    return {
+      type: 'token-exchange',
+      audience: obj.audience,
+      ...(obj.scope ? { scope: obj.scope } : {}),
+      ...(obj.twoStageExchange !== undefined ? { twoStageExchange: obj.twoStageExchange } : {}),
+    };
   }
   if (type === 'none') {
     rejectUnknown(obj, ['type'], path);
@@ -202,9 +210,17 @@ export function parseMcpGatewayConfig(value: unknown, env: NodeJS.ProcessEnv = p
     names.add(upstream.name);
   }
 
-  const warnings: string[] = upstreams
-    .filter(upstream => upstream.auth.type === 'token-exchange')
-    .map(upstream => TOKEN_EXCHANGE_WARNING(upstream.name));
+  // With the master switch off, a token-exchange upstream is a configuration error, not a warning.
+  const exchangeUpstreams = upstreams.filter(upstream => upstream.auth.type === 'token-exchange');
+  const exchangeOn = tokenExchangeEnabled(env); // also rejects an invalid value
+  if (exchangeUpstreams.length > 0 && !exchangeOn) {
+    const names = exchangeUpstreams.map(upstream => `"${upstream.name}"`).join(', ');
+    fail(
+      `upstream ${names} uses auth type token-exchange, but token exchange is disabled. ` +
+        'Set TOKEN_EXCHANGE_ENABLED=true (Helm: tokenExchange.enabled) first, or use auth type static or none.',
+    );
+  }
+  const warnings: string[] = exchangeUpstreams.map(upstream => TOKEN_EXCHANGE_WARNING(upstream.name));
   let access: McpAccessConfig;
   if (root.access === undefined) {
     access = { default: 'all', unverified: [] };
