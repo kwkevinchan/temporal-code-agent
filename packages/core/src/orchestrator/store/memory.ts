@@ -2,6 +2,17 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { PatchStore, type PatchStoreOptions } from '../patchStore';
 import type { JtiStore, OrchestratorStores, RunKeyRecord, RunKeyStore } from './types';
 
+function dropExpired<T>(entries: Map<string, T>, expiresAt: (entry: T) => number, nowMs: number): number {
+  let removed = 0;
+  for (const [key, entry] of entries) {
+    if (expiresAt(entry) <= nowMs) {
+      entries.delete(key);
+      removed += 1;
+    }
+  }
+  return removed;
+}
+
 export class MemoryRunKeyStore implements RunKeyStore {
   private readonly runs = new Map<string, RunKeyRecord>();
 
@@ -46,14 +57,7 @@ export class MemoryRunKeyStore implements RunKeyStore {
   }
 
   async sweepExpired(nowMs = this.now()): Promise<number> {
-    let removed = 0;
-    for (const [runId, run] of this.runs) {
-      if (run.expiresAt <= nowMs) {
-        this.runs.delete(runId);
-        removed += 1;
-      }
-    }
-    return removed;
+    return dropExpired(this.runs, run => run.expiresAt, nowMs);
   }
 }
 
@@ -82,14 +86,7 @@ export class MemoryJtiStore implements JtiStore {
   }
 
   async sweepExpired(nowMs = this.now()): Promise<number> {
-    let removed = 0;
-    for (const [jti, entry] of this.usedJtis) {
-      if (entry.expiresAtMs <= nowMs) {
-        this.usedJtis.delete(jti);
-        removed += 1;
-      }
-    }
-    return removed;
+    return dropExpired(this.usedJtis, entry => entry.expiresAtMs, nowMs);
   }
 }
 
