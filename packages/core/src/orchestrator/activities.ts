@@ -8,13 +8,11 @@ import {
   type VerifyGrantInput,
 } from './grant';
 import type { LlmProxy } from './proxy';
-import { isAllowed, pushPatch, type PushInput } from './git';
+import { isAllowed, pushPatch } from './git';
 import { PatchStore } from './patchStore';
 import type { PatchStoreBackend } from './store';
 
 export type OrchestratorActivities = ReturnType<typeof orchestratorActivities>;
-
-export type PushPatchFn = (input: PushInput) => ReturnType<typeof pushPatch>;
 
 /** What the sandbox may use for one run: a key for the proxy, never the LLM key. */
 export function orchestratorActivities(
@@ -22,7 +20,7 @@ export function orchestratorActivities(
   publicUrl: string,
   grantVerifier: GrantVerifier = createDefaultGrantVerifier(),
   patchStore: PatchStoreBackend = new PatchStore(),
-  pushImpl: PushPatchFn = pushPatch,
+  pushImpl: typeof pushPatch = pushPatch,
   discoveryOptions: SandboxDiscoveryOptions = {},
 ) {
   return {
