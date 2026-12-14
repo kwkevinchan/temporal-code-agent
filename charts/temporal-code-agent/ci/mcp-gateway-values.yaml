@@ -15,7 +15,6 @@ grant:
 mcp:
   enabled: true
   publicUrl: http://code-agent-orchestrator:8080/mcp
-  egressPorts: [8443]
   staticTokens:
     MCP_TOKEN_DOCS:
       secretName: mcp-docs
@@ -27,8 +26,10 @@ mcp:
       maxRunBytes: 262144
       timeoutMs: 10000
     access:
-      verified: [docs]
-      unverified: []
+      default: [docs, notes]
+      byAction:
+        temporal:start-workflow: [docs]
+      automatic: [notes]
     upstreams:
       - name: docs
         url: https://mcp.example.com/mcp

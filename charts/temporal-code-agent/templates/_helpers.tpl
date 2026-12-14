@@ -96,11 +96,6 @@ securityContext:
 {{- fail (printf "mcp.staticTokens.%s needs secretName and key" $name) }}
 {{- end }}
 {{- end }}
-{{- range $port := $v.mcp.egressPorts }}
-{{- if not (and (kindIs "float64" $port) (ge (int $port) 1) (le (int $port) 65535)) }}
-{{- fail "mcp.egressPorts entries must be TCP ports" }}
-{{- end }}
-{{- end }}
 {{- range $i, $up := $v.mcp.config.upstreams }}
 {{- if not (regexMatch "^[a-z0-9][a-z0-9-]{0,31}$" ($up.name | default "")) }}
 {{- fail (printf "upstreams[%d].name must match ^[a-z0-9][a-z0-9-]{0,31}$" $i) }}
@@ -114,14 +109,16 @@ securityContext:
 {{- $auth := $up.auth | default dict }}
 {{- $type := $auth.type | default "" }}
 {{- if eq $type "token-exchange" }}
-{{- fail (printf "upstreams[%d].auth: auth type token-exchange is not supported yet" $i) }}
+{{- if not $auth.audience }}
+{{- fail (printf "upstreams[%d].auth.audience is required for token-exchange" $i) }}
+{{- end }}
 {{- else if eq $type "static" }}
 {{- $tok := index $v.mcp.staticTokens ($auth.tokenEnv | default "") }}
 {{- if or (not $auth.tokenEnv) (not $tok) (not $tok.secretName) (not $tok.key) }}
 {{- fail (printf "upstreams[%d].auth.tokenEnv needs mcp.staticTokens.%s with secretName and key" $i ($auth.tokenEnv | default "")) }}
 {{- end }}
 {{- else if ne $type "none" }}
-{{- fail (printf "upstreams[%d].auth.type must be static or none" $i) }}
+{{- fail (printf "upstreams[%d].auth.type must be static, none or token-exchange" $i) }}
 {{- end }}
 {{- end }}
 {{- end }}

@@ -38,8 +38,8 @@ http://backstage.example.com/api/mcp-actions/v1/code-agent
 ```json
 {
   "access": {
-    "verified": ["catalog"],
-    "unverified": []
+    "default": ["catalog"],
+    "automatic": []
   },
   "upstreams": [
     {
@@ -62,8 +62,8 @@ mcp:
       key: token
   config:
     access:
-      verified: [catalog]
-      unverified: []
+      default: [catalog]
+      automatic: []
     upstreams:
       - name: catalog
         url: http://backstage.example.com/api/mcp-actions/v1/code-agent
@@ -73,4 +73,4 @@ mcp:
           tokenEnv: MCP_TOKEN_CATALOG
 ```
 
-Verified runs may call `catalog`. Unverified runs get no upstreams. `access.byAction` can be added later; it is parsed and not applied, because the grant has no action claim.
+Runs started from ai-chat with a verified grant (trigger `model`) may call `catalog`. Automatic runs (no verified grant) get no upstreams; a `static` or `none` upstream can be added to `access.automatic` if those runs should use it. `access.byAction` can narrow or widen the list for the grant action.

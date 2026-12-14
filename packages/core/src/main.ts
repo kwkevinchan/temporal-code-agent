@@ -8,6 +8,7 @@ import {
 } from './orchestrator/grant';
 import { deriveMcpPublicUrl, loadMcpGatewayConfig } from './orchestrator/mcp/config';
 import { McpGateway } from './orchestrator/mcp/gateway';
+import { runContextFromStore } from './orchestrator/mcp/runContext';
 import { LlmProxy } from './orchestrator/proxy';
 import { createOrchestratorStoresFromEnv } from './orchestrator/store';
 
@@ -46,7 +47,7 @@ export async function startOrchestrator(options: StartOrchestratorOptions = {}):
     const publicMcpUrl = deriveMcpPublicUrl(llmPublicUrl, env.MCP_PUBLIC_URL);
     mcpGateway = new McpGateway({
       config: loadedMcp.config,
-      runs: stores.mcpRuns,
+      runs: runContextFromStore(stores.mcpRuns),
       calls: stores.mcpCalls,
       env,
     });

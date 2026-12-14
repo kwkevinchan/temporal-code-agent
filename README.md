@@ -78,7 +78,7 @@ Required values: `temporal.address`, the LLM settings (`llm.existingSecret` or a
 
 - **Scaling sandboxes**: change `sandbox.replicas`. Each pod serves the task queue `agent-sandbox-<pod index>`, so install one release per Temporal namespace.
 - **Scaling the orchestrator**: more than one replica needs `store.type=postgres`.
-- **Network**: the sandbox `NetworkPolicy` allows DNS, Temporal (`networkPolicy.temporalPeers`), the orchestrator proxy, and HTTPS outside private ranges. Narrow `temporalPeers` to the namespace that runs Temporal. When `mcp.enabled` is true the chart also adds an egress-only policy for the orchestrator (DNS, Temporal, HTTPS, `mcp.egressPorts`, TCP 5432 when the store is Postgres, and TCP 22 when `git.host` is ssh). Link-local addresses are excluded. Ingress is not denied, so the proxy stays reachable.
+- **Network**: the sandbox `NetworkPolicy` allows DNS, Temporal (`networkPolicy.temporalPeers`), the orchestrator proxy, and HTTPS outside private ranges. Narrow `temporalPeers` to the namespace that runs Temporal. The chart puts no egress policy on the orchestrator, so with `mcp.enabled` it can reach MCP upstreams; sandboxes reach them only through `/mcp` on the orchestrator and never hold upstream credentials.
 - **Private images**: while the packages are private, set `imagePullSecrets` to a secret that can read GHCR.
 
 ## Run locally
@@ -128,7 +128,7 @@ The gateway is off unless `MCP_UPSTREAMS_FILE` (a path, what the chart mounts) o
 ```json
 {
   "limits": { "maxCallsPerRun": 30, "maxResponseBytes": 16384, "maxRunBytes": 262144, "timeoutMs": 10000 },
-  "access": { "verified": "all", "unverified": [], "byAction": {} },
+  "access": { "default": "all", "byAction": { "temporal:start-workflow": ["docs"] }, "automatic": [] },
   "upstreams": [
     {
       "name": "docs",
@@ -144,15 +144,20 @@ The gateway is off unless `MCP_UPSTREAMS_FILE` (a path, what the chart mounts) o
 
 `name` matches `^[a-z0-9][a-z0-9-]{0,31}$` so the `__` separator stays unambiguous. `tools` is the allowlist. `limits` on an upstream override the document defaults, which override the built-in defaults (30 calls per run, 16 KiB per response, 256 KiB per run, 10 s per call). Unknown fields fail startup. A static `tokenEnv` must already be set in the environment; the chart fills it from `mcp.staticTokens`. `auth.type` `none` sends no `Authorization` header.
 
-`token-exchange` is reserved for a later change and is rejected at startup with `auth type token-exchange is not supported yet`. The auth provider interface takes the run id and initiator so that flow can be added without a new endpoint.
+`token-exchange` (`audience`, optional `scope`) is parsed so access rules can name it, but it is not implemented yet: startup logs a warning, its tools are not listed, and a call returns `uses auth type token-exchange, which is not supported yet`. The auth provider interface takes the run id, initiator and trigger so that flow can be added without a new endpoint.
 
 ### Which upstreams a run may call
 
-This does not come from the grant. Grant claims are a fixed set of strings in the grant library; adding a claim would need a new release of that library. `VerifiedGrant` has no action claim (the action is the fixed default `temporal:start-workflow`).
+This comes from orchestrator config, not from the grant. Grant claims are a fixed set of strings in the grant library; adding a claim would need a new release of that library, so the grant is unchanged.
 
-`access.verified` is a list of upstream names or `"all"`. `access.unverified` is the list for runs started with `ALLOW_UNVERIFIED_RUNS` and no grant; it defaults to none. `access.byAction` is accepted and validated so a later per-action map can be turned on without a config break. It is not applied, and startup logs that. A name that is not a configured upstream fails startup. Omitted `access` means verified runs get every upstream and unverified runs get none.
+Each run has a trigger:
 
-The chosen list, the initiator (`requestedBy` from the verified grant, otherwise `aiChat.requestedBy`, otherwise null), and the verified flag are stored once per run in `orchestrator_mcp_runs` (`ON CONFLICT DO NOTHING`). A later run-key reissue for the same run id does not change them. That table is temporary: it will be folded into the run table planned with the run-state work. Nothing about MCP is stored on the run key. `issueRunKey` adds `mcpUrl` to the activity result only when the stored list is non-empty. Workflows already in flight keep the previous `issueRunKey` arguments.
+- `model`: a verified grant (ai-chat dispatched it after the session owner confirmed). The initiator is the grant's `requestedBy`.
+- `automatic`: everything else (`ALLOW_UNVERIFIED_RUNS` without a grant, CI or review triggers). There is no initiator: `aiChat.requestedBy` on the input is caller-supplied and is never used as the initiator without a verified grant.
+
+`model` runs get `access.byAction[<grant action>]` when present, otherwise `access.default` (a list of upstream names or `"all"`). The grant verifier only accepts grants for its configured action (`temporal:start-workflow`), so that is the action every verified run has. `automatic` runs get `access.automatic`, which defaults to none and may only name upstreams whose auth does not act as a user (`static`, `none`); naming a `token-exchange` upstream there fails startup. A call from an automatic run to a `token-exchange` upstream returns `This run was triggered automatically and has no user identity, so upstream "<name>" cannot be used.` and is logged as `denied`. A name that is not a configured upstream fails startup. Omitted `access` means `model` runs get every upstream and `automatic` runs get none.
+
+The gateway reads run-level context only through `RunContextSource.get(runId) -> { initiator, verified, trigger, upstreams }`. For now it is backed by an interim table, `orchestrator_mcp_runs` (initiator, verified, upstream list, expiry; the trigger is derived from `verified`), written once per run by `issueRunKey` (`ON CONFLICT DO NOTHING`), so a later run-key reissue does not change it. It will be replaced by the shared run table planned with the human-wait work; only the `RunContextSource` implementation changes. Nothing about MCP is stored on the run key. `issueRunKey` adds `mcpUrl` to the activity result only when the run has an upstream the gateway can serve. The context rides on the existing `issueRunKey` call (extra activity arguments do not affect replay; a new activity would).
 
 ### Limits and the call log
 

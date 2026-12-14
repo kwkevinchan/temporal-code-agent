@@ -1,8 +1,9 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { RunKeyRecord } from '../store/types';
-import type { McpCallLogStore, McpCallOutcome, McpRunStore } from '../store/types';
+import type { McpCallLogStore, McpCallOutcome } from '../store/types';
 import { createAuthProvider, type McpRunAuthContext, type UpstreamAuthProvider } from './auth';
 import type { McpGatewayConfig, McpUpstreamConfig } from './config';
+import type { RunContextSource } from './runContext';
 import { classifyTool, DEFAULT_MAX_MCP_REQUEST_BYTES, MCP_PROTOCOL_VERSION, prefixToolName, splitPrefixedToolName } from './limits';
 import { redactForLog, redactText } from './redact';
 import { McpUpstreamClient, UpstreamCallError } from './upstream';
@@ -10,7 +11,8 @@ import { renderToolContent, UNTRUSTED_NOTICE } from './wrap';
 
 export type McpGatewayOptions = {
   config: McpGatewayConfig;
-  runs: McpRunStore;
+  /** Run-level context. Interim backing store; see {@link RunContextSource}. */
+  runs: RunContextSource;
   calls: McpCallLogStore;
   env?: NodeJS.ProcessEnv;
   maxRequestBytes?: number;
@@ -128,12 +130,13 @@ export class McpGateway {
   }
 
   private async runContext(run: RunKeyRecord): Promise<McpRunAuthContext & { allowed: Set<string> }> {
-    const record = await this.options.runs.find(run.runId);
+    const context = await this.options.runs.get(run.runId);
     return {
       runId: run.runId,
-      initiator: record?.initiator ?? null,
-      verified: record?.verified === true,
-      allowed: new Set(record?.upstreams ?? []),
+      initiator: context?.initiator ?? null,
+      verified: context?.verified === true,
+      trigger: context?.trigger ?? 'automatic',
+      allowed: new Set(context?.upstreams ?? []),
     };
   }
 
@@ -141,6 +144,7 @@ export class McpGateway {
     const listed = await Promise.all(
       this.options.config.upstreams.map(async upstream => {
         if (!ctx.allowed.has(upstream.name)) return [];
+        if (this.unavailable(upstream, ctx)) return [];
         try {
           const tools = await this.client(upstream, ctx).listTools();
           return tools.flatMap(tool => this.publishedTool(upstream, tool));
@@ -205,9 +209,14 @@ export class McpGateway {
       });
       return toolError(message);
     };
+    if (upstream && ctx.trigger === 'automatic' && this.providers.get(upstream.name)?.needsUser) {
+      return deny(this.unavailable(upstream, ctx)!);
+    }
     if (!split || !upstream || !ctx.allowed.has(split.upstream)) {
       return deny(`Tool "${name}" is not available for this run.`);
     }
+    const unavailable = this.unavailable(upstream, ctx);
+    if (unavailable) return deny(unavailable);
     const allowlisted = upstream.tools.includes(split.tool);
     const listedWrite = upstream.writeTools.includes(split.tool);
     if (!allowlisted && !listedWrite) return deny(`Tool "${name}" is not available for this run.`);
@@ -251,6 +260,22 @@ export class McpGateway {
       console.error(`mcp upstream ${upstream.name} tools/call ${failure.outcome}: ${this.safe(error, upstream, secrets)}`);
       return toolError(failure.message(upstream));
     }
+  }
+
+  /**
+   * Why this upstream cannot serve this run, or undefined when it can. Auth that acts as the
+   * initiator needs a user identity, which automatic runs do not have.
+   */
+  private unavailable(upstream: McpUpstreamConfig, ctx: McpRunAuthContext): string | undefined {
+    const provider = this.providers.get(upstream.name);
+    if (!provider?.needsUser) return undefined;
+    if (ctx.trigger === 'automatic' || !ctx.initiator) {
+      return `This run was triggered automatically and has no user identity, so upstream "${upstream.name}" cannot be used.`;
+    }
+    if (provider.headers(ctx) === undefined) {
+      return `Upstream "${upstream.name}" uses auth type ${provider.type}, which is not supported yet.`;
+    }
+    return undefined;
   }
 
   private async blocked(
@@ -310,7 +335,7 @@ export class McpGateway {
     if (!provider) throw new Error(`no auth provider for upstream ${upstream.name}`);
     return new McpUpstreamClient({
       url: upstream.url,
-      headers: provider.headers(ctx),
+      headers: provider.headers(ctx) ?? {},
       timeoutMs: upstream.limits.timeoutMs,
       maxResponseBytes: upstream.limits.maxResponseBytes,
       fetchImpl: this.fetchImpl,

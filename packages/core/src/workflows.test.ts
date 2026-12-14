@@ -608,7 +608,7 @@ test('issueRunKey receives the verified grant identity and threads mcpUrl into e
   assert.equal(sandbox.executed[0].input.runKey, 'rk-test');
 });
 
-test('unverified run passes aiChat.requestedBy and omits mcpUrl when the key has none', async () => {
+test('unverified run never passes aiChat.requestedBy as the initiator and omits mcpUrl when the key has none', async () => {
   const sandbox = new FakeSandboxProvider({
     execResult: { summary: 'no gateway', artifacts: [] },
   });
@@ -626,7 +626,7 @@ test('unverified run passes aiChat.requestedBy and omits mcpUrl when the key has
     ],
     deps,
   );
-  assert.deepEqual(calls.issued[0].mcp, { verified: false, requestedBy: 'user:default/carol' });
+  assert.deepEqual(calls.issued[0].mcp, { verified: false, requestedBy: null });
   assert.equal(sandbox.executed[0].input.mcpUrl, undefined);
 });
 

@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
-import type { McpAuthConfig } from './auth';
+import { DEFAULT_GRANT_ACTION } from '../grant';
+import { authNeedsUser, type McpAuthConfig } from './auth';
 import {
   DEFAULT_MCP_LIMITS,
   MCP_LIMIT_CEILINGS,
@@ -21,19 +22,20 @@ export type McpUpstreamConfig = {
 };
 
 /**
- * Which configured upstreams a run may call.
+ * Which configured upstreams a run may call. This comes from orchestrator
+ * config, not from the grant: grant claims are a fixed set of strings in the
+ * grant library, and adding one would need a new release of that library.
  *
- * `byAction` is accepted and validated so a later change can key the list off
- * the grant action without a config break. It is not applied: the verified
- * grant has no action claim (the action is a fixed string in the grant
- * library, and adding a claim would need a new release of that library).
- * Verified runs use `verified`. Unverified runs (ALLOW_UNVERIFIED_RUNS, no
- * grant) use `unverified`, which defaults to none.
+ * - Verified runs (trigger `model`): `byAction[<grant action>]` when present,
+ *   else `default`. The grant verifier only accepts grants for its configured
+ *   action (`DEFAULT_GRANT_ACTION`), so that is the action of every verified run.
+ * - Automatic runs (no verified grant): `automatic`, which defaults to none and
+ *   may only name upstreams whose auth does not act as a user (`static`, `none`).
  */
 export type McpAccessConfig = {
-  verified: string[] | 'all';
-  unverified: string[];
+  default: string[] | 'all';
   byAction?: Record<string, string[] | 'all'>;
+  automatic: string[];
 };
 
 export type McpGatewayConfig = {
@@ -47,8 +49,8 @@ export type LoadedMcpConfig = {
   warnings: string[];
 };
 
-const BY_ACTION_WARNING =
-  'access.byAction is not applied. The verified grant has no action claim, so a per-action list cannot be selected without changing the grant library. Verified runs use access.verified; unverified runs use access.unverified.';
+const TOKEN_EXCHANGE_WARNING = (name: string) =>
+  `upstream "${name}" uses auth type token-exchange, which is not supported yet; calls to it return an error`;
 
 function fail(message: string): never {
   throw new Error(message);
@@ -124,7 +126,10 @@ function parseAuth(value: unknown, path: string, env: NodeJS.ProcessEnv): McpAut
   const obj = asObject(value, path);
   const type = obj.type;
   if (type === 'token-exchange') {
-    fail(`${path}: auth type token-exchange is not supported yet`);
+    rejectUnknown(obj, ['type', 'audience', 'scope'], path);
+    if (typeof obj.audience !== 'string' || !obj.audience.trim()) fail(`${path}.audience is required`);
+    if (obj.scope !== undefined && typeof obj.scope !== 'string') fail(`${path}.scope must be a string`);
+    return { type: 'token-exchange', audience: obj.audience, ...(obj.scope ? { scope: obj.scope } : {}) };
   }
   if (type === 'none') {
     rejectUnknown(obj, ['type'], path);
@@ -194,17 +199,24 @@ export function parseMcpGatewayConfig(value: unknown, env: NodeJS.ProcessEnv = p
     names.add(upstream.name);
   }
 
-  const warnings: string[] = [];
+  const warnings: string[] = upstreams
+    .filter(upstream => upstream.auth.type === 'token-exchange')
+    .map(upstream => TOKEN_EXCHANGE_WARNING(upstream.name));
   let access: McpAccessConfig;
   if (root.access === undefined) {
-    access = { verified: 'all', unverified: [] };
+    access = { default: 'all', automatic: [] };
   } else {
     const obj = asObject(root.access, 'access');
-    rejectUnknown(obj, ['verified', 'unverified', 'byAction'], 'access');
-    if (obj.verified === undefined) fail('access.verified is required');
-    const verified = parseAccessList(obj.verified, 'access.verified', names);
-    const unverified =
-      obj.unverified === undefined ? [] : parseNameList(obj.unverified, 'access.unverified', names);
+    rejectUnknown(obj, ['default', 'byAction', 'automatic'], 'access');
+    if (obj.default === undefined) fail('access.default is required');
+    const defaults = parseAccessList(obj.default, 'access.default', names);
+    const automatic = obj.automatic === undefined ? [] : parseNameList(obj.automatic, 'access.automatic', names);
+    for (const name of automatic) {
+      const upstream = upstreams.find(item => item.name === name)!;
+      if (authNeedsUser(upstream.auth)) {
+        fail(`access.automatic names "${name}", whose auth type ${upstream.auth.type} needs a user identity that automatic runs do not have`);
+      }
+    }
     let byAction: McpAccessConfig['byAction'];
     if (obj.byAction !== undefined) {
       const actions = asObject(obj.byAction, 'access.byAction');
@@ -213,9 +225,8 @@ export function parseMcpGatewayConfig(value: unknown, env: NodeJS.ProcessEnv = p
         if (!action.trim()) fail('access.byAction has an empty action name');
         byAction[action] = parseAccessList(list, `access.byAction.${action}`, names);
       }
-      warnings.push(BY_ACTION_WARNING);
     }
-    access = { verified, unverified, ...(byAction ? { byAction } : {}) };
+    access = { default: defaults, automatic, ...(byAction ? { byAction } : {}) };
   }
 
   return { config: { upstreams, access, limits }, warnings };
@@ -249,12 +260,23 @@ export function loadMcpGatewayConfig(env: NodeJS.ProcessEnv = process.env): Load
   return parseMcpGatewayConfig(parsed, env);
 }
 
-/** Upstream names this run may call. `byAction` is intentionally ignored. */
-export function resolveRunUpstreams(config: McpGatewayConfig, verified: boolean): string[] {
-  if (verified) {
-    return config.access.verified === 'all' ? config.upstreams.map(upstream => upstream.name) : [...config.access.verified];
-  }
-  return [...config.access.unverified];
+/** Upstream names a run may call, from `access` (see {@link McpAccessConfig}). */
+export function resolveRunUpstreams(
+  config: McpGatewayConfig,
+  verified: boolean,
+  action: string = DEFAULT_GRANT_ACTION,
+): string[] {
+  if (!verified) return [...config.access.automatic];
+  const list = config.access.byAction?.[action] ?? config.access.default;
+  return list === 'all' ? config.upstreams.map(upstream => upstream.name) : [...list];
+}
+
+/** Upstreams in `names` the gateway can serve today (token-exchange is not implemented yet). */
+export function servableUpstreams(config: McpGatewayConfig, names: readonly string[]): string[] {
+  return names.filter(name => {
+    const upstream = config.upstreams.find(item => item.name === name);
+    return upstream !== undefined && upstream.auth.type !== 'token-exchange';
+  });
 }
 
 /**

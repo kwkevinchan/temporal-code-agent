@@ -14,6 +14,9 @@ export type UpstreamToolResult = {
   bytes: number;
 };
 
+/** Byte cap for upstream initialize and tools/list responses, which carry tool schemas. */
+export const MAX_UPSTREAM_CONTROL_BYTES = 1024 * 1024;
+
 export class UpstreamCallError extends Error {
   constructor(
     readonly kind: 'timeout' | 'http' | 'protocol' | 'too_large',
@@ -141,7 +144,9 @@ export class McpUpstreamClient {
 
     let read: { text: string; bytes: number; overflow: boolean };
     try {
-      read = await readCapped(response, this.options.maxResponseBytes, signal);
+      // maxResponseBytes limits tool results. initialize and tools/list (schemas) get a larger fixed cap.
+      const cap = method === 'tools/call' ? this.options.maxResponseBytes : Math.max(this.options.maxResponseBytes, MAX_UPSTREAM_CONTROL_BYTES);
+      read = await readCapped(response, cap, signal);
     } catch (error) {
       if (error instanceof UpstreamCallError) throw error;
       if (isTimeout(error, signal)) throw new UpstreamCallError('timeout', method, 'upstream timed out');
@@ -180,7 +185,16 @@ export class McpUpstreamClient {
     return { result: record.result, bytes: read.bytes };
   }
 
+  /** One deadline for the whole operation (initialize, tools/list and tools/call together). */
   private timeoutSignal(): AbortSignal {
+    if (this.deadline) return this.deadline;
+    this.deadline = this.composeDeadline();
+    return this.deadline;
+  }
+
+  private deadline?: AbortSignal;
+
+  private composeDeadline(): AbortSignal {
     const timeout = AbortSignal.timeout(this.options.timeoutMs);
     const parent = this.options.signal;
     if (!parent) return timeout;

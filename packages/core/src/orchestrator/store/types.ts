@@ -75,7 +75,7 @@ export type McpCallOutcome =
 
 export type McpRunRecord = {
   runId: string;
-  /** `requestedBy` from the verified grant, else the input's aiChat.requestedBy, else null. */
+  /** `requestedBy` from a verified grant; null for runs without one. */
   initiator: string | null;
   verified: boolean;
   upstreams: string[];
@@ -94,7 +94,8 @@ export type McpRunRegister = {
  * Per-run MCP context, separate from the run key.
  * `register` is insert-once (`ON CONFLICT DO NOTHING`): a later key reissue
  * for the same runId must not change initiator, verified, or the upstream list.
- * This table is folded into the run table planned in #458 PR B.
+ * Interim: read only through `RunContextSource` (mcp/runContext.ts) and
+ * replaced by the shared run table planned in #458 PR B.
  */
 export interface McpRunStore extends ExpiringStore {
   register(input: McpRunRegister): Promise<McpRunRecord>;

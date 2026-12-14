@@ -7,7 +7,7 @@ import {
   type VerifiedGrant,
   type VerifyGrantInput,
 } from './grant';
-import { resolveRunUpstreams, type McpGatewayConfig } from './mcp/config';
+import { resolveRunUpstreams, servableUpstreams, type McpGatewayConfig } from './mcp/config';
 import type { LlmProxy } from './proxy';
 import { isAllowed, pushPatch } from './git';
 import { PatchStore } from './patchStore';
@@ -52,16 +52,18 @@ export function orchestratorActivities(
       const key = await proxy.issue(args.runId, args.ttlSeconds * 1000, args.maxTokens);
       const issued: RunKey = { key, baseUrl: publicUrl };
       if (!mcp || !args.mcp) return issued;
-      const requestedBy = args.mcp.requestedBy;
+      const verified = args.mcp.verified === true;
+      // Only a verified grant names the initiator. Anything else is caller-supplied and dropped.
+      const requestedBy = verified ? args.mcp.requestedBy : null;
       const initiator = typeof requestedBy === 'string' && requestedBy.trim() ? requestedBy.trim() : null;
       const stored = await mcp.runs.register({
         runId: args.runId,
         initiator,
-        verified: args.mcp.verified === true,
-        upstreams: resolveRunUpstreams(mcp.config, args.mcp.verified === true),
+        verified,
+        upstreams: resolveRunUpstreams(mcp.config, verified),
         ttlMs: args.ttlSeconds * 1000,
       });
-      if (stored.upstreams.length === 0) return issued;
+      if (servableUpstreams(mcp.config, stored.upstreams).length === 0) return issued;
       return { ...issued, mcpUrl: mcp.publicUrl };
     },
     /** Lists live sandbox task queues (`agent-sandbox-<N>`) so workflow replay stays deterministic. */

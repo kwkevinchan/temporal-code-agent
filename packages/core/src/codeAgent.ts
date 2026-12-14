@@ -1,4 +1,4 @@
-import { ApplicationFailure, patched } from '@temporalio/workflow';
+import { ApplicationFailure } from '@temporalio/workflow';
 import {
   DEFAULT_MAX_VERIFY_ATTEMPTS,
   type AgentResult,
@@ -15,21 +15,6 @@ import {
 import { truncateHeadTail } from './truncate';
 
 export const MAX_SANDBOX_RETRIES = 2;
-
-/**
- * Unit tests call the workflow function outside a Temporal activation, where
- * `patched` throws. Replay of a history recorded before this field existed
- * takes the false branch and keeps the old activity arguments.
- */
-function includeMcpContext(): boolean {
-  try {
-    return patched('mcp-run-context');
-  } catch (error) {
-    const message = error instanceof Error ? error.message : '';
-    if (message.includes('Workflow Execution') || message.includes('Workflow.patch')) return true;
-    throw error;
-  }
-}
 const ATTEMPT_TTL_SECONDS = 45 * 60;
 const MAX_FINAL_SUMMARY_CHARS = 2000;
 const MAX_FILES_LIST_CHARS = 400;
@@ -107,16 +92,17 @@ export async function runCodeAgentWorkflow(
   // Size TTL across failover attempts (which reset coder verify rounds from 1: up to
   // (MAX_SANDBOX_RETRIES + 1) * maxAttempts * 60m for coder, (MAX_SANDBOX_RETRIES + 1) * 45m
   // for researcher). Token budget stays shared across failover attempts; finally revokes immediately.
-  // `patched` keeps runs already in flight on the previous issueRunKey arguments.
-  // A new activity would change the command sequence and fail replay.
-  const requestedBy = verifiedGrant.verified ? verifiedGrant.requestedBy : (input.aiChat?.requestedBy ?? null);
+  // MCP run context rides on the existing issueRunKey call: a new activity would change the
+  // command sequence and fail replay, extra activity arguments do not. The initiator comes only
+  // from a verified grant; input.aiChat on its own is caller-supplied and never trusted.
+  const requestedBy = verifiedGrant.verified ? verifiedGrant.requestedBy : null;
   const { key, baseUrl, mcpUrl } = await deps.orchestrator.issueRunKey({
     runId,
     ttlSeconds: coder
       ? (MAX_SANDBOX_RETRIES + 1) * maxAttempts * 60 * 60
       : (MAX_SANDBOX_RETRIES + 1) * ATTEMPT_TTL_SECONDS,
     maxTokens: coder ? 200_000 * maxAttempts : 200_000,
-    ...(includeMcpContext() ? { mcp: { verified: verifiedGrant.verified, requestedBy } } : {}),
+    mcp: { verified: verifiedGrant.verified, requestedBy },
   });
   // The start of a run id is a timestamp (UUIDv7): only the end is unique.
   const taskId = info.runId.replace(/-/g, '').slice(-12).toLowerCase();

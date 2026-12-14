@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { deriveMcpPublicUrl, loadMcpGatewayConfig, parseMcpGatewayConfig, resolveRunUpstreams } from './config';
+import { deriveMcpPublicUrl, loadMcpGatewayConfig, parseMcpGatewayConfig, resolveRunUpstreams, servableUpstreams } from './config';
 
 const docs = {
   name: 'docs',
@@ -16,15 +16,15 @@ test('gateway config is strict and access lists must name real upstreams', () =>
   const loaded = parseMcpGatewayConfig({
     upstreams: [docs, { name: 'notes', url: 'https://notes.example/mcp', tools: ['read.item'], auth: { type: 'none' } }],
     access: {
-      verified: ['docs'],
-      unverified: [],
+      default: ['docs'],
+      automatic: [],
       byAction: { 'temporal:start-workflow': ['notes'] },
     },
   });
-  assert.match(loaded.warnings[0], /byAction is not applied/);
-  assert.deepEqual(loaded.config.access.byAction, { 'temporal:start-workflow': ['notes'] });
-  // The grant has no action claim, so byAction is stored and ignored.
-  assert.deepEqual(resolveRunUpstreams(loaded.config, true), ['docs']);
+  assert.deepEqual(loaded.warnings, []);
+  // Verified grants always carry the verifier's action, so byAction for it wins over default.
+  assert.deepEqual(resolveRunUpstreams(loaded.config, true), ['notes']);
+  assert.deepEqual(resolveRunUpstreams(loaded.config, true, 'other:action'), ['docs']);
   assert.deepEqual(resolveRunUpstreams(loaded.config, false), []);
 
   const defaults = parseMcpGatewayConfig({ upstreams: [docs] });
@@ -50,7 +50,7 @@ test('gateway config is strict and access lists must name real upstreams', () =>
     /without "__"/,
   );
   assert.throws(
-    () => parseMcpGatewayConfig({ upstreams: [docs], access: { verified: ['missing'], unverified: [] } }),
+    () => parseMcpGatewayConfig({ upstreams: [docs], access: { default: ['missing'], automatic: [] } }),
     /not a configured upstream/,
   );
   assert.throws(
@@ -59,7 +59,7 @@ test('gateway config is strict and access lists must name real upstreams', () =>
   );
 });
 
-test('static tokens are required at startup and token-exchange is rejected', () => {
+test('static tokens are required at startup; token-exchange is parsed but not servable', () => {
   assert.throws(
     () =>
       parseMcpGatewayConfig({
@@ -72,12 +72,19 @@ test('static tokens are required at startup and token-exchange is rejected', () 
     { MCP_TOKEN_DOCS: 'static-token-value' },
   );
   assert.deepEqual(loaded.config.upstreams[0].auth, { type: 'static', tokenEnv: 'MCP_TOKEN_DOCS' });
+  // token-exchange is parsed so access rules can name it, but it is not served yet.
+  const exchange = { ...docs, name: 'people', auth: { type: 'token-exchange', audience: 'people-api' } };
+  const withExchange = parseMcpGatewayConfig({ upstreams: [docs, exchange] });
+  assert.match(withExchange.warnings[0], /people.*token-exchange, which is not supported yet/);
+  assert.deepEqual(servableUpstreams(withExchange.config, ['docs', 'people']), ['docs']);
   assert.throws(
-    () =>
-      parseMcpGatewayConfig({
-        upstreams: [{ ...docs, auth: { type: 'token-exchange', tokenUrl: 'https://idp.example/token' } }],
-      }),
-    /auth type token-exchange is not supported yet/,
+    () => parseMcpGatewayConfig({ upstreams: [{ ...exchange, auth: { type: 'token-exchange' } }] }),
+    /audience is required/,
+  );
+  // Automatic runs have no user identity, so they can never be given a token-exchange upstream.
+  assert.throws(
+    () => parseMcpGatewayConfig({ upstreams: [docs, exchange], access: { default: 'all', automatic: ['people'] } }),
+    /access.automatic names "people", whose auth type token-exchange needs a user identity/,
   );
   assert.throws(
     () => parseMcpGatewayConfig({ upstreams: [{ ...docs, auth: { type: 'other' } }] }),
