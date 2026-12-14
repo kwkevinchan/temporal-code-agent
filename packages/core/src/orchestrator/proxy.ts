@@ -1,0 +1,153 @@
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { DEFAULT_MAX_PATCH_BYTES, type PatchRef } from '../config';
+import { MemoryRunKeyStore, type RunKeyStore } from './store';
+
+/**
+ * The only place that holds the LLM key. The sandbox gets a short-lived key per
+ * run, good for this proxy only. The proxy picks the model, caps the tokens of
+ * one run and refuses a key after it is revoked or expired.
+ */
+export type ProxyOptions = {
+  /** Upstream OpenAI-compatible base URL, e.g. https://api.example.com/v1 */
+  upstreamBaseUrl: string;
+  upstreamKey: string;
+  /** The model every request is rewritten to, whatever the client asked for. */
+  model: string;
+  now?: () => number;
+  /** Backing store for run keys and token usage (defaults to in-memory). */
+  runKeyStore?: RunKeyStore;
+  /** Serves GET /bundle/<repo>/<encoded-branch> (supports multi-level GitLab groups) to a holder of a live run key. */
+  bundle?: (repo: string, branch: string) => Promise<Buffer>;
+  /** Accepts POST /patches from a holder of a live run key so patches stay out of workflow history. */
+  savePatch?: (data: Buffer) => Promise<PatchRef>;
+  /** Maximum accepted bytes on POST /patches (defaults to DEFAULT_MAX_PATCH_BYTES). */
+  maxPatchBytes?: number;
+};
+
+export class LlmProxy {
+  private readonly runKeys: RunKeyStore;
+  private server?: Server;
+  private readonly now: () => number;
+
+  constructor(private readonly options: ProxyOptions) {
+    this.now = options.now ?? Date.now;
+    this.runKeys = options.runKeyStore ?? new MemoryRunKeyStore(this.now);
+  }
+
+  /** A new key for one run. `runId` is the Temporal workflow id plus attempt. */
+  issue(runId: string, ttlMs: number, maxTokens: number): Promise<string> {
+    return this.runKeys.issue(runId, ttlMs, maxTokens);
+  }
+
+  revoke(runId: string): Promise<{ used: number } | undefined> {
+    return this.runKeys.revoke(runId);
+  }
+
+  listen(port: number, host = '0.0.0.0'): Promise<number> {
+    this.server = createServer((req, res) => {
+      this.handle(req, res).catch(error => {
+        console.error('proxy error', error);
+        if (!res.headersSent) res.writeHead(502, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'upstream failed' } }));
+      });
+    });
+    return new Promise(resolve => {
+      this.server!.listen(port, host, () => resolve((this.server!.address() as { port: number }).port));
+    });
+  }
+
+  close(): Promise<void> {
+    return new Promise(resolve => (this.server ? this.server.close(() => resolve()) : resolve()));
+  }
+
+  private deny(res: ServerResponse, status: number, message: string) {
+    res.writeHead(status, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: { message } }));
+  }
+
+  private async handle(req: IncomingMessage, res: ServerResponse) {
+    if (req.method === 'GET' && req.url === '/health') return void res.writeHead(200).end('ok');
+    const bundle = req.method === 'GET' ? /^\/bundle\/(.+)\/([^/]+)$/.exec(req.url ?? '') : null;
+    if (bundle && this.options.bundle) {
+      const given = /^Bearer (.+)$/.exec(req.headers.authorization ?? '')?.[1] ?? '';
+      const holder = await this.runKeys.findByKey(given);
+      if (!holder || holder.revoked || this.now() > holder.expiresAt) return this.deny(res, 401, 'unknown or expired key');
+      try {
+        const data = await this.options.bundle(bundle[1], decodeURIComponent(bundle[2]));
+        res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': data.length });
+        return void res.end(data);
+      } catch (error) {
+        return this.deny(res, 403, (error as Error).message);
+      }
+    }
+    if (req.method === 'POST' && req.url === '/patches' && this.options.savePatch) {
+      const given = /^Bearer (.+)$/.exec(req.headers.authorization ?? '')?.[1] ?? '';
+      const holder = await this.runKeys.findByKey(given);
+      if (!holder || holder.revoked || this.now() > holder.expiresAt) return this.deny(res, 401, 'unknown or expired key');
+      const limit = this.options.maxPatchBytes ?? DEFAULT_MAX_PATCH_BYTES;
+      const declared = Number(req.headers['content-length']);
+      if (Number.isFinite(declared) && declared > limit) {
+        res.writeHead(413, { 'content-type': 'application/json', connection: 'close' });
+        return void res.end(JSON.stringify({ error: { message: `patch is larger than ${limit} bytes` } }));
+      }
+      const chunks: Buffer[] = [];
+      let total = 0;
+      for await (const part of req) {
+        const buf = Buffer.isBuffer(part) ? part : Buffer.from(part);
+        total += buf.byteLength;
+        if (total > limit) {
+          res.writeHead(413, { 'content-type': 'application/json', connection: 'close' });
+          return void res.end(JSON.stringify({ error: { message: `patch is larger than ${limit} bytes` } }));
+        }
+        chunks.push(buf);
+      }
+      try {
+        const ref = await this.options.savePatch(Buffer.concat(chunks, total));
+        res.writeHead(201, { 'content-type': 'application/json' });
+        return void res.end(JSON.stringify(ref));
+      } catch (error) {
+        return this.deny(res, 400, (error as Error).message);
+      }
+    }
+    if (req.method !== 'POST' || !req.url?.endsWith('/chat/completions')) {
+      return this.deny(res, 404, 'only chat completions');
+    }
+    const bearer = /^Bearer (.+)$/.exec(req.headers.authorization ?? '')?.[1] ?? '';
+    const run = await this.runKeys.findByKey(bearer);
+    if (!run) return this.deny(res, 401, 'unknown key');
+    if (run.revoked || this.now() > run.expiresAt) return this.deny(res, 401, 'key expired or revoked');
+    if (run.used >= run.maxTokens) return this.deny(res, 429, `token limit of ${run.maxTokens} reached for this run`);
+
+    let raw = '';
+    for await (const part of req) raw += part;
+    const body = JSON.parse(raw || '{}');
+    body.model = this.options.model;
+    // Keep one answer from using the rest of the budget.
+    body.max_tokens = Math.min(Number(body.max_tokens) || 8192, Math.max(256, run.maxTokens - run.used));
+    if (body.stream) body.stream_options = { ...body.stream_options, include_usage: true };
+
+    const upstream = await fetch(`${this.options.upstreamBaseUrl.replace(/\/$/, '')}/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${this.options.upstreamKey}` },
+      body: JSON.stringify(body),
+    });
+    res.writeHead(upstream.status, { 'content-type': upstream.headers.get('content-type') ?? 'application/json' });
+    let tail = '';
+    const decoder = new TextDecoder();
+    for await (const chunk of upstream.body as unknown as AsyncIterable<Uint8Array>) {
+      res.write(chunk);
+      tail = (tail + decoder.decode(chunk, { stream: true })).slice(-4000);
+    }
+    res.end();
+    const tokens = usageOf(tail);
+    if (tokens > 0) {
+      await this.runKeys.addUsage(run.runId, tokens);
+    }
+  }
+}
+
+/** total_tokens from the last JSON body or the last SSE chunk that has usage. */
+export function usageOf(tail: string): number {
+  const matches = [...tail.matchAll(/"total_tokens"\s*:\s*(\d+)/g)];
+  return matches.length ? Number(matches[matches.length - 1][1]) : 0;
+}

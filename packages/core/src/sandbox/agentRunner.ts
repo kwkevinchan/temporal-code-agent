@@ -1,0 +1,39 @@
+export type AgentRole = 'coder' | 'researcher';
+
+export type AgentRunInput = {
+  /** Checked-out git worktree directory the agent runs in. */
+  workdir: string;
+  /** Task specification or question for the agent. */
+  spec: string;
+  /** Execution role: coder may edit/run commands; researcher is read-only. */
+  role: AgentRole;
+  /** Orchestrator proxy base URL (OpenAI-compatible). */
+  llmBaseUrl: string;
+  /** Short-lived per-run proxy bearer key. */
+  runKey: string;
+  /** Hard wall-clock limit in seconds. */
+  maxSeconds: number;
+  /** Optional abort signal from the Temporal activity context. */
+  signal?: AbortSignal;
+};
+
+export type AgentRunResult = {
+  /** Final summary text returned by the agent. */
+  summary: string;
+  /** One-line summaries of shell commands run by the agent. */
+  bashLog: string[];
+  /** Head-tail truncated raw output from the agent process. */
+  rawOutput: string;
+};
+
+/**
+ * Abstraction over the CLI/coding agent executed inside a sandbox workspace
+ * (OpenCode today; Claude Code, Aider, etc. in the future).
+ *
+ * Sandbox activities own workspace locking, read-only chmod, heartbeats, and
+ * patch collection; runners only configure, invoke, and parse the agent.
+ */
+export interface AgentRunner {
+  readonly name: string;
+  run(input: AgentRunInput): Promise<AgentRunResult>;
+}

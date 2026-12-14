@@ -1,0 +1,127 @@
+# Optional example: disposable Postgres for repositories whose verify/tests require a database.
+# NOT included in the default deployment and completely isolated from any orchestrator database.
+#
+# Apply when needed:
+#   kubectl apply -f examples/sandbox-pg/sandbox-pg.yaml
+#
+# Example repository `.code-agent.json` verify configuration:
+# (Note: sandbox container env vars are not passed to verify commands; pass DATABASE_URL inline.)
+# {
+#   "verify": [
+#     "npm ci --no-audit --no-fund",
+#     "DATABASE_URL=postgres://sandbox:sandbox@sandbox-pg.code-agent.svc.cluster.local:5432/sandbox_test npm test"
+#   ]
+# }
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sandbox-pg
+  namespace: code-agent
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: sandbox-pg
+  template:
+    metadata:
+      labels:
+        app: sandbox-pg
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 70
+        runAsGroup: 70
+        fsGroup: 70
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgres
+          image: postgres:16-alpine
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          env:
+            - { name: POSTGRES_USER, value: sandbox }
+            - { name: POSTGRES_PASSWORD, value: sandbox }
+            - { name: POSTGRES_DB, value: sandbox_test }
+            - { name: PGDATA, value: /var/lib/postgresql/data/pgdata }
+          ports:
+            - containerPort: 5432
+          readinessProbe:
+            exec:
+              command: [pg_isready, -U, sandbox, -d, sandbox_test]
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+          volumeMounts:
+            - { name: pgdata, mountPath: /var/lib/postgresql/data }
+            - { name: run, mountPath: /var/run/postgresql }
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - name: pgdata
+          emptyDir: {}
+        - name: run
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sandbox-pg
+  namespace: code-agent
+spec:
+  type: ClusterIP
+  selector:
+    app: sandbox-pg
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: 5432
+---
+# Only sandbox pods may connect to sandbox-pg on TCP 5432; no other pod (including orchestrator) can reach it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sandbox-pg-ingress
+  namespace: code-agent
+spec:
+  podSelector:
+    matchLabels:
+      app: sandbox-pg
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: sandbox
+      ports:
+        - protocol: TCP
+          port: 5432
+  egress: []
+---
+# Additive egress policy allowing sandbox pods to reach sandbox-pg on TCP 5432.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sandbox-egress-pg
+  namespace: code-agent
+spec:
+  podSelector:
+    matchLabels:
+      app: sandbox
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: sandbox-pg
+      ports:
+        - protocol: TCP
+          port: 5432

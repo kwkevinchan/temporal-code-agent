@@ -1,0 +1,160 @@
+import { strict as assert } from 'node:assert';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync } from 'node:fs';
+import { access, constants, mkdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import type { AgentRunInput, AgentRunner } from '@temporal-code-agent/core/agentRunner';
+import { createSandboxActivities } from './activities';
+import { createAgentRunner, OpenCodeRunner } from './openCodeRunner';
+
+function initTempGitRepo(root: string, workspaceKey: string, taskId: string): string {
+  const workdir = join(root, 'sessions', workspaceKey, taskId);
+  execFileSync('mkdir', ['-p', workdir]);
+  execFileSync('git', ['init', '-q'], { cwd: workdir });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: workdir });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: workdir });
+  execFileSync('sh', ['-c', 'echo hello > README.md'], { cwd: workdir });
+  execFileSync('git', ['add', 'README.md'], { cwd: workdir });
+  execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: workdir });
+  return workdir;
+}
+
+test('createAgentRunner returns OpenCodeRunner by default and rejects unknown runners', () => {
+  assert.ok(createAgentRunner('opencode') instanceof OpenCodeRunner);
+  assert.ok(createAgentRunner('') instanceof OpenCodeRunner);
+  assert.throws(() => createAgentRunner('unknown-agent'), /Unsupported AGENT_RUNNER/);
+});
+
+test('runAgent enforces read-only chmod, restores permissions in finally, and sends heartbeats using a fake AgentRunner', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agent-runner-ro-'));
+  try {
+    const workdir = initTempGitRepo(root, 'ws-ro', 't1');
+    await mkdir(join(root, 'locks'), { recursive: true });
+    const heartbeats: unknown[] = [];
+    const seenInputs: AgentRunInput[] = [];
+    let writeFailedAsReadOnly = false;
+
+    const fakeRunner: AgentRunner = {
+      name: 'fake',
+      async run(input) {
+        seenInputs.push(input);
+        // Inside a researcher run, the worktree must be read-only.
+        try {
+          await writeFile(join(input.workdir, 'forbidden.txt'), 'nope');
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException).code;
+          if (code === 'EACCES' || code === 'EPERM') {
+            writeFailedAsReadOnly = true;
+          }
+        }
+        await new Promise(resolve => setTimeout(resolve, 40));
+        return {
+          summary: 'Read-only findings',
+          bashLog: [],
+          rawOutput: 'raw',
+        };
+      },
+    };
+
+    const controller = new AbortController();
+    const acts = createSandboxActivities({
+      runner: fakeRunner,
+      heartbeatMs: 15,
+      lockFilePath: key => join(root, 'locks', `${key}.lock`),
+      getContext: () => ({
+        heartbeat: details => heartbeats.push(details),
+        cancellationSignal: controller.signal,
+      }),
+    });
+
+    const result = await acts.runAgent({
+      workspaceKey: 'ws-ro',
+      subagentType: 'researcher',
+      path: workdir,
+      spec: 'Explain README',
+      llmBaseUrl: 'http://orchestrator:8080/v1',
+      runKey: 'rk-1',
+      maxSeconds: 60,
+    });
+
+    assert.equal(result.summary, 'Read-only findings');
+    assert.deepEqual(result.artifacts, []);
+    assert.equal(seenInputs.length, 1);
+    assert.equal(seenInputs[0].role, 'researcher');
+    assert.equal(seenInputs[0].workdir, workdir);
+    assert.equal(writeFailedAsReadOnly, true, 'researcher worktree must be read-only during run');
+    assert.equal(heartbeats[0], 'queued');
+    assert.ok(heartbeats.includes('running'), `expected periodic running heartbeat, got ${JSON.stringify(heartbeats)}`);
+
+    // Permissions must be restored to writable in finally.
+    await access(workdir, constants.W_OK);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('runAgent serializes same-workspaceKey runs with flock using a fake AgentRunner', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agent-runner-flock-'));
+  try {
+    const dir1 = initTempGitRepo(root, 'shared-key', 't1');
+    const dir2 = initTempGitRepo(root, 'shared-key', 't2');
+    await mkdir(join(root, 'locks'), { recursive: true });
+
+    const timeline: string[] = [];
+    const fakeRunner: AgentRunner = {
+      name: 'fake',
+      async run(input) {
+        const tag = input.spec;
+        timeline.push(`start:${tag}`);
+        await new Promise(resolve => setTimeout(resolve, 60));
+        timeline.push(`end:${tag}`);
+        return { summary: `done ${tag}`, bashLog: [`$ echo ${tag} -> exit 0`], rawOutput: '' };
+      },
+    };
+
+    const acts = createSandboxActivities({
+      runner: fakeRunner,
+      heartbeatMs: 500,
+      lockFilePath: key => join(root, 'locks', `${key}.lock`),
+      getContext: () => ({
+        heartbeat: () => {},
+        cancellationSignal: new AbortController().signal,
+      }),
+    });
+
+    const [r1, r2] = await Promise.all([
+      acts.runAgent({
+        workspaceKey: 'shared-key',
+        subagentType: 'coder',
+        path: dir1,
+        spec: 'first',
+        llmBaseUrl: 'http://orchestrator:8080/v1',
+        runKey: 'rk-1',
+        maxSeconds: 60,
+      }),
+      acts.runAgent({
+        workspaceKey: 'shared-key',
+        subagentType: 'coder',
+        path: dir2,
+        spec: 'second',
+        llmBaseUrl: 'http://orchestrator:8080/v1',
+        runKey: 'rk-2',
+        maxSeconds: 60,
+      }),
+    ]);
+
+    assert.equal(r1.summary, 'done first');
+    assert.equal(r2.summary, 'done second');
+    assert.deepEqual(r1.artifacts, [{ name: 'bash', description: '$ echo first -> exit 0' }]);
+    // Second run must not start until first finishes (non-overlapping).
+    assert.ok(
+      (timeline[0] === 'start:first' && timeline[1] === 'end:first' && timeline[2] === 'start:second') ||
+        (timeline[0] === 'start:second' && timeline[1] === 'end:second' && timeline[2] === 'start:first'),
+      `expected serialized flock execution, got ${JSON.stringify(timeline)}`,
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

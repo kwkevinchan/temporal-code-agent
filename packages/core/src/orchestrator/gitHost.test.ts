@@ -1,0 +1,523 @@
+import { strict as assert } from 'node:assert';
+import { execFileSync } from 'node:child_process';
+import { createVerify, generateKeyPairSync } from 'node:crypto';
+import { mkdtempSync } from 'node:fs';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { ApplicationFailure } from '@temporalio/activity';
+import { pushPatch } from './git';
+import {
+  createGitHostFromEnv,
+  GitHubHost,
+  GitLabHost,
+  redactSecrets,
+  SshGitHost,
+  type GitHost,
+  type GitRemoteCredential,
+} from './gitHost';
+import { LlmProxy } from './proxy';
+
+function initBareAndSeedRepo(root: string): { bareDir: string; seedDir: string } {
+  const bareDir = join(root, 'remote.git');
+  const seedDir = join(root, 'seed');
+  execFileSync('git', ['init', '--bare', '-q', bareDir]);
+  execFileSync('git', ['clone', '-q', bareDir, seedDir]);
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: seedDir });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: seedDir });
+  execFileSync('git', ['checkout', '-q', '-b', 'main'], { cwd: seedDir });
+  execFileSync('mkdir', ['-p', '.github/workflows', '.gitlab', 'src', 'ci'], { cwd: seedDir });
+  execFileSync('sh', ['-c', 'echo "export const x = 1;" > src/app.ts'], { cwd: seedDir });
+  execFileSync('sh', ['-c', 'echo "name: ci" > .github/workflows/ci.yml'], { cwd: seedDir });
+  execFileSync('sh', ['-c', 'echo "stages: [test]" > .gitlab-ci.yml'], { cwd: seedDir });
+  execFileSync('sh', ['-c', 'echo "job: true" > .gitlab/template.yml'], { cwd: seedDir });
+  execFileSync('sh', ['-c', 'echo "include: true" > ci/shared.yml'], { cwd: seedDir });
+  execFileSync('git', ['add', '.'], { cwd: seedDir });
+  execFileSync('git', ['commit', '-q', '-m', 'initial'], { cwd: seedDir });
+  execFileSync('git', ['push', '-q', 'origin', 'main'], { cwd: seedDir });
+  return { bareDir, seedDir };
+}
+
+function makePatchFromSeed(seedDir: string, mutate: () => void): string {
+  mutate();
+  execFileSync('git', ['add', '-A'], { cwd: seedDir });
+  const patch = execFileSync('git', ['diff', '--cached', '-M', 'HEAD'], { cwd: seedDir, encoding: 'utf8' });
+  execFileSync('git', ['reset', '--hard', '-q', 'HEAD'], { cwd: seedDir });
+  execFileSync('git', ['clean', '-fdq'], { cwd: seedDir });
+  return patch;
+}
+
+function wrapHostWithLocalBareRemote(inner: GitHost, bareDir: string): GitHost {
+  return {
+    name: inner.name,
+    defaultBlockedPaths: inner.defaultBlockedPaths,
+    validateRepo: repo => inner.validateRepo(repo),
+    branchUrls: (repo, base, branch) => inner.branchUrls(repo, base, branch),
+    openChange: input => inner.openChange(input),
+    async getRemoteCredential(): Promise<GitRemoteCredential> {
+      return { url: bareDir, cleanUrl: bareDir };
+    },
+  };
+}
+
+test('GitHubHost exchanges RS256 App JWT for installation token, refreshes before expiry, and opens PR idempotently', async () => {
+  const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const pem = privateKey.export({ type: 'pkcs1', format: 'pem' }).toString();
+  const pubPem = publicKey.export({ type: 'pkcs1', format: 'pem' }).toString();
+
+  let nowMs = Date.parse('2026-12-14T00:00:00.000Z');
+  let tokenIssueCount = 0;
+  let createPrCalls = 0;
+  const openPrs: Array<{ html_url: string; number: number }> = [];
+
+  const fakeFetch: typeof fetch = async (input, init) => {
+    const url = String(input);
+    const method = init?.method ?? 'GET';
+    const auth = (init?.headers as Record<string, string>)?.authorization ?? '';
+
+    if (url === 'https://api.github.com/repos/octo/demo/installation' && method === 'GET') {
+      assert.ok(auth.startsWith('Bearer '));
+      const jwt = auth.slice('Bearer '.length);
+      const [h, p, s] = jwt.split('.');
+      const verifier = createVerify('RSA-SHA256');
+      verifier.update(`${h}.${p}`);
+      verifier.end();
+      assert.equal(verifier.verify(pubPem, Buffer.from(s, 'base64url')), true, 'App JWT signature must be valid RS256');
+      const payload = JSON.parse(Buffer.from(p, 'base64url').toString('utf8'));
+      assert.equal(payload.iss, '4242');
+      return new Response(JSON.stringify({ id: 9001 }), { status: 200 });
+    }
+
+    if (url === 'https://api.github.com/app/installations/9001/access_tokens' && method === 'POST') {
+      tokenIssueCount += 1;
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      assert.deepEqual(body, { repositories: ['demo'] });
+      const expiresAt = new Date(nowMs + 60 * 60 * 1000).toISOString();
+      return new Response(
+        JSON.stringify({ token: `ghs_secret_token_${tokenIssueCount}`, expires_at: expiresAt }),
+        { status: 201 },
+      );
+    }
+
+    if (url.startsWith('https://api.github.com/repos/octo/demo/pulls?') && method === 'GET') {
+      return new Response(JSON.stringify(openPrs), { status: 200 });
+    }
+
+    if (url === 'https://api.github.com/repos/octo/demo/pulls' && method === 'POST') {
+      createPrCalls += 1;
+      const pr = { html_url: 'https://github.com/octo/demo/pull/77', number: 77 };
+      openPrs.push(pr);
+      return new Response(JSON.stringify(pr), { status: 201 });
+    }
+
+    throw new Error(`unexpected fetch: ${method} ${url}`);
+  };
+
+  const host = new GitHubHost({
+    appId: '4242',
+    privateKeyPem: pem,
+    fetchImpl: fakeFetch,
+    now: () => nowMs,
+  });
+
+  // First credential fetch mints token #1; second call 10m later reuses cached token.
+  const cred1 = await host.getRemoteCredential('octo/demo');
+  assert.ok(cred1.url.includes('x-access-token:ghs_secret_token_1@github.com/octo/demo.git'));
+  assert.equal(cred1.cleanUrl, 'https://github.com/octo/demo.git');
+  nowMs += 10 * 60 * 1000;
+  const cred1Cached = await host.getRemoteCredential('octo/demo');
+  assert.equal(cred1Cached.url, cred1.url);
+  assert.equal(tokenIssueCount, 1);
+
+  // Advance to 56m (within 5m refresh margin) -> must refresh token #2.
+  nowMs += 46 * 60 * 1000;
+  const cred2 = await host.getRemoteCredential('octo/demo');
+  assert.ok(cred2.url.includes('ghs_secret_token_2'));
+  assert.equal(tokenIssueCount, 2);
+
+  // Open PR creates PR #77; retrying openChange returns existing PR without POSTing again.
+  const pr1 = await host.openChange({
+    repo: 'octo/demo',
+    baseBranch: 'main',
+    headBranch: 'code-agent/ws-1',
+    title: 'Fix bug',
+  });
+  assert.deepEqual(pr1, { changeUrl: 'https://github.com/octo/demo/pull/77', changeNumber: 77 });
+  assert.equal(createPrCalls, 1);
+  assert.ok(!JSON.stringify(pr1).includes('ghs_secret_token'));
+
+  const prRetry = await host.openChange({
+    repo: 'octo/demo',
+    baseBranch: 'main',
+    headBranch: 'code-agent/ws-1',
+    title: 'Fix bug',
+  });
+  assert.deepEqual(prRetry, pr1);
+  assert.equal(createPrCalls, 1, 'must not reopen PR when one is already open for the branch');
+});
+
+test('GitLabHost supports self-hosted URL, multi-level groups, idempotent MR creation, and clear auth errors without leaking token', async () => {
+  const secretToken = 'glpat-super-secret-value-12345';
+  let createMrCalls = 0;
+  const openMrs: Array<{ web_url: string; iid: number }> = [];
+  let forceAuthStatus: number | undefined;
+
+  const fakeFetch: typeof fetch = async (input, init) => {
+    const url = String(input);
+    const method = init?.method ?? 'GET';
+    const headers = init?.headers as Record<string, string>;
+    assert.equal(headers['PRIVATE-TOKEN'], secretToken);
+
+    if (forceAuthStatus) {
+      return new Response(`{"message":"401 Unauthorized ${secretToken}"}`, { status: forceAuthStatus });
+    }
+
+    const encodedProject = encodeURIComponent('corp/platform/payments/api');
+    const base = `https://gitlab.internal.example.com/api/v4/projects/${encodedProject}/merge_requests`;
+
+    if (url.startsWith(`${base}?`) && method === 'GET') {
+      return new Response(JSON.stringify(openMrs), { status: 200 });
+    }
+    if (url === base && method === 'POST') {
+      createMrCalls += 1;
+      const mr = {
+        web_url: 'https://gitlab.internal.example.com/corp/platform/payments/api/-/merge_requests/19',
+        iid: 19,
+      };
+      openMrs.push(mr);
+      return new Response(JSON.stringify(mr), { status: 201 });
+    }
+    throw new Error(`unexpected fetch: ${method} ${url}`);
+  };
+
+  const host = new GitLabHost({
+    baseUrl: 'https://gitlab.internal.example.com/',
+    token: secretToken,
+    fetchImpl: fakeFetch,
+  });
+
+  const repo = 'corp/platform/payments/api';
+  assert.equal(host.validateRepo(repo), true);
+  assert.equal(host.validateRepo('single'), false);
+  assert.equal(host.validateRepo('corp/../escape'), false);
+
+  const cred = await host.getRemoteCredential(repo);
+  assert.equal(
+    cred.url,
+    `https://oauth2:${secretToken}@gitlab.internal.example.com/corp/platform/payments/api.git`,
+  );
+  assert.equal(cred.cleanUrl, 'https://gitlab.internal.example.com/corp/platform/payments/api.git');
+
+  const mr1 = await host.openChange({
+    repo,
+    baseBranch: 'main',
+    headBranch: 'code-agent/pay-1',
+    title: 'Add health check',
+  });
+  assert.deepEqual(mr1, {
+    changeUrl: 'https://gitlab.internal.example.com/corp/platform/payments/api/-/merge_requests/19',
+    changeNumber: 19,
+  });
+  assert.equal(createMrCalls, 1);
+  assert.ok(!JSON.stringify(mr1).includes(secretToken));
+
+  const mrRetry = await host.openChange({
+    repo,
+    baseBranch: 'main',
+    headBranch: 'code-agent/pay-1',
+    title: 'Add health check',
+  });
+  assert.deepEqual(mrRetry, mr1);
+  assert.equal(createMrCalls, 1, 'must reuse existing open MR on retry');
+
+  // Expired/unauthorized token throws clear error without leaking token value.
+  forceAuthStatus = 401;
+  await assert.rejects(
+    host.openChange({
+      repo,
+      baseBranch: 'main',
+      headBranch: 'code-agent/pay-2',
+      title: 'Should fail',
+    }),
+    (err: unknown) => {
+      const msg = (err as Error).message;
+      assert.match(msg, /HTTP 401/);
+      assert.match(msg, /expired, revoked, or lacks required scopes/);
+      assert.ok(!msg.includes(secretToken), 'error must never leak GitLab token');
+      return true;
+    },
+  );
+});
+
+test('pushPatch blocks CI config paths (add, modify, delete, rename in/out, GIT_BLOCKED_PATHS) without committing or pushing', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'git-block-test-'));
+  const prevAllowed = process.env.GIT_ALLOWED_REPOS;
+  process.env.GIT_ALLOWED_REPOS = 'octo/demo,corp/sub/app';
+  try {
+    const { bareDir, seedDir } = initBareAndSeedRepo(root);
+    const orchDir = join(root, 'orch');
+    await mkdir(orchDir, { recursive: true });
+
+    const githubStub: GitHost = wrapHostWithLocalBareRemote(
+      new GitHubHost({
+        appId: '1',
+        privateKeyPem: 'unused',
+        fetchImpl: async () => new Response('[]', { status: 200 }),
+      }),
+      bareDir,
+    );
+    const gitlabStub: GitHost = wrapHostWithLocalBareRemote(
+      new GitLabHost({
+        token: 'unused',
+        fetchImpl: async () => new Response('[]', { status: 200 }),
+      }),
+      bareDir,
+    );
+
+    const cases: Array<{ name: string; host: GitHost; repo: string; extra?: string[]; patch: string; expectPath: string }> = [
+      {
+        name: 'GitHub add workflow',
+        host: githubStub,
+        repo: 'octo/demo',
+        patch: makePatchFromSeed(seedDir, () => {
+          execFileSync('sh', ['-c', 'echo "name: evil" > .github/workflows/evil.yml'], { cwd: seedDir });
+        }),
+        expectPath: '.github/workflows/evil.yml',
+      },
+      {
+        name: 'GitHub modify workflow',
+        host: githubStub,
+        repo: 'octo/demo',
+        patch: makePatchFromSeed(seedDir, () => {
+          execFileSync('sh', ['-c', 'echo "run: evil" >> .github/workflows/ci.yml'], { cwd: seedDir });
+        }),
+        expectPath: '.github/workflows/ci.yml',
+      },
+      {
+        name: 'GitHub delete workflow',
+        host: githubStub,
+        repo: 'octo/demo',
+        patch: makePatchFromSeed(seedDir, () => {
+          execFileSync('rm', ['.github/workflows/ci.yml'], { cwd: seedDir });
+        }),
+        expectPath: '.github/workflows/ci.yml',
+      },
+      {
+        name: 'GitHub rename out of workflows',
+        host: githubStub,
+        repo: 'octo/demo',
+        patch: makePatchFromSeed(seedDir, () => {
+          execFileSync('git', ['mv', '.github/workflows/ci.yml', 'src/moved.yml'], { cwd: seedDir });
+        }),
+        expectPath: '.github/workflows/ci.yml',
+      },
+      {
+        name: 'GitHub rename into workflows',
+        host: githubStub,
+        repo: 'octo/demo',
+        patch: makePatchFromSeed(seedDir, () => {
+          execFileSync('git', ['mv', 'src/app.ts', '.github/workflows/injected.yml'], { cwd: seedDir });
+        }),
+        expectPath: '.github/workflows/injected.yml',
+      },
+      {
+        name: 'GitLab modify .gitlab-ci.yml',
+        host: gitlabStub,
+        repo: 'corp/sub/app',
+        patch: makePatchFromSeed(seedDir, () => {
+          execFileSync('sh', ['-c', 'echo "evil: true" >> .gitlab-ci.yml'], { cwd: seedDir });
+        }),
+        expectPath: '.gitlab-ci.yml',
+      },
+      {
+        name: 'GitLab modify .gitlab/**',
+        host: gitlabStub,
+        repo: 'corp/sub/app',
+        patch: makePatchFromSeed(seedDir, () => {
+          execFileSync('sh', ['-c', 'echo "evil: true" >> .gitlab/template.yml'], { cwd: seedDir });
+        }),
+        expectPath: '.gitlab/template.yml',
+      },
+      {
+        name: 'Extra GIT_BLOCKED_PATHS',
+        host: gitlabStub,
+        repo: 'corp/sub/app',
+        extra: ['ci/**'],
+        patch: makePatchFromSeed(seedDir, () => {
+          execFileSync('sh', ['-c', 'echo "evil: true" >> ci/shared.yml'], { cwd: seedDir });
+        }),
+        expectPath: 'ci/shared.yml',
+      },
+    ];
+
+    for (let i = 0; i < cases.length; i++) {
+      const c = cases[i];
+      const branch = `code-agent/blocked-${i}`;
+      await assert.rejects(
+        pushPatch(
+          { repo: c.repo, baseBranch: 'main', branch, patch: c.patch, title: c.name },
+          { host: c.host, dir: orchDir, extraBlockedPaths: c.extra ?? [] },
+        ),
+        (err: unknown) => {
+          assert.ok(err instanceof ApplicationFailure, `${c.name}: expected ApplicationFailure`);
+          assert.equal(err.nonRetryable, true);
+          assert.equal(err.type, 'BlockedPath');
+          assert.ok(err.message.includes(c.expectPath), `${c.name}: expected ${c.expectPath} in "${err.message}"`);
+          return true;
+        },
+      );
+      const refs = execFileSync('git', ['branch', '--list', branch], { cwd: bareDir, encoding: 'utf8' }).trim();
+      assert.equal(refs, '', `${c.name}: blocked patch must not push branch ${branch}`);
+    }
+
+    // Allowed normal file change succeeds under SSH fallback without changeUrl.
+    const sshFallback = wrapHostWithLocalBareRemote(new SshGitHost(), bareDir);
+    const okPatch = makePatchFromSeed(seedDir, () => {
+      execFileSync('sh', ['-c', 'echo "export const y = 2;" >> src/app.ts'], { cwd: seedDir });
+    });
+    const pushed = await pushPatch(
+      { repo: 'octo/demo', baseBranch: 'main', branch: 'code-agent/ok-1', patch: okPatch, title: 'Add y' },
+      { host: sshFallback, dir: orchDir, extraBlockedPaths: [] },
+    );
+    assert.equal(pushed.branchUrl, 'https://github.com/octo/demo/tree/code-agent/ok-1');
+    assert.equal(pushed.compareUrl, 'https://github.com/octo/demo/compare/main...code-agent/ok-1?expand=1');
+    assert.equal(pushed.changeUrl, undefined);
+    assert.equal(pushed.changeNumber, undefined);
+    assert.deepEqual(pushed.files, ['src/app.ts']);
+  } finally {
+    if (prevAllowed === undefined) delete process.env.GIT_ALLOWED_REPOS;
+    else process.env.GIT_ALLOWED_REPOS = prevAllowed;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('createGitHostFromEnv defaults to SSH fallback when GIT_HOST is unset and redactSecrets scrubs tokens', async () => {
+  const ssh = createGitHostFromEnv({});
+  assert.equal(ssh.name, 'ssh');
+  assert.deepEqual(await ssh.openChange({ repo: 'o/r', baseBranch: 'main', headBranch: 'b', title: 't' }), {});
+
+  const scrubbed = redactSecrets(
+    'fatal: unable to access https://oauth2:glpat-xyz999@gitlab.example.com/a/b.git/ token=glpat-xyz999',
+    ['glpat-xyz999'],
+  );
+  assert.ok(!scrubbed.includes('glpat-xyz999'));
+  assert.ok(scrubbed.includes('[REDACTED]'));
+});
+
+test('pushPatch is idempotent on retry for identical tree and rejects different content on same branch', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'git-retry-test-'));
+  const prevAllowed = process.env.GIT_ALLOWED_REPOS;
+  process.env.GIT_ALLOWED_REPOS = 'octo/demo';
+  try {
+    const { bareDir, seedDir } = initBareAndSeedRepo(root);
+    const orchDir = join(root, 'orch');
+    await mkdir(orchDir, { recursive: true });
+
+    let createPrCalls = 0;
+    let failFirstOpen = true;
+    const openPrs: Array<{ changeUrl: string; changeNumber: number }> = [];
+
+    const host: GitHost = {
+      name: 'github',
+      defaultBlockedPaths: ['.github/workflows/**'],
+      validateRepo: () => true,
+      branchUrls: (repo, base, branch) => ({
+        branchUrl: `https://github.com/${repo}/tree/${branch}`,
+        compareUrl: `https://github.com/${repo}/compare/${base}...${branch}?expand=1`,
+      }),
+      async getRemoteCredential() {
+        return { url: bareDir, cleanUrl: bareDir };
+      },
+      async openChange() {
+        if (failFirstOpen) {
+          failFirstOpen = false;
+          throw new Error('GitHub API 503 temporary outage');
+        }
+        if (openPrs.length > 0) return openPrs[0];
+        createPrCalls += 1;
+        const created = { changeUrl: 'https://github.com/octo/demo/pull/88', changeNumber: 88 };
+        openPrs.push(created);
+        return created;
+      },
+    };
+
+    const patch1 = makePatchFromSeed(seedDir, () => {
+      execFileSync('sh', ['-c', 'echo "export const retryOk = true;" >> src/app.ts'], { cwd: seedDir });
+    });
+
+    // Attempt 1 pushes branch, then openChange fails with transient 503.
+    await assert.rejects(
+      pushPatch(
+        { repo: 'octo/demo', baseBranch: 'main', branch: 'code-agent/retry-1', patch: patch1, title: 'Retry test' },
+        { host, dir: orchDir, extraBlockedPaths: [] },
+      ),
+      /503/,
+    );
+
+    // Attempt 2 sees identical tree on remote branch, skips commit/push, and opens PR #88.
+    const res2 = await pushPatch(
+      { repo: 'octo/demo', baseBranch: 'main', branch: 'code-agent/retry-1', patch: patch1, title: 'Retry test' },
+      { host, dir: orchDir, extraBlockedPaths: [] },
+    );
+    assert.equal(res2.changeUrl, 'https://github.com/octo/demo/pull/88');
+    assert.equal(res2.changeNumber, 88);
+    assert.equal(createPrCalls, 1);
+
+    // Attempt 3 returns the exact same PR and sha without creating a second PR.
+    const res3 = await pushPatch(
+      { repo: 'octo/demo', baseBranch: 'main', branch: 'code-agent/retry-1', patch: patch1, title: 'Retry test' },
+      { host, dir: orchDir, extraBlockedPaths: [] },
+    );
+    assert.equal(res3.changeUrl, res2.changeUrl);
+    assert.equal(res3.sha, res2.sha);
+    assert.equal(createPrCalls, 1);
+
+    // Different patch targeting the same already-pushed branch fails non-retryably.
+    const patchDifferent = makePatchFromSeed(seedDir, () => {
+      execFileSync('sh', ['-c', 'echo "export const different = true;" >> src/app.ts'], { cwd: seedDir });
+    });
+    await assert.rejects(
+      pushPatch(
+        { repo: 'octo/demo', baseBranch: 'main', branch: 'code-agent/retry-1', patch: patchDifferent, title: 'Conflict' },
+        { host, dir: orchDir, extraBlockedPaths: [] },
+      ),
+      (err: unknown) => {
+        assert.ok(err instanceof ApplicationFailure);
+        assert.equal(err.nonRetryable, true);
+        assert.equal(err.type, 'BranchExists');
+        return true;
+      },
+    );
+  } finally {
+    if (prevAllowed === undefined) delete process.env.GIT_ALLOWED_REPOS;
+    else process.env.GIT_ALLOWED_REPOS = prevAllowed;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('LlmProxy /bundle endpoint parses multi-level GitLab group repo paths and encoded branches', async () => {
+  const seen: Array<{ repo: string; branch: string }> = [];
+  const proxy = new LlmProxy({
+    upstreamBaseUrl: 'http://127.0.0.1:1/v1',
+    upstreamKey: 'unused',
+    model: 'm',
+    bundle: async (repo, branch) => {
+      seen.push({ repo, branch });
+      return Buffer.from('BUNDLE_BYTES');
+    },
+  });
+  const port = await proxy.listen(0, '127.0.0.1');
+  try {
+    const key = await proxy.issue('wf-gl/1', 60_000, 10_000);
+    const res = await fetch(
+      `http://127.0.0.1:${port}/bundle/corp/platform/payments/api/${encodeURIComponent('release/v1.2')}`,
+      { headers: { authorization: `Bearer ${key}` } },
+    );
+    assert.equal(res.status, 200);
+    assert.equal(await res.text(), 'BUNDLE_BYTES');
+    assert.deepEqual(seen, [{ repo: 'corp/platform/payments/api', branch: 'release/v1.2' }]);
+  } finally {
+    await proxy.close();
+  }
+});

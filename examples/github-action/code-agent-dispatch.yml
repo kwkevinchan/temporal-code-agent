@@ -1,0 +1,63 @@
+# Minimal GitHub Actions example: dispatch a Temporal `codeAgentWorkflow`
+# whenever an issue is labeled with `code-agent`.
+#
+# Copy this file to `.github/workflows/code-agent-dispatch.yml` in the target
+# repository and configure the `TEMPORAL_ADDRESS` secret (plus TLS/API key
+# flags if your Temporal cluster requires authentication).
+name: code-agent-dispatch
+
+on:
+  issues:
+    types: [labeled]
+
+permissions:
+  issues: write
+
+jobs:
+  dispatch:
+    if: github.event.label.name == 'code-agent'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Install Temporal CLI
+        run: |
+          curl -sSf https://temporal.download/cli.sh | sh
+          echo "$HOME/.temporalio/bin" >> "$GITHUB_PATH"
+
+      - name: Start codeAgentWorkflow
+        env:
+          TEMPORAL_ADDRESS: ${{ secrets.TEMPORAL_ADDRESS }}
+          TEMPORAL_NAMESPACE: ${{ vars.TEMPORAL_NAMESPACE || 'default' }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+          REPO_NAME: ${{ github.repository }}
+          BASE_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          WORKFLOW_ID="issue-${ISSUE_NUMBER}-coder-${GITHUB_RUN_ID}"
+          PAYLOAD=$(node -e '
+            const payload = {
+              subagentType: "coder",
+              workspaceKey: `issue-${process.env.ISSUE_NUMBER}`,
+              repo: process.env.REPO_NAME,
+              baseBranch: process.env.BASE_BRANCH,
+              spec: `${process.env.ISSUE_TITLE}\n\n${process.env.ISSUE_BODY || ""}`.trim(),
+            };
+            process.stdout.write(JSON.stringify(payload));
+          ')
+          temporal workflow start \
+            --address "$TEMPORAL_ADDRESS" \
+            --namespace "$TEMPORAL_NAMESPACE" \
+            --task-queue code-agent \
+            --type codeAgentWorkflow \
+            --workflow-id "$WORKFLOW_ID" \
+            --input "$PAYLOAD"
+          echo "WORKFLOW_ID=$WORKFLOW_ID" >> "$GITHUB_ENV"
+
+      - name: Comment workflow id on issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh issue comment "${{ github.event.issue.number }}" \
+            --repo "${{ github.repository }}" \
+            --body "Dispatched \`codeAgentWorkflow\` (\`${{ env.WORKFLOW_ID }}\`)."

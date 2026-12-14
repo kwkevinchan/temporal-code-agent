@@ -1,0 +1,11 @@
+node_modules
+**/dist
+*.tsbuildinfo
+.git
+.env
+.env.*
+deploy
+examples
+scripts
+.github
+README.md

@@ -1,0 +1,76 @@
+{
+  "name": "@temporal-code-agent/core",
+  "version": "0.0.1",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "commonjs",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./config": {
+      "types": "./dist/config.d.ts",
+      "default": "./dist/config.js"
+    },
+    "./truncate": {
+      "types": "./dist/truncate.d.ts",
+      "default": "./dist/truncate.js"
+    },
+    "./provider": {
+      "types": "./dist/sandbox/provider.d.ts",
+      "default": "./dist/sandbox/provider.js"
+    },
+    "./agentRunner": {
+      "types": "./dist/sandbox/agentRunner.d.ts",
+      "default": "./dist/sandbox/agentRunner.js"
+    },
+    "./codeAgent": {
+      "types": "./dist/codeAgent.d.ts",
+      "default": "./dist/codeAgent.js"
+    },
+    "./workflows": {
+      "types": "./dist/workflows.d.ts",
+      "default": "./dist/workflows.js"
+    },
+    "./grant": {
+      "types": "./dist/orchestrator/grant.d.ts",
+      "default": "./dist/orchestrator/grant.js"
+    },
+    "./activities": {
+      "types": "./dist/orchestrator/activities.d.ts",
+      "default": "./dist/orchestrator/activities.js"
+    },
+    "./main": {
+      "types": "./dist/main.d.ts",
+      "default": "./dist/main.js"
+    }
+  },
+  "typesVersions": {
+    "*": {
+      "config": ["dist/config.d.ts"],
+      "truncate": ["dist/truncate.d.ts"],
+      "provider": ["dist/sandbox/provider.d.ts"],
+      "agentRunner": ["dist/sandbox/agentRunner.d.ts"],
+      "codeAgent": ["dist/codeAgent.d.ts"],
+      "workflows": ["dist/workflows.d.ts"],
+      "grant": ["dist/orchestrator/grant.d.ts"],
+      "activities": ["dist/orchestrator/activities.d.ts"],
+      "main": ["dist/main.d.ts"]
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test \"dist/**/*.test.js\"",
+    "start": "node dist/main.js"
+  },
+  "dependencies": {
+    "@temporalio/activity": "~1.24.0",
+    "@temporalio/worker": "~1.24.0",
+    "@temporalio/workflow": "~1.24.0",
+    "pg": "^8.23.1"
+  }
+}

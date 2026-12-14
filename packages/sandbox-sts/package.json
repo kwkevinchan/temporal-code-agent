@@ -1,0 +1,41 @@
+{
+  "name": "@temporal-code-agent/sandbox-sts",
+  "version": "0.0.1",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "commonjs",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./workflows": {
+      "types": "./dist/workflows.d.ts",
+      "default": "./dist/workflows.js"
+    },
+    "./main": {
+      "types": "./dist/main.d.ts",
+      "default": "./dist/main.js"
+    }
+  },
+  "typesVersions": {
+    "*": {
+      "workflows": ["dist/workflows.d.ts"],
+      "main": ["dist/main.d.ts"]
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test \"dist/**/*.test.js\"",
+    "start": "node dist/main.js"
+  },
+  "dependencies": {
+    "@temporal-code-agent/core": "0.0.1",
+    "@temporalio/activity": "~1.24.0",
+    "@temporalio/worker": "~1.24.0",
+    "@temporalio/workflow": "~1.24.0"
+  }
+}

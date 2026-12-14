@@ -1,0 +1,183 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npm test
+      - name: Bundle Temporal workflow code
+        run: >-
+          node -e "require('@temporalio/worker')
+          .bundleWorkflowCode({ workflowsPath: require.resolve('@temporal-code-agent/sandbox-sts/workflows') })
+          .then(b => console.log('workflow bundle', b.code.length, 'bytes'))"
+      - name: Verify core and sandbox-sts work without Backstage package
+        run: |
+          rm -rf node_modules/@kwkevinchan
+          ALLOW_UNVERIFIED_RUNS=true node -e "
+            const { createGrantVerifierFromEnv } = require('@temporal-code-agent/core/grant');
+            require('@temporal-code-agent/core/activities');
+            require('@temporal-code-agent/sandbox-sts/workflows');
+            createGrantVerifierFromEnv(process.env)
+              .then(v => v.verify({ workflowId: 'wf-smoke', runId: 'run-smoke' }))
+              .then(res => {
+                if (res.verified !== false) throw new Error('expected verified=false');
+                console.log('loaded without ai-chat-common ok');
+              });
+          "
+          npm test --workspace=@temporal-code-agent/core --workspace=@temporal-code-agent/sandbox-sts
+
+  container-and-manifests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: Validate docker-compose configuration
+        run: docker compose -f deploy/docker-compose.yaml config -q
+      - name: Validate Kubernetes manifests with kubeconform
+        run: |
+          curl -sSL https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz \
+            | tar -xz -C /usr/local/bin kubeconform
+          kubeconform -strict -summary \
+            deploy/k8s/*.yaml \
+            examples/sandbox-pg/*.yaml
+      - name: Hardened read-only container smoke tests
+        run: |
+          docker build -t temporal-code-agent:smoke .
+          docker run --rm \
+            --read-only \
+            --tmpfs /tmp \
+            --cap-drop ALL \
+            --security-opt no-new-privileges \
+            --user 1000 \
+            -e HOME=/tmp \
+            temporal-code-agent:smoke opencode --version
+          set +e
+          ORCH_OUT=$(docker run --rm \
+            --read-only \
+            --tmpfs /tmp \
+            --cap-drop ALL \
+            --security-opt no-new-privileges \
+            --user 1000 \
+            -e HOME=/tmp \
+            -e WORKER_ROLE=orchestrator \
+            temporal-code-agent:smoke 2>&1)
+          ORCH_STATUS=$?
+          set -e
+          echo "$ORCH_OUT"
+          if [ "$ORCH_STATUS" -eq 0 ]; then
+            echo "Expected non-zero exit when LLM_* env vars are missing"
+            exit 1
+          fi
+          echo "$ORCH_OUT" | grep -q "Missing required LLM environment variable"
+          set +e
+          ORCH_GRANT_OUT=$(docker run --rm \
+            --read-only \
+            --tmpfs /tmp \
+            --cap-drop ALL \
+            --security-opt no-new-privileges \
+            --user 1000 \
+            -e HOME=/tmp \
+            -e WORKER_ROLE=orchestrator \
+            -e LLM_BASE_URL=https://llm.example.com/v1 \
+            -e LLM_API_KEY=sk-test-fake \
+            -e LLM_MODEL=example/model \
+            -e ASYNC_TASK_GRANT_SECRET=0123456789abcdef0123456789abcdef \
+            -e TEMPORAL_ADDRESS=127.0.0.1:1 \
+            temporal-code-agent:smoke 2>&1)
+          ORCH_GRANT_STATUS=$?
+          set -e
+          echo "$ORCH_GRANT_OUT"
+          if echo "$ORCH_GRANT_OUT" | grep -qiE "EROFS|EACCES|read-only file system|MODULE_NOT_FOUND|Missing required LLM"; then
+            echo "Orchestrator smoke test failed unexpectedly!"
+            exit 1
+          fi
+          if [ "$ORCH_GRANT_STATUS" -eq 0 ]; then
+            echo "Expected non-zero exit when Temporal is unreachable"
+            exit 1
+          fi
+          echo "$ORCH_GRANT_OUT" | grep -qiE "TransportError|connect|Connection|Temporal|Failed to connect|127\.0\.0\.1:1"
+          set +e
+          OUT=$(docker run --rm \
+            --read-only \
+            --tmpfs /tmp \
+            --cap-drop ALL \
+            --security-opt no-new-privileges \
+            --user 1000 \
+            -e HOME=/tmp \
+            -e WORKER_ROLE=sandbox \
+            -e WORKSPACE_ROOT=/tmp/workspace \
+            -e TEMPORAL_ADDRESS=127.0.0.1:1 \
+            temporal-code-agent:smoke 2>&1)
+          STATUS=$?
+          set -e
+          echo "$OUT"
+          if echo "$OUT" | grep -qiE "EROFS|EACCES|read-only file system"; then
+            echo "Container failed due to read-only filesystem or permissions!"
+            exit 1
+          fi
+          if [ "$STATUS" -eq 0 ]; then
+            echo "Expected non-zero exit when Temporal is unreachable"
+            exit 1
+          fi
+          echo "$OUT" | grep -qiE "TransportError|connect|Connection|Temporal|Failed to connect|127\.0\.0\.1:1"
+
+  postgres-store-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: code_agent_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d code_agent_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: npm run build
+      - name: Run Postgres store integration tests
+        env:
+          DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/code_agent_test
+          REQUIRE_POSTGRES_TESTS: 'true'
+        run: node --test packages/core/dist/orchestrator/store/store.test.js
+
+  boundaries:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - run: node scripts/check-boundaries.mjs

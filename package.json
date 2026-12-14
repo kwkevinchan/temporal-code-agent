@@ -1,0 +1,21 @@
+{
+  "name": "temporal-code-agent",
+  "version": "0.0.1",
+  "private": true,
+  "license": "Apache-2.0",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc -b --emitDeclarationOnly && npm run typecheck --workspaces",
+    "test": "npm run build && npm run test --workspaces",
+    "check:boundaries": "node scripts/check-boundaries.mjs",
+    "start": "node entrypoint.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/pg": "^8.23.1",
+    "typescript": "~5.8.0"
+  }
+}

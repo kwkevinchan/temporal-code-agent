@@ -1,0 +1,48 @@
+# Local deployment: Temporal dev server, orchestrator (holds keys), and sandbox (no keys).
+# Set LLM_BASE_URL, LLM_API_KEY, and LLM_MODEL before running `docker compose -f deploy/docker-compose.yaml up --build`.
+name: temporal-code-agent
+services:
+  temporal:
+    image: temporalio/temporal:latest
+    command:
+      - server
+      - start-dev
+      - --ip=0.0.0.0
+      - --search-attribute=BackstageEntityRef=Keyword
+      - --search-attribute=BackstageInitiator=Keyword
+      - --search-attribute=ApprovalPending=Bool
+      - --search-attribute=ApprovalGroups=KeywordList
+    ports: ['127.0.0.1:8233:8233']
+
+  orchestrator:
+    build: ..
+    environment:
+      WORKER_ROLE: orchestrator
+      TEMPORAL_ADDRESS: temporal:7233
+      # Required LLM upstream settings (no vendor defaults; startup fails if any is unset).
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-}
+      # Only the orchestrator may read and push allowed repos (comma-separated list).
+      GIT_ALLOWED_REPOS: ${GIT_ALLOWED_REPOS:-}
+      GIT_SSH_KEY_FILE: /run/secrets/git_ssh
+      # Optional shared HMAC secret when using @temporal-code-agent/grant-backstage.
+      ASYNC_TASK_GRANT_SECRET: ${ASYNC_TASK_GRANT_SECRET:-}
+      ALLOW_UNVERIFIED_RUNS: ${ALLOW_UNVERIFIED_RUNS:-false}
+    volumes: ['${GIT_SSH_KEY_FILE:-/dev/null}:/run/secrets/git_ssh:ro']
+    depends_on: [temporal]
+    restart: on-failure
+
+  # No keys. Its only way to a model is the orchestrator proxy with a per-run key.
+  sandbox:
+    build: ..
+    environment:
+      WORKER_ROLE: sandbox
+      HEARTBEAT_MS: ${HEARTBEAT_MS:-30000}
+      TEMPORAL_ADDRESS: temporal:7233
+    volumes: ['workspace:/workspace']
+    depends_on: [temporal, orchestrator]
+    restart: on-failure
+
+volumes:
+  workspace:

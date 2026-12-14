@@ -1,0 +1,33 @@
+apiVersion: backstage.io/v1alpha1
+kind: User
+metadata:
+  name: guest
+spec:
+  memberOf: [guests]
+---
+apiVersion: backstage.io/v1alpha1
+kind: Group
+metadata:
+  name: guests
+spec:
+  type: team
+  children: []
+---
+apiVersion: temporal.io/v1alpha1
+kind: TemporalWorkflow
+metadata:
+  name: code-agent
+  title: Code Agent
+  description: 派工的程式 Agent（researcher / coder / fixer）。
+spec:
+  owner: guests
+  workflowType: codeAgentWorkflow
+  taskQueue: code-agent
+  namespace: default
+  lifecycle: experimental
+  exampleInput:
+    subagentType: coder
+    workspaceKey: demo
+    repo: owner/name
+    baseBranch: main
+    spec: 在 README 加一行說明

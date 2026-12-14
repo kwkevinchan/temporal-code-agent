@@ -1,0 +1,156 @@
+/** Shared by workflows (which cannot read process.env) and both roles. */
+export const ORCHESTRATOR_QUEUE = 'code-agent';
+export const SANDBOX_QUEUE_PREFIX = 'agent-sandbox-';
+
+function hashScore(key: string, candidate: string): number {
+  let h = 0x811c9dc5; // FNV-1a 32-bit
+  const combined = `${key}\0${candidate}`;
+  for (let i = 0; i < combined.length; i++) {
+    h ^= combined.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  // MurmurHash3 fmix32 finalizer for strong avalanche across similar shard names.
+  h ^= h >>> 16;
+  h = Math.imul(h, 0x85ebca6b) >>> 0;
+  h ^= h >>> 13;
+  h = Math.imul(h, 0xc2b2ae35) >>> 0;
+  h ^= h >>> 16;
+  return h >>> 0;
+}
+
+/**
+ * Rendezvous (HRW) hashing: selects the live sandbox queue with the highest
+ * deterministic weight for `workspaceKey`. Adding or removing a sandbox only
+ * remaps keys that land on that sandbox.
+ */
+export function sandboxQueue(workspaceKey: string, sandboxes: readonly string[]): string {
+  const unique = Array.from(new Set(sandboxes)).filter(Boolean);
+  if (unique.length === 0) {
+    throw new Error('No live sandboxes available to select from');
+  }
+  let best = unique[0];
+  let bestScore = hashScore(workspaceKey, best);
+  for (let i = 1; i < unique.length; i++) {
+    const candidate = unique[i];
+    const score = hashScore(workspaceKey, candidate);
+    if (score > bestScore || (score === bestScore && candidate < best)) {
+      best = candidate;
+      bestScore = score;
+    }
+  }
+  return best;
+}
+
+/** Parses SANDBOX_SHARD (defaults to 0 when unset); must be a non-negative integer. */
+export function parseSandboxShard(raw: string | undefined): number {
+  if (raw === undefined || raw === '') return 0;
+  if (!/^\d+$/.test(raw)) {
+    throw new Error(`SANDBOX_SHARD must be a non-negative integer, got "${raw}"`);
+  }
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+    throw new Error(`SANDBOX_SHARD must be a non-negative integer, got "${raw}"`);
+  }
+  return parsed;
+}
+
+/** Default max patch size (20 MiB); patches stay out of Temporal workflow history. */
+export const DEFAULT_MAX_PATCH_BYTES = 20 * 1024 * 1024;
+
+export function parseMaxPatchBytes(raw: string | undefined): number {
+  if (!raw) return DEFAULT_MAX_PATCH_BYTES;
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed <= 0) {
+    throw new Error(`MAX_PATCH_BYTES must be a positive integer, got "${raw}"`);
+  }
+  return parsed;
+}
+
+export type LlmConfig = {
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+};
+
+/**
+ * Reads required LLM upstream configuration from environment variables.
+ * No vendor defaults are provided; missing variables fail fast at startup.
+ */
+export function parseLlmConfig(env: NodeJS.ProcessEnv = process.env): LlmConfig {
+  const baseUrl = env.LLM_BASE_URL?.trim();
+  const apiKey = env.LLM_API_KEY?.trim();
+  const model = env.LLM_MODEL?.trim();
+  const missing: string[] = [];
+  if (!baseUrl) missing.push('LLM_BASE_URL');
+  if (!apiKey) missing.push('LLM_API_KEY');
+  if (!model) missing.push('LLM_MODEL');
+  if (missing.length > 0) {
+    throw new Error(`Missing required LLM environment variable(s): ${missing.join(', ')}`);
+  }
+  return { baseUrl: baseUrl!, apiKey: apiKey!, model: model! };
+}
+
+export type PatchRef = {
+  /** Opaque id in the orchestrator patch store. */
+  id: string;
+  /** Exact patch size in bytes. */
+  bytes: number;
+  /** Lowercase hex SHA-256 of the patch bytes. */
+  sha256: string;
+};
+
+export type RunKey = { key: string; baseUrl: string };
+
+export type PrepareInput = {
+  workspaceKey: string;
+  repo: string;
+  baseBranch: string;
+  taskId: string;
+  /** For a private repo: the orchestrator serves a one-branch bundle here; the run key is the bearer. */
+  bundleUrl?: string;
+  runKey?: string;
+};
+export type Prepared = { path: string; sha: string };
+
+export type RunAgentInput = {
+  workspaceKey: string;
+  subagentType: 'researcher' | 'coder' | 'fixer';
+  path: string;
+  spec: string;
+  llmBaseUrl: string;
+  /** Short-lived, good only for the orchestrator proxy; revoked when the run ends. */
+  runKey: string;
+  maxSeconds: number;
+};
+export const DEFAULT_MAX_VERIFY_ATTEMPTS = 3;
+
+export type AgentResult = {
+  summary: string;
+  artifacts: { name: string; description?: string }[];
+  /** coder/fixer: reference to the patch stored out-of-band on the orchestrator (never in workflow history). */
+  patchRef?: PatchRef;
+};
+
+export type VerifyInput = {
+  workspaceKey: string;
+  path: string;
+  commands?: string[];
+  cwd?: string;
+  maxSeconds?: number;
+  maxOutputChars?: number;
+};
+
+export type VerifyStepResult = {
+  command: string;
+  ok: boolean;
+  exitCode: number;
+  output: string;
+};
+
+export type VerifyResult = {
+  passed: boolean;
+  skipped?: boolean;
+  steps: VerifyStepResult[];
+  failedCommand?: string;
+  errorOutput?: string;
+};
