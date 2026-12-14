@@ -75,3 +75,14 @@ test('readInput truncates a very large spec with truncateHeadTail', () => {
   assert.match(input.spec, /省略 \d+ 字/);
   assert.equal(readInput([{ ...body, spec: 'short' }]).spec, 'short');
 });
+
+test('targetBranch rejects a code-agent/* baseBranch so the revision cap cannot be bypassed', () => {
+  assert.throws(
+    () => readInput([{ ...body, baseBranch: 'code-agent/billing-1', targetBranch: 'code-agent/billing-1' }]),
+    /baseBranch must not be a code-agent/,
+  );
+  assert.throws(
+    () => readInput([{ ...body, targetBranch: 'code-agent/' + 'a'.repeat(120) }]),
+    /targetBranch must be a code-agent/,
+  );
+});

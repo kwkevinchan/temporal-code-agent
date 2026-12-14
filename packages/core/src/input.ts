@@ -1,4 +1,4 @@
-import { isAgentBranch, MAX_SPEC_CHARS } from './config';
+import { BRANCH_RE, isAgentBranch, MAX_SPEC_CHARS } from './config';
 import { truncateHeadTail } from './truncate';
 
 export type Envelope = {
@@ -86,12 +86,15 @@ export function readInput(args: unknown[]): CodeAgentInput {
     return value;
   });
   const targetBranch = optional(body.targetBranch, value => {
-    if (typeof value !== 'string' || !isAgentBranch(value)) {
+    if (typeof value !== 'string' || !isAgentBranch(value) || !BRANCH_RE.test(value)) {
       throw new Error('targetBranch must be a code-agent/* branch');
     }
     if (subagentType !== 'coder') throw new Error('targetBranch is only valid for coder runs');
     return value;
   });
+  if (targetBranch && isAgentBranch(String(body.baseBranch))) {
+    throw new Error('baseBranch must not be a code-agent/* branch when targetBranch is set');
+  }
   const maxRevisions = optional(body.maxRevisions, value => {
     if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > MAX_ALLOWED_REVISIONS) {
       throw new Error(`maxRevisions must be an integer between 1 and ${MAX_ALLOWED_REVISIONS}`);

@@ -32,11 +32,9 @@ export type CodeAgentWorkflowDeps = {
 };
 
 /**
- * Outcome that needs a human. PR A returns a conclusion; a later PR replaces
- * this with an ask_human wait (signals, search attributes, run-key revoke).
+ * Ends the run with a conclusion when a human is needed.
  */
 async function concludeNeedsHuman(
-  _deps: CodeAgentWorkflowDeps,
   outcome: { reason: string; summary: string; artifacts?: Artifact[]; usedTokens?: number },
 ): Promise<CodeAgentResult> {
   return {
@@ -113,7 +111,7 @@ export async function runCodeAgentWorkflow(
       targetBranch: input.targetBranch,
     });
     if (revisionCount >= maxRevisions) {
-      return concludeNeedsHuman(deps, {
+      return concludeNeedsHuman({
         reason: 'revision_limit',
         summary: `來回次數達上限（${revisionCount}/${maxRevisions}）`,
       });
