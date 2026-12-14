@@ -1,7 +1,3 @@
-/**
- * `opencode run --format json` prints one JSON event per line. The answer is the
- * text the model wrote after its last tool call.
- */
 function readOpenCode(output: string, maxBash: number): { answer: string[]; bash: string[] } {
   let answer: string[] = [];
   const bash: string[] = [];
@@ -27,6 +23,10 @@ function readOpenCode(output: string, maxBash: number): { answer: string[]; bash
   return { answer, bash };
 }
 
+/**
+ * `opencode run --format json` prints one JSON event per line. The answer is the
+ * text the model wrote after its last tool call.
+ */
 export function parseOpenCode(output: string): string {
   const text = readOpenCode(output, 0).answer.join('\n').trim();
   if (!text) throw new Error('The agent finished without an answer');
