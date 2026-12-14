@@ -26,7 +26,6 @@ export class FakeSandboxProvider implements SandboxProvider {
   readonly executed: Array<{ handle: SandboxHandle; input: SandboxExecInput }> = [];
   readonly verified: Array<{ handle: SandboxHandle; input: SandboxVerifyInput }> = [];
   readonly killed: SandboxHandle[] = [];
-  private readonly files = new Map<string, Uint8Array>();
   private readonly sha: string;
   private readonly execResult: NonNullable<FakeSandboxOptions['execResult']>;
   private readonly verifyResult: NonNullable<FakeSandboxOptions['verifyResult']>;
@@ -66,21 +65,6 @@ export class FakeSandboxProvider implements SandboxProvider {
     return typeof this.verifyResult === 'function'
       ? this.verifyResult(handle, input, this.verified.length)
       : this.verifyResult;
-  }
-
-  async upload(
-    handle: SandboxHandle,
-    remotePath: string,
-    content: Uint8Array | string,
-  ): Promise<void> {
-    const bytes = typeof content === 'string' ? new TextEncoder().encode(content) : content;
-    this.files.set(`${handle.id}:${remotePath}`, bytes);
-  }
-
-  async download(handle: SandboxHandle, remotePath: string): Promise<Uint8Array> {
-    const data = this.files.get(`${handle.id}:${remotePath}`);
-    if (!data) throw new Error(`fake sandbox file not found: ${remotePath}`);
-    return data;
   }
 
   async kill(handle: SandboxHandle): Promise<void> {
