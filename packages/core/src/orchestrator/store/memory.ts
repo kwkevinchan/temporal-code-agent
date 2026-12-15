@@ -225,13 +225,15 @@ export class MemoryRunStore implements RunStore {
   private lock<T>(runId: string, fn: () => Promise<T>): Promise<T> {
     const prev = this.chains.get(runId) ?? Promise.resolve();
     const run = prev.then(fn, fn);
-    this.chains.set(
-      runId,
-      run.then(
-        () => undefined,
-        () => undefined,
-      ),
+    const tail = run.then(
+      () => undefined,
+      () => undefined,
     );
+    this.chains.set(runId, tail);
+    // Drop the entry once this is still the last link, so ended runs do not pile up.
+    void tail.then(() => {
+      if (this.chains.get(runId) === tail) this.chains.delete(runId);
+    });
     return run;
   }
 }
@@ -350,13 +352,15 @@ export class MemoryMcpCallLogStore implements McpCallLogStore {
   private lock<T>(runId: string, fn: () => Promise<T>): Promise<T> {
     const prev = this.chains.get(runId) ?? Promise.resolve();
     const run = prev.then(fn, fn);
-    this.chains.set(
-      runId,
-      run.then(
-        () => undefined,
-        () => undefined,
-      ),
+    const tail = run.then(
+      () => undefined,
+      () => undefined,
     );
+    this.chains.set(runId, tail);
+    // Drop the entry once this is still the last link, so ended runs do not pile up.
+    void tail.then(() => {
+      if (this.chains.get(runId) === tail) this.chains.delete(runId);
+    });
     return run;
   }
 }

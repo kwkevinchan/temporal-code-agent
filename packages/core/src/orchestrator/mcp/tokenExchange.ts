@@ -94,7 +94,7 @@ export function loadTokenExchangeConfig(env: NodeJS.ProcessEnv): TokenExchangeCo
 
 export type UserTokenResult =
   | { ok: true; accessToken: string }
-  | { ok: false; reason: 'no-auth' | 'reauth' };
+  | { ok: false; reason: 'no-auth' | 'reauth' | 'temporary' };
 
 export type UpstreamTokenResult =
   | { ok: true; headers: Record<string, string> }
@@ -113,6 +113,8 @@ type ExchangeTarget = {
  */
 export class TokenExchangeService {
   private readonly secretValues: string[] = [];
+  /** Plaintext tokens seen for each run, for redaction. Dropped when the run ends. */
+  private readonly runSecrets = new Map<string, Set<string>>();
   private readonly cache = new Map<string, { token: string; exp: number }>();
   private readonly now: () => number;
   private readonly fetchImpl: typeof fetch;
@@ -135,27 +137,29 @@ export class TokenExchangeService {
   }
 
   secrets(): readonly string[] {
-    return this.secretValues;
+    const all = [...this.secretValues];
+    for (const set of this.runSecrets.values()) all.push(...set);
+    return all;
   }
 
   /**
    * User access token for this run, refreshed when it expires within
    * {@link TOKEN_REFRESH_SKEW_SECONDS}. `upstream` is recorded if a refresh fails.
    */
-  async userAccessToken(runId: string, upstream?: string): Promise<UserTokenResult> {
+  async userAccessToken(runId: string, upstream?: string, opts?: { force?: boolean }): Promise<UserTokenResult> {
     return this.options.runs.lockRun<UserTokenResult>(
       runId,
       async (record): Promise<{ result: UserTokenResult; update?: RunLockUpdate }> => {
         const opened = this.openStored(record);
         if (!opened) return { result: { ok: false as const, reason: 'no-auth' as const } };
-        if (!this.needsRefresh(opened.payload.accessToken)) {
+        if (!opts?.force && !this.needsRefresh(opened.payload.accessToken)) {
           return { result: { ok: true as const, accessToken: opened.payload.accessToken } };
         }
         if (!opened.payload.refreshToken) {
           return { result: { ok: false as const, reason: 'no-auth' as const } };
         }
         try {
-          const refreshed = await this.refreshGrant(opened.payload.refreshToken);
+          const refreshed = await this.refreshGrant(runId, opened.payload.refreshToken);
           const payload: TicketPayload = {
             accessToken: refreshed.accessToken,
             refreshToken: refreshed.refreshToken ?? opened.payload.refreshToken,
@@ -165,7 +169,12 @@ export class TokenExchangeService {
             result: { ok: true as const, accessToken: refreshed.accessToken },
             update: { extra: { ...record!.extra, ticket } },
           };
-        } catch {
+        } catch (error) {
+          // Only a rejected refresh token means the initiator must sign in again.
+          // Network errors, timeouts, 5xx and other failures are temporary.
+          if (!(error instanceof TokenRequestError && error.invalidGrant)) {
+            return { result: { ok: false as const, reason: 'temporary' as const } };
+          }
           const extra = {
             ...record!.extra,
             reauthRequired: { upstream: upstream ?? '', at: new Date(this.now()).toISOString() },
@@ -182,6 +191,9 @@ export class TokenExchangeService {
     if (cached) return { ok: true, headers: { Authorization: `Bearer ${cached}` } };
     const user = await this.userAccessToken(runId, target.name);
     if (!user.ok) {
+      if (user.reason === 'temporary') {
+        return { ok: false, message: `Upstream "${target.name}" authorization is temporarily unavailable. Try again later.` };
+      }
       return { ok: false, message: user.reason === 'reauth' ? REAUTH_MESSAGE : NO_USER_AUTH_MESSAGE(target.name) };
     }
     try {
@@ -198,8 +210,8 @@ export class TokenExchangeService {
     if (!ticket) return undefined;
     try {
       const opened = decryptTicket(this.options.config.key, ticket);
-      this.track(opened.payload.accessToken);
-      if (opened.payload.refreshToken) this.track(opened.payload.refreshToken);
+      this.track(opened.payload.accessToken, record?.runId);
+      if (opened.payload.refreshToken) this.track(opened.payload.refreshToken, record?.runId);
       return opened;
     } catch {
       return undefined;
@@ -230,22 +242,54 @@ export class TokenExchangeService {
       this.cache.delete(cacheKey(runId, upstream));
       return undefined;
     }
-    this.track(hit.token);
+    this.track(hit.token, runId);
     return hit.token;
   }
 
   private remember(runId: string, upstream: string, token: string, exp: number | undefined) {
-    this.track(token);
+    this.track(token, runId);
     if (exp === undefined) return;
     this.cache.set(cacheKey(runId, upstream), { token, exp });
   }
 
-  private track(secret: string) {
-    if (!secret || secret.length < 6 || this.secretValues.includes(secret)) return;
-    this.secretValues.push(secret);
+  private track(secret: string, runId?: string) {
+    if (!secret || secret.length < 6) return;
+    if (runId === undefined) {
+      if (!this.secretValues.includes(secret)) this.secretValues.push(secret);
+      return;
+    }
+    let set = this.runSecrets.get(runId);
+    if (!set) {
+      set = new Set();
+      this.runSecrets.set(runId, set);
+    }
+    set.add(secret);
   }
 
-  private async refreshGrant(refreshToken: string): Promise<{ accessToken: string; refreshToken?: string }> {
+  /**
+   * Drops the in-memory upstream tokens and redaction secrets of a run that
+   * ended, and its stored ticket. Safe to call for a run that has none.
+   */
+  async forgetRun(runId: string): Promise<void> {
+    const prefix = cacheKey(runId, '');
+    for (const key of [...this.cache.keys()]) {
+      if (key.startsWith(prefix)) this.cache.delete(key);
+    }
+    this.runSecrets.delete(runId);
+    await this.options.runs.lockRun(runId, async record => {
+      if (!record || record.extra.ticket === undefined) return { result: undefined };
+      const extra = { ...record.extra };
+      delete extra.ticket;
+      return { result: undefined, update: { extra } };
+    });
+  }
+
+  /** Test helper: number of cached upstream tokens and tracked run secrets. */
+  memoryFootprint(): { cached: number; runs: number } {
+    return { cached: this.cache.size, runs: this.runSecrets.size };
+  }
+
+  private async refreshGrant(runId: string, refreshToken: string): Promise<{ accessToken: string; refreshToken?: string }> {
     const body = new URLSearchParams({
       grant_type: 'refresh_token',
       refresh_token: refreshToken,
@@ -253,8 +297,8 @@ export class TokenExchangeService {
       client_secret: this.options.config.clientSecret,
     });
     const token = await postToken(this.options.config.tokenUrl, body, this.fetchImpl);
-    this.track(token.accessToken);
-    if (token.refreshToken) this.track(token.refreshToken);
+    this.track(token.accessToken, runId);
+    if (token.refreshToken) this.track(token.refreshToken, runId);
     return token;
   }
 
@@ -343,6 +387,20 @@ function parseRefreshInterval(raw: string | undefined): number {
 
 type TokenResponse = { accessToken: string; refreshToken?: string; expiresIn?: number };
 
+/** Timeout of one request to the token endpoint. */
+export const TOKEN_REQUEST_TIMEOUT_MS = 10_000;
+
+/** Failure of a token endpoint request. `invalidGrant` is true only when the grant itself was rejected. */
+export class TokenRequestError extends Error {
+  constructor(
+    message: string,
+    readonly invalidGrant: boolean,
+  ) {
+    super(message);
+    this.name = 'TokenRequestError';
+  }
+}
+
 async function postToken(url: string, body: URLSearchParams, fetchImpl: typeof fetch): Promise<TokenResponse> {
   let response: Response;
   try {
@@ -350,14 +408,24 @@ async function postToken(url: string, body: URLSearchParams, fetchImpl: typeof f
       method: 'POST',
       headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
       body,
+      signal: AbortSignal.timeout(TOKEN_REQUEST_TIMEOUT_MS),
     });
   } catch {
-    throw new Error('keycloak token request failed');
+    throw new TokenRequestError('keycloak token request failed', false);
   }
   if (!response.ok) {
-    // Do not read a body that might echo a token into an error or a log line.
-    await response.body?.cancel().catch(() => undefined);
-    throw new Error(`keycloak token request failed (${response.status})`);
+    // Read only the OAuth error code, never a description that might echo a token.
+    let code: unknown;
+    try {
+      const parsed = (await response.json()) as { error?: unknown } | null;
+      code = parsed && typeof parsed === 'object' ? parsed.error : undefined;
+    } catch {
+      code = undefined;
+    }
+    const invalidGrant =
+      (response.status === 400 || response.status === 401) &&
+      (code === 'invalid_grant' || code === 'invalid_token');
+    throw new TokenRequestError(`keycloak token request failed (${response.status})`, invalidGrant);
   }
   let parsed: unknown;
   try {
