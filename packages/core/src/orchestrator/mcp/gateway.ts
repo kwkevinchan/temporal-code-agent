@@ -7,7 +7,7 @@ import type { McpGatewayConfig, McpUpstreamConfig } from './config';
 import type { RunContextSource } from './runContext';
 import { classifyTool, DEFAULT_MAX_MCP_REQUEST_BYTES, MCP_PROTOCOL_VERSION, prefixToolName, splitPrefixedToolName } from './limits';
 import { redactForLog, redactText } from './redact';
-import { AUTOMATIC_RUN_MESSAGE, loadTokenExchangeConfig, NOT_SUPPORTED_MESSAGE, TokenExchangeService } from './tokenExchange';
+import { AUTOMATIC_RUN_MESSAGE, NO_USER_AUTH_MESSAGE, loadTokenExchangeConfig, NOT_SUPPORTED_MESSAGE, TokenExchangeService } from './tokenExchange';
 import { McpUpstreamClient, UpstreamCallError } from './upstream';
 import { renderToolContent, UNTRUSTED_NOTICE } from './wrap';
 
@@ -285,8 +285,13 @@ export class McpGateway {
     const provider = this.providers.get(upstream.name);
     if (!provider?.needsUser) return undefined;
     if (!provider.supported) return NOT_SUPPORTED_MESSAGE(upstream.name);
-    if (ctx.trigger === 'automatic' || !ctx.verified || !ctx.initiator) {
+    if (!ctx.verified || !ctx.initiator) {
       return AUTOMATIC_RUN_MESSAGE(upstream.name);
+    }
+    if (ctx.trigger === 'automatic') {
+      // Dispatched by a person whose grant was verified, but no ticket arrived
+      // (for example the chat side has token exchange off).
+      return NO_USER_AUTH_MESSAGE(upstream.name);
     }
     return undefined;
   }

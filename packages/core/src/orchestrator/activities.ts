@@ -261,7 +261,7 @@ export function orchestratorActivities(
     /** Refresh the stored user token while a run is waiting. No token in the result. */
     async refreshUserTicket(args: { runId: string }): Promise<{ ok: boolean }> {
       if (!exchange) return { ok: true };
-      const refreshed = await exchange.userAccessToken(args.runId);
+      const refreshed = await exchange.userAccessToken(args.runId, undefined, { force: true });
       return { ok: refreshed.ok };
     },
     /** Whether the run is waiting for the initiator to sign in again. No token in the result. */
@@ -351,6 +351,10 @@ export function orchestratorActivities(
       }
       if (args.waiting !== undefined) {
         await runStore.setWaiting(args.runId, args.waiting);
+      }
+      if (args.waiting === null) {
+        // Final revoke: the run ended. Drop its in-memory tokens and stored ticket.
+        await exchange?.forgetRun(args.runId);
       }
       return { usedTokens };
     },

@@ -412,7 +412,11 @@ test('a failed refresh marks re-login and does not log the token', async () => {
     logs.push(String(message));
   };
   const stores = createMemoryOrchestratorStores({ now: () => now });
-  const fetchImpl: typeof fetch = async () => new Response(REFRESH, { status: 400 });
+  const fetchImpl: typeof fetch = async () =>
+    new Response(JSON.stringify({ error: 'invalid_grant', error_description: REFRESH }), {
+      status: 400,
+      headers: { 'content-type': 'application/json' },
+    });
   const exchange = new TokenExchangeService({
     config: loadTokenExchangeConfig(baseEnv)!,
     runs: stores.runs,
@@ -605,6 +609,86 @@ test('acceptReauthTicket replaces ciphertext only when the header matches the ru
     assert.deepEqual(status, { trigger: 'model' });
   } finally {
     console.warn = original;
+    await stores.close();
+  }
+});
+
+test('a temporary token endpoint failure does not mark the run for re-login', async () => {
+  const now = 1_700_000_000_000;
+  const stores = createMemoryOrchestratorStores({ now: () => now });
+  let status = 503;
+  const fetchImpl: typeof fetch = async () =>
+    status === 0
+      ? Promise.reject(new Error('network down'))
+      : new Response(JSON.stringify({ error: 'server_error' }), { status, headers: { 'content-type': 'application/json' } });
+  const exchange = new TokenExchangeService({
+    config: loadTokenExchangeConfig(baseEnv)!,
+    runs: stores.runs,
+    now: () => now,
+    fetchImpl,
+  });
+  try {
+    for (const [i, code] of [503, 400, 0].entries()) {
+      status = code;
+      const runId = `wf-1/temp-${i}`;
+      const near = jwt(Math.floor(now / 1000) + 10);
+      await seed(stores.runs, runId, seal(now, { accessToken: near, refreshToken: REFRESH }, { trigger: 'model' }));
+      const result = await exchange.authorizationHeader(runId, { name: 'people', audience: 'people-api' });
+      assert.equal(result.ok, false);
+      if (!result.ok) assert.match(result.message, /temporarily unavailable/);
+      assert.equal((await stores.runs.find(runId))?.extra.reauthRequired, undefined);
+    }
+  } finally {
+    await stores.close();
+  }
+});
+
+test('the wait tick refreshes on every tick, and ending the run drops its tokens and ticket', async () => {
+  const now = 1_700_000_000_000;
+  const stores = createMemoryOrchestratorStores({ now: () => now });
+  let refreshes = 0;
+  const fetchImpl: typeof fetch = async (_url, init) => {
+    const body = new URLSearchParams(String(init?.body ?? ''));
+    if (body.get('grant_type') === 'refresh_token') {
+      refreshes += 1;
+      return new Response(
+        JSON.stringify({ access_token: jwt(Math.floor(now / 1000) + 3600), refresh_token: ROTATED, expires_in: 3600 }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    return new Response(JSON.stringify({ access_token: 'upstream-token', expires_in: 300 }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+  const exchange = new TokenExchangeService({
+    config: loadTokenExchangeConfig(baseEnv)!,
+    runs: stores.runs,
+    now: () => now,
+    fetchImpl,
+  });
+  const acts = orchestratorActivities(undefined, 'http://orchestrator:8080/v1', undefined, undefined, undefined, {}, undefined, stores.runs, exchange);
+  try {
+    const runId = 'wf-1/tick';
+    await seed(stores.runs, runId, seal(now, { accessToken: jwt(Math.floor(now / 1000) + 3600), refreshToken: REFRESH }));
+    await acts.refreshUserTicket({ runId });
+    assert.equal(refreshes, 1, 'a fresh access token is still refreshed while waiting');
+    const header = await exchange.authorizationHeader(runId, { name: 'people', audience: 'people-api' });
+    assert.equal(header.ok, true);
+    assert.equal(exchange.memoryFootprint().cached, 1);
+    assert.ok(exchange.secrets().includes('upstream-token'));
+
+    // Revoking while waiting keeps the ticket.
+    await acts.revokeRunKey({ runId, waiting: { waiting: true, reason: 'reauth' } });
+    assert.equal(typeof (await stores.runs.find(runId))?.extra.ticket, 'string');
+    assert.equal(exchange.memoryFootprint().cached, 1);
+
+    await acts.revokeRunKey({ runId, waiting: null });
+    assert.deepEqual(exchange.memoryFootprint(), { cached: 0, runs: 0 });
+    assert.equal(exchange.secrets().includes('upstream-token'), false);
+    assert.equal(exchange.secrets().includes(ROTATED), false);
+    assert.equal((await stores.runs.find(runId))?.extra.ticket, undefined);
+  } finally {
     await stores.close();
   }
 });

@@ -262,7 +262,11 @@ To turn it on:
 4. Set each `token-exchange` upstream's `audience`. A Backstage upstream that needs a second exchange, from the run's Keycloak token to a Backstage user token, sets `"twoStageExchange": true` (parsed only; that call is not served).
 5. Set `TOKEN_EXCHANGE_ENABLED=true`, or `tokenExchange.enabled: true` in the chart, plus the token endpoint and client id. ai-chat has its own switch on its side. Register the `ReauthPending` Bool search attribute, and allow the `reauth` signal (`temporal.control.allowedSignals`).
 
-The chat UI shows a re-login button from its own status payload. This service exposes the pending state as the `ReauthPending` search attribute and the `pendingReauth` query. It does not build that status payload; a truthy read of `ReauthPending` (or a non-empty `pendingReauth`) is what the button needs.
+The chat UI shows a re-login button from its own status payload. This service exposes the pending state as the `ReauthPending` search attribute and the `pendingReauth` query. It does not build that status payload. The chat reads run state through the Backstage Temporal plugin's `temporal:get-workflow` action, which reports `inputRequired` from `ApprovalPending` but does not expose `ReauthPending` yet. Until that plugin adds a `reauthRequired` field derived from `ReauthPending`, the re-login button does not appear.
+
+While waiting, the token is refreshed on every tick. If the refresh is rejected (`invalid_grant`), the run is marked for re-login. A temporary failure (network error, timeout after 10 seconds, 5xx, or another error) is not treated as expired authorization: the call returns a temporary-unavailable error and the run continues. An error while refreshing during a wait is logged and does not fail the run. When the run ends, its in-memory upstream tokens, redaction entries and stored ticket are dropped.
+
+Known limitation: the refresh runs only while the run is waiting, so the SSO session idle limit must be longer than the longest agent round. Otherwise a re-login can be needed in the middle of a round.
 
 ## Development
 

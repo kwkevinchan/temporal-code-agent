@@ -850,12 +850,13 @@ test('runs without a ticket are automatic: no token-exchange upstream, and no in
       ['notes', 'success', null],
     ]);
 
-    // A verified grant sets the initiator and the access list, but without a ticket the run is still automatic.
+    // A verified grant sets the initiator and the access list; without a ticket the run has no user authorization.
     const verified = await issue(stack.acts, 'run-verified', true, 'user:default/alice');
     const listed = await post(stack.port, verified.key, rpc('tools/list'));
     assert.deepEqual(listed.json?.result?.tools?.map(tool => tool.name), ['notes__read']);
     const viaVerified = await post(stack.port, verified.key, rpc('tools/call', { name: 'people__lookup', arguments: {} }));
-    assert.match(toolText(viaVerified.json), /triggered automatically and has no user identity, so upstream "people" cannot be used/);
+    // The grant was verified, so a person dispatched this run; it just has no ticket.
+    assert.match(toolText(viaVerified.json), /This run has no user authorization, so upstream "people" cannot be used/);
     const verifiedRow = (await stack.stores.mcpCalls.listByRun('run-verified'))[0];
     assert.deepEqual([verifiedRow.outcome, verifiedRow.initiator], ['denied', 'user:default/alice']);
     assert.equal(callsOf(people.hits, 'tools/call').length, 0);
@@ -883,7 +884,10 @@ test('a user run without a ticket is denied, a second exchange is not called, an
       const body = new URLSearchParams(String(init?.body ?? ''));
       if (body.get('grant_type') === 'refresh_token') {
         refreshes += 1;
-        return new Response(refreshToken, { status: 400 });
+        return new Response(JSON.stringify({ error: 'invalid_grant' }), {
+          status: 400,
+          headers: { 'content-type': 'application/json' },
+        });
       }
       exchanges += 1;
       assert.equal(body.get('audience'), 'people-api');

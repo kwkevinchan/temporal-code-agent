@@ -333,7 +333,14 @@ export async function runCodeAgentWorkflow(
   }
 
   async function refreshTick(): Promise<void> {
-    await deps.orchestrator.refreshUserTicket({ runId });
+    // A failed refresh must not fail the run: the gateway reports it on the next call.
+    try {
+      await deps.orchestrator.refreshUserTicket({ runId });
+    } catch (error) {
+      runtime.log.warn('token refresh while waiting failed', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
 
   function waitTick(): { tick: () => Promise<void>; tickIntervalMs?: number } | undefined {
