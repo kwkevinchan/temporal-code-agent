@@ -170,3 +170,4 @@ jobs:
         with:
           node-version: 24
       - run: node scripts/check-boundaries.mjs
+      - run: node scripts/check-docs.mjs
