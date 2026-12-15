@@ -226,9 +226,13 @@ export function orchestratorActivities(
         console.warn('ignoring user ticket: requestedBy does not match');
         return { accepted: false, refreshIntervalMs };
       }
-      const expired = opened.header.exp * 1000 <= Date.now();
-      if (expired && !opened.payload.refreshToken) {
-        console.warn('ignoring user ticket: expired and has no refresh token');
+      // exp is an intake deadline: checked once, here, when the ticket is accepted.
+      if (opened.header.exp * 1000 <= Date.now()) {
+        console.warn('ignoring user ticket: past its intake deadline');
+        return { accepted: false, refreshIntervalMs };
+      }
+      if (!opened.payload.refreshToken) {
+        console.warn('ignoring user ticket: no refresh token');
         return { accepted: false, refreshIntervalMs };
       }
       if (!runStore) return { accepted: false, refreshIntervalMs };
@@ -301,9 +305,13 @@ export function orchestratorActivities(
         console.warn('ignoring reauth ticket: run has no user trigger');
         return { accepted: false };
       }
-      const expired = opened.header.exp * 1000 <= Date.now();
-      if (expired && !opened.payload.refreshToken) {
-        console.warn('ignoring reauth ticket: expired and has no refresh token');
+      // exp is an intake deadline: checked once, here, when the re-login ticket is accepted.
+      if (opened.header.exp * 1000 <= Date.now()) {
+        console.warn('ignoring reauth ticket: past its intake deadline');
+        return { accepted: false };
+      }
+      if (!opened.payload.refreshToken) {
+        console.warn('ignoring reauth ticket: no refresh token');
         return { accepted: false };
       }
       await runStore.lockRun(args.runId, async current => {

@@ -42,7 +42,7 @@ function ticketHeader(now: number, extra: Partial<TicketHeader> = {}): TicketHea
     enc: 'A256GCM',
     workflowId: 'wf-1',
     requestedBy: 'user:default/alice',
-    exp: Math.floor(now / 1000) + 300,
+    exp: Math.floor(Date.now() / 1000) + 300,
     trigger: 'user',
     ...extra,
   };
@@ -198,8 +198,9 @@ test('acceptTicket stores ciphertext and trigger only when the grant and header 
       ttlSeconds: 60,
     });
     assert.equal(expiredResult.accepted, false);
-    assert.ok(warnings.some(line => line.includes('expired and has no refresh token')));
+    assert.ok(warnings.some(line => line.includes('past its intake deadline')));
 
+    // Past the intake deadline: refused even when it carries a refresh token.
     const expiredKeep = seal(
       now,
       { accessToken: ACCESS, refreshToken: REFRESH },
@@ -214,9 +215,33 @@ test('acceptTicket stores ciphertext and trigger only when the grant and header 
       maxTokens: 100,
       ttlSeconds: 60,
     });
-    assert.equal(kept.accepted, true);
-    assert.equal(kept.trigger, 'model');
-    assert.equal((await stores.runs.find('wf-1/expired'))?.extra.ticket, expiredKeep);
+    assert.equal(kept.accepted, false);
+    assert.equal(await stores.runs.find('wf-1/expired'), undefined);
+
+    // Within the deadline but without a refresh token: refused, the run cannot renew it.
+    const noRefresh = seal(now, { accessToken: jwt(Math.floor(now / 1000) + 3600) });
+    const noRefreshResult = await acts.acceptTicket({
+      runId: 'wf-1/norefresh',
+      workflowId: 'wf-1',
+      verified: true,
+      requestedBy: 'user:default/alice',
+      ticket: noRefresh,
+      maxTokens: 100,
+      ttlSeconds: 60,
+    });
+    assert.equal(noRefreshResult.accepted, false);
+    assert.ok(warnings.some(line => line.includes('no refresh token')));
+    assert.equal(await stores.runs.find('wf-1/norefresh'), undefined);
+
+    // A stored ticket past its intake deadline is still used: exp is not a token lifetime.
+    const storedPastDeadline = 'wf-1/stored-late';
+    await seed(
+      stores.runs,
+      storedPastDeadline,
+      seal(now, { accessToken: jwt(Math.floor(now / 1000) + 3600), refreshToken: REFRESH }, { exp: Math.floor(now / 1000) - 3600 }),
+    );
+    const late = await exchange.userAccessToken(storedPastDeadline);
+    assert.equal(late.ok, true);
 
     const accepted = await acts.acceptTicket({
       runId,
