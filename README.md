@@ -284,7 +284,7 @@ The next round uses the same sandbox. When the calls were approved, the round in
 
 `mcp.enabled` defaults to false. When true, `mcp.config` is rendered into a ConfigMap mounted at `/etc/mcp/upstreams.json`, `MCP_UPSTREAMS_FILE` is set, `mcp.publicUrl` becomes `MCP_PUBLIC_URL` when non-empty, and each `mcp.staticTokens` entry is an env var from an existing Secret. `charts/temporal-code-agent/ci/mcp-gateway-values.yaml` is an example render, not a default. A sample that points at a Backstage MCP actions server lives in `examples/backstage/mcp-gateway.md`.
 
-Backstage as an upstream: Backstage's `externalAccess` (jwks) treats a token exchanged from Keycloak as an external service principal, not as a user. Backstage results therefore cannot be filtered per user, whichever auth type the upstream uses; how to handle that is still open. The gateway itself is not affected.
+Backstage as an upstream: Backstage's `externalAccess` (jwks) treats a token exchanged from Keycloak as an external service principal, not as a user. To call Backstage as the initiating user, use `token-exchange` with `"twoStageExchange": true` and the Backstage keycloak-bearer provider module; see [Token exchange](#token-exchange-off-by-default). With `static` or `none`, Backstage results are not filtered per user.
 
 ### Token exchange (off by default)
 
@@ -319,8 +319,9 @@ Settings required when the switch is on (missing or invalid values fail startup)
 To turn it on:
 
 1. On the Keycloak client, enable **Standard token exchange**, and set **Allow refresh token in Standard Token Exchange** (Advanced tab) to **Same session**.
+   Add an audience mapper on that client that adds the client itself to the access token (Included Client Audience: the same client id). With `audience` set to this client, Keycloak puts it in `aud` only when the client's own tokens already carry it; without the mapper the exchange fails with `400 invalid_request` (`Requested audience not available`). The login client of the chat also needs an audience mapper that adds this client.
 2. ai-chat and the orchestrator use the same Keycloak client, because only the client that received a refresh token can refresh it. Put that client's secret in an existing Secret and point `tokenExchange.existingSecret` at it (rendered as `TOKEN_EXCHANGE_CLIENT_SECRET`). Put the shared encryption key in a Secret and point `tokenExchange.keySecret` at it.
-3. For Backstage upstreams, install the Backstage keycloak-bearer provider module, with its audience limited to the client the token is exchanged for.
+3. For Backstage upstreams, install the Backstage keycloak-bearer provider module, with its `audience` limited to the client the token is exchanged for and `authorizedParties` (required) listing only that client.
 4. Set each `token-exchange` upstream's `audience`. A Backstage upstream that needs a Backstage user token sets `"twoStageExchange": true` (and optionally `"backstageAuthUrl"`).
 5. Set `TOKEN_EXCHANGE_ENABLED=true`, or `tokenExchange.enabled: true` in the chart, plus the token endpoint and client id. ai-chat has its own switch on its side. Register the `ReauthPending` Bool search attribute, and allow the `reauth` signal (`temporal.control.allowedSignals`).
 
