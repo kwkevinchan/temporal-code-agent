@@ -60,7 +60,9 @@ test('a run stops at its token limit', async () => {
   assert.equal((await call(port, key)).status, 200);
   assert.equal((await call(port, key)).status, 200); // 600 < 1000, still allowed
   assert.equal((await call(port, key)).status, 429); // 1200 >= 1000
-  assert.deepEqual(await proxy.revoke('wf-4'), { used: 1200 });
+  const revoked = await proxy.revoke('wf-4');
+  assert.equal(revoked?.used, 1200);
+  assert.ok(revoked?.key);
   await proxy.close();
   up.close();
 });

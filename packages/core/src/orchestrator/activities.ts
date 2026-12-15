@@ -1,5 +1,5 @@
 import { ApplicationFailure } from '@temporalio/activity';
-import type { PatchRef, RunKey } from '../config';
+import { parseUpsertSearchAttributes, type PatchRef, type RunKey } from '../config';
 import { discoverLiveSandboxes, type SandboxDiscoveryOptions } from './discovery';
 import {
   createDefaultGrantVerifier,
@@ -8,10 +8,11 @@ import {
   type VerifyGrantInput,
 } from './grant';
 import { resolveRunUpstreams, servableUpstreams, type McpGatewayConfig } from './mcp/config';
+import { resolveTrigger } from './mcp/runContext';
 import type { LlmProxy } from './proxy';
 import { countAgentRevisions as countAgentCommits, isAllowed, pushPatch } from './git';
 import { PatchStore } from './patchStore';
-import type { McpRunStore, PatchStoreBackend } from './store';
+import type { PatchStoreBackend, RunStore } from './store';
 
 export type IssueRunKeyArgs = {
   runId: string;
@@ -26,9 +27,16 @@ export type IssueRunKeyArgs = {
 
 export type McpRuntime = {
   config: McpGatewayConfig;
-  runs: McpRunStore;
   /** Absolute URL sandboxes use for `/mcp`. */
   publicUrl: string;
+};
+
+export type RevokeRunKeyArgs = {
+  runId: string;
+  /** Extend the run row so it outlives this wait (never shortens). */
+  extendTtlSeconds?: number;
+  /** Waiting metadata; null clears it. Never includes answer text. */
+  waiting?: { waiting: boolean; reason: string | null } | null;
 };
 
 export type OrchestratorActivities = ReturnType<typeof orchestratorActivities>;
@@ -42,29 +50,51 @@ export function orchestratorActivities(
   pushImpl: typeof pushPatch = pushPatch,
   discoveryOptions: SandboxDiscoveryOptions = {},
   mcp?: McpRuntime,
+  runStore?: RunStore,
 ) {
   return {
-    async verifyGrant(args: VerifyGrantInput): Promise<VerifiedGrant> {
-      return grantVerifier.verify(args);
+    async verifyGrant(args: VerifyGrantInput): Promise<VerifiedGrant & { upsertSearchAttributes?: boolean }> {
+      const result = await grantVerifier.verify(args);
+      // Optional field on the activity result; the GrantVerifier contract is unchanged.
+      // Omit when on (the default) so existing histories keep matching. Workflow code
+      // cannot catch a failed upsert of an unregistered attribute, so operators turn
+      // this off with UPSERT_SEARCH_ATTRIBUTES=false.
+      if (!parseUpsertSearchAttributes(process.env.UPSERT_SEARCH_ATTRIBUTES)) {
+        return { ...result, upsertSearchAttributes: false };
+      }
+      return result;
     },
     async issueRunKey(args: IssueRunKeyArgs): Promise<RunKey> {
       if (!proxy) throw ApplicationFailure.nonRetryable('No LLM key is configured on the orchestrator', 'NoLlmKey');
-      const key = await proxy.issue(args.runId, args.ttlSeconds * 1000, args.maxTokens);
+      let maxTokens = args.maxTokens;
+      if (runStore) {
+        const existing = await runStore.find(args.runId, { includeExpired: true });
+        if (existing) maxTokens = Math.max(0, existing.maxTokens - existing.usedTokens);
+      }
+      const key = await proxy.issue(args.runId, args.ttlSeconds * 1000, maxTokens);
       const issued: RunKey = { key, baseUrl: publicUrl };
+      if (runStore && args.mcp) {
+        const verified = args.mcp.verified === true;
+        // Only a verified grant names the initiator. Anything else is caller-supplied and dropped.
+        const requestedBy = verified ? args.mcp.requestedBy : null;
+        const initiator = typeof requestedBy === 'string' && requestedBy.trim() ? requestedBy.trim() : null;
+        const stored = await runStore.register({
+          runId: args.runId,
+          trigger: resolveTrigger(),
+          initiator,
+          verified,
+          upstreams: mcp ? resolveRunUpstreams(mcp.config, verified) : [],
+          maxTokens: args.maxTokens,
+          ttlMs: args.ttlSeconds * 1000,
+        });
+        await runStore.extendExpiry(args.runId, args.ttlSeconds * 1000);
+        await runStore.setWaiting(args.runId, null);
+        if (!mcp) return issued;
+        if (servableUpstreams(mcp.config, stored.upstreams).length === 0) return issued;
+        return { ...issued, mcpUrl: mcp.publicUrl };
+      }
       if (!mcp || !args.mcp) return issued;
-      const verified = args.mcp.verified === true;
-      // Only a verified grant names the initiator. Anything else is caller-supplied and dropped.
-      const requestedBy = verified ? args.mcp.requestedBy : null;
-      const initiator = typeof requestedBy === 'string' && requestedBy.trim() ? requestedBy.trim() : null;
-      const stored = await mcp.runs.register({
-        runId: args.runId,
-        initiator,
-        verified,
-        upstreams: resolveRunUpstreams(mcp.config, verified),
-        ttlMs: args.ttlSeconds * 1000,
-      });
-      if (servableUpstreams(mcp.config, stored.upstreams).length === 0) return issued;
-      return { ...issued, mcpUrl: mcp.publicUrl };
+      return issued;
     },
     /** Lists live sandbox task queues (`agent-sandbox-<N>`) so workflow replay stays deterministic. */
     async discoverSandboxes(): Promise<string[]> {
@@ -122,8 +152,22 @@ export function orchestratorActivities(
     }): Promise<number> {
       return countAgentCommits(args);
     },
-    async revokeRunKey(args: { runId: string }): Promise<{ usedTokens: number }> {
-      return { usedTokens: (await proxy?.revoke(args.runId))?.used ?? 0 };
+    async revokeRunKey(args: RevokeRunKeyArgs): Promise<{ usedTokens: number }> {
+      const revoked = await proxy?.revoke(args.runId);
+      const used = revoked?.used ?? 0;
+      if (!runStore) return { usedTokens: used };
+      let usedTokens = used;
+      if (revoked?.key) {
+        const acc = await runStore.accumulateUsage(args.runId, revoked.key, used);
+        if (acc) usedTokens = acc.usedTokens;
+      }
+      if (args.extendTtlSeconds && args.extendTtlSeconds > 0) {
+        await runStore.extendExpiry(args.runId, args.extendTtlSeconds * 1000);
+      }
+      if (args.waiting !== undefined) {
+        await runStore.setWaiting(args.runId, args.waiting);
+      }
+      return { usedTokens };
     },
   };
 }

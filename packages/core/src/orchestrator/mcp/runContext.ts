@@ -1,4 +1,4 @@
-import type { McpRunStore } from '../store/types';
+import type { McpRunStore, RunStore } from '../store/types';
 
 /**
  * How a run was started, which decides whether it carries a user identity.
@@ -37,26 +37,41 @@ export type RunContext = {
 /**
  * The only view the gateway has of run-level state.
  *
- * Interim: backed by the `orchestrator_mcp_runs` table until the shared run
- * table (planned with the human-wait flow) replaces it. Swapping the backing
- * store only needs a new `RunContextSource`; the gateway does not change.
+ * Backed by `orchestrator_runs`. Rows written before that table existed may
+ * still sit in `orchestrator_mcp_runs`; pass that store as `fallback` so those
+ * runs keep working. Do not drop the old table.
  */
 export interface RunContextSource {
   get(runId: string): Promise<RunContext | undefined>;
 }
 
-/** Interim adapter over `McpRunStore`. No run has a ticket yet, so every trigger is `automatic`. */
-export function runContextFromStore(store: McpRunStore): RunContextSource {
+function contextFromMcp(record: { initiator: string | null; verified: boolean; upstreams: readonly string[] }): RunContext {
+  return {
+    initiator: record.verified ? record.initiator : null,
+    verified: record.verified,
+    trigger: resolveTrigger(),
+    upstreams: record.upstreams,
+  };
+}
+
+/** Adapter over the shared run table, with an optional read of the interim MCP table. */
+export function runContextFromStore(store: RunStore, fallback?: McpRunStore): RunContextSource {
   return {
     async get(runId) {
       const record = await store.find(runId);
-      if (!record) return undefined;
-      return {
-        initiator: record.verified ? record.initiator : null,
-        verified: record.verified,
-        trigger: resolveTrigger(),
-        upstreams: record.upstreams,
-      };
+      if (record) {
+        return {
+          initiator: record.verified ? record.initiator : null,
+          verified: record.verified,
+          trigger: record.trigger,
+          upstreams: record.upstreams,
+        };
+      }
+      // Rows registered in orchestrator_mcp_runs before the shared run table.
+      if (!fallback) return undefined;
+      const legacy = await fallback.find(runId);
+      if (!legacy) return undefined;
+      return contextFromMcp(legacy);
     },
   };
 }

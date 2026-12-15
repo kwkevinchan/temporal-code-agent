@@ -21,7 +21,8 @@ export interface RunKeyStore extends ExpiringStore {
   issue(runId: string, ttlMs: number, maxTokens: number): Promise<string>;
   findByKey(key: string): Promise<RunKeyRecord | undefined>;
   addUsage(runId: string, tokens: number): Promise<{ used: number; maxTokens: number } | undefined>;
-  revoke(runId: string): Promise<{ used: number } | undefined>;
+  /** Returns the issued key so revoke-and-accumulate can be idempotent per key. */
+  revoke(runId: string): Promise<{ used: number; key: string } | undefined>;
 }
 
 /**
@@ -94,12 +95,70 @@ export type McpRunRegister = {
  * Per-run MCP context, separate from the run key.
  * `register` is insert-once (`ON CONFLICT DO NOTHING`): a later key reissue
  * for the same runId must not change initiator, verified, or the upstream list.
- * Interim: read only through `RunContextSource` (mcp/runContext.ts) and
- * replaced by a shared run table.
+ * Kept so rows written before the shared run table can still be read as a
+ * fallback from `RunContextSource`. New registrations go to {@link RunStore}.
  */
 export interface McpRunStore extends ExpiringStore {
   register(input: McpRunRegister): Promise<McpRunRecord>;
   find(runId: string): Promise<McpRunRecord | undefined>;
+}
+
+export type RunWaitState = {
+  waiting: boolean;
+  /** Pending-question reason only; never the human's answer text. */
+  reason: string | null;
+};
+
+/**
+ * Run-level state: MCP context, token usage across keys, waiting metadata.
+ * Key material and per-key used live on {@link RunKeyRecord}. Extra JSON is
+ * reserved for later repo lists and encrypted tickets.
+ */
+export type RunRecord = {
+  runId: string;
+  trigger: 'user' | 'model' | 'automatic';
+  initiator: string | null;
+  verified: boolean;
+  upstreams: string[];
+  /** Original token budget; insert-once. */
+  maxTokens: number;
+  /** Sum of `used` from revoked keys. */
+  usedTokens: number;
+  /** Last key whose used was added; makes accumulate-on-revoke idempotent. */
+  accumulatedKey: string | null;
+  waiting: boolean;
+  waitReason: string | null;
+  expiresAt: number;
+  extra: Record<string, unknown>;
+};
+
+export type RunRegister = {
+  runId: string;
+  trigger: 'user' | 'model' | 'automatic';
+  initiator: string | null;
+  verified: boolean;
+  upstreams: readonly string[];
+  maxTokens: number;
+  ttlMs: number;
+};
+
+export interface RunStore extends ExpiringStore {
+  /**
+   * Insert-once for trigger, initiator, verified, upstreams, and maxTokens.
+   * A later reissue must not change those fields. Extending expiry is
+   * {@link extendExpiry}, never this insert.
+   */
+  register(input: RunRegister): Promise<RunRecord>;
+  find(runId: string, options?: { includeExpired?: boolean }): Promise<RunRecord | undefined>;
+  /** Align expiry with now+ttlMs, never shorten. */
+  extendExpiry(runId: string, ttlMs: number): Promise<void>;
+  /**
+   * Add `used` from one issued key onto the run total. Idempotent per `key`:
+   * an activity retry of revoke passes the same key and must not double-count.
+   * A later reissue uses a new key, so its used is added separately.
+   */
+  accumulateUsage(runId: string, key: string, used: number): Promise<{ usedTokens: number } | undefined>;
+  setWaiting(runId: string, waiting: RunWaitState | null): Promise<void>;
 }
 
 export type McpCallLogRecord = {
@@ -183,6 +242,7 @@ export type SweepExpiredResult = {
   jtis: number;
   mcpRuns: number;
   mcpCalls: number;
+  runs: number;
 };
 
 export type OrchestratorStores = {
@@ -192,6 +252,7 @@ export type OrchestratorStores = {
   readonly jtis: JtiStore;
   readonly mcpRuns: McpRunStore;
   readonly mcpCalls: McpCallLogStore;
+  readonly runs: RunStore;
   sweepExpired(nowMs?: number): Promise<SweepExpiredResult>;
   close(): Promise<void>;
 };

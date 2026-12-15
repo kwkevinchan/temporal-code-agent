@@ -2,6 +2,7 @@ import { strict as assert } from 'node:assert';
 import { createServer } from 'node:http';
 import { test } from 'node:test';
 import { LlmProxy } from '../proxy';
+import { runContextFromStore } from '../mcp/runContext';
 import {
   createMemoryOrchestratorStores,
   createOrchestratorStoresFromEnv,
@@ -145,6 +146,61 @@ test('memory orchestrator stores handle runKeys, patches, jtis, and expiry sweep
   const sweptCalls = await stores.sweepExpired(clock);
   assert.equal(sweptCalls.mcpCalls, 6);
   assert.equal((await stores.mcpCalls.listByRun('wf/1')).length, 0);
+  await stores.close();
+});
+
+test('memory run table is insert-once, accumulates usage per key, and survives a reissue past the first TTL', async () => {
+  let clock = 1_000_000;
+  const stores = createMemoryOrchestratorStores({ now: () => clock });
+  const source = runContextFromStore(stores.runs, stores.mcpRuns);
+  await stores.runs.register({
+    runId: 'wf/reissue',
+    trigger: 'automatic',
+    initiator: 'alice',
+    verified: true,
+    upstreams: ['docs'],
+    maxTokens: 10_000,
+    ttlMs: 5_000,
+  });
+  const raced = await stores.runs.register({
+    runId: 'wf/reissue',
+    trigger: 'user',
+    initiator: 'mallory',
+    verified: false,
+    upstreams: ['notes'],
+    maxTokens: 1,
+    ttlMs: 5_000,
+  });
+  assert.equal(raced.initiator, 'alice');
+  assert.equal(raced.maxTokens, 10_000);
+  assert.equal(raced.trigger, 'automatic');
+  assert.deepEqual(await source.get('wf/reissue'), {
+    initiator: 'alice',
+    verified: true,
+    trigger: 'automatic',
+    upstreams: ['docs'],
+  });
+
+  assert.equal((await stores.runs.accumulateUsage('wf/reissue', 'rk-1', 400))?.usedTokens, 400);
+  assert.equal((await stores.runs.accumulateUsage('wf/reissue', 'rk-1', 400))?.usedTokens, 400);
+  assert.equal((await stores.runs.accumulateUsage('wf/reissue', 'rk-2', 250))?.usedTokens, 650);
+
+  clock += 10_000;
+  assert.equal(await source.get('wf/reissue'), undefined, 'first key TTL has elapsed');
+  await stores.runs.extendExpiry('wf/reissue', 30_000);
+  const again = await source.get('wf/reissue');
+  assert.equal(again?.initiator, 'alice');
+  assert.equal((await stores.runs.find('wf/reissue'))?.usedTokens, 650);
+
+  await stores.mcpRuns.register({
+    runId: 'wf/legacy',
+    initiator: 'old',
+    verified: true,
+    upstreams: ['notes'],
+    ttlMs: 60_000,
+  });
+  clock = 1_000_000;
+  assert.equal((await source.get('wf/legacy'))?.initiator, 'old');
   await stores.close();
 });
 
@@ -314,13 +370,47 @@ test(
       assert.equal(logged.some(row => row.outcome === 'over_limit' && row.bytes === 0), true);
       assert.equal((await storeA.mcpCalls.usage(mcpRunId)).calls, 1, 'the rejected row does not add a call');
 
-      // 6. Expired rows are cleaned up by sweepExpired.
+      // 6. Shared run table: insert-once, accumulate per key, extend expiry past the first TTL.
+      const runId = `pg-run-table-${Date.now()}`;
+      const sourceA = runContextFromStore(storeA.runs, storeA.mcpRuns);
+      await storeA.runs.register({
+        runId,
+        trigger: 'automatic',
+        initiator: 'alice',
+        verified: true,
+        upstreams: ['docs'],
+        maxTokens: 10_000,
+        ttlMs: 10_000,
+      });
+      const racedRun = await storeB.runs.register({
+        runId,
+        trigger: 'user',
+        initiator: 'mallory',
+        verified: false,
+        upstreams: ['notes'],
+        maxTokens: 1,
+        ttlMs: 10_000,
+      });
+      assert.equal(racedRun.initiator, 'alice');
+      assert.equal(racedRun.maxTokens, 10_000);
+      assert.equal((await storeA.runs.accumulateUsage(runId, 'rk-1', 400))?.usedTokens, 400);
+      assert.equal((await storeB.runs.accumulateUsage(runId, 'rk-1', 400))?.usedTokens, 400);
+      assert.equal((await storeB.runs.accumulateUsage(runId, 'rk-2', 250))?.usedTokens, 650);
+      clock += 20_000;
+      assert.equal(await sourceA.get(runId), undefined, 'first key TTL has elapsed');
+      await storeB.runs.extendExpiry(runId, 60_000);
+      const revived = await runContextFromStore(storeB.runs, storeB.mcpRuns).get(runId);
+      assert.equal(revived?.initiator, 'alice');
+      assert.equal((await storeA.runs.find(runId))?.usedTokens, 650);
+
+      // 7. Expired rows are cleaned up by sweepExpired.
       clock += 120_000;
       const swept = await storeA.sweepExpired(clock);
       assert.ok(swept.runKeys >= 2, `expected >=2 swept runKeys, got ${swept.runKeys}`);
       assert.ok(swept.patches >= 1, `expected >=1 swept patches, got ${swept.patches}`);
       assert.ok(swept.jtis >= 1, `expected >=1 swept jtis, got ${swept.jtis}`);
       assert.ok(swept.mcpRuns >= 1, `expected >=1 swept mcp runs, got ${swept.mcpRuns}`);
+      assert.ok(swept.runs >= 1, `expected >=1 swept runs, got ${swept.runs}`);
       assert.equal(swept.mcpCalls, 0, 'call rows are kept for the retention window');
       assert.equal(await storeB.mcpRuns.find(mcpRunId), undefined);
       const retained = await storeA.mcpCalls.sweepExpired(clock + 31 * 24 * 60 * 60 * 1000);
