@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [0.1.0] - Unreleased
+## [0.1.0] - 2026-12-16
 
 See [Upgrading from v0.0.1 to v0.1.0](./docs/upgrading.md) before deploying—register `ApprovalPending` (`Bool`) and `ApprovalGroups` (`KeywordList`) on your Temporal namespace, or set `upsertSearchAttributes: false`.
 

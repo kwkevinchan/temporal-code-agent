@@ -24,7 +24,7 @@ Scope and conventions:
 | `LLM_API_KEY` | `orchestrator` | Required (none) | `llm.existingSecret`, `llm.apiKey` | Upstream LLM API key, held only by the orchestrator and never exposed to sandboxes. | `v0.0.1` |
 | `LLM_MODEL` | `orchestrator` | Required (none) | `llm.existingSecret`, `llm.model` | Upstream model identifier enforced by the orchestrator LLM proxy on `/v1/chat/completions`. | `v0.0.1` |
 | `LLM_PUBLIC_URL` | `orchestrator` | `http://orchestrator:8080/v1` | Set by chart (do not override) | Sandbox-facing base URL for the orchestrator `/v1` proxy; also used to derive `/bundle` URLs and default `MCP_PUBLIC_URL`. | `v0.0.1` |
-| `PROXY_PORT` | `orchestrator` | `8080` | Not set by chart | TCP port on which the orchestrator listens for `/v1`, `/bundle`, `/repos`, `/patches`, and `/mcp` (keep `8080` in chart deployments to match the Service and NetworkPolicy). | `v0.0.1` |
+| `PROXY_PORT` | `orchestrator` | `8080` | Not set by chart | TCP port on which the orchestrator listens for `/v1`, `/bundle`, `/repos`, `/patches`, and `/mcp` (keep `8080` in chart deployments to match the orchestrator `Service` and the sandbox `NetworkPolicy` egress rule targeting orchestrator `:8080`). | `v0.0.1` |
 | `ORCHESTRATOR_DIR` | `orchestrator` | `/tmp/orchestrator` | Not set by chart | Local scratch directory on the orchestrator for bare git mirrors, SSH `known_hosts`, and disk-backed patches when `ORCHESTRATOR_STORE=memory`. | `v0.0.1` |
 | `ORCHESTRATOR_STORE` | `orchestrator` | `memory` | `store.type` | Orchestrator state backend (`memory` for single-replica ephemeral state, or `postgres` for multi-replica and restart-safe state). | `v0.0.1` |
 | `DATABASE_URL` | `orchestrator` | Required when `ORCHESTRATOR_STORE=postgres` | `store.postgres.existingSecret`, `store.postgres.key` | PostgreSQL connection string used when `ORCHESTRATOR_STORE=postgres`. | `v0.0.1` |
@@ -149,7 +149,7 @@ Keep these constraints in mind when using `extraEnv`:
 
 - Do not set `MCP_UPSTREAMS` via `orchestrator.extraEnv` when `mcp.enabled: true`: the chart already sets `MCP_UPSTREAMS_FILE`, and setting both variables fails startup. Use `mcp.config` in Helm deployments and reserve `MCP_UPSTREAMS` for Docker Compose or local runs.
 - Do not change `WORKSPACE_ROOT` unless the sandbox StatefulSet volume mount path (`/workspace`) is changed to match.
-- Do not change `PROXY_PORT` in chart deployments because the orchestrator `Service` and `NetworkPolicy` target container port `8080`.
+- Do not change `PROXY_PORT` in chart deployments because the orchestrator `Service` and the sandbox `NetworkPolicy` egress rule both target orchestrator port `8080`.
 - When overriding `MAX_PATCH_BYTES`, set the same byte limit in both `orchestrator.extraEnv` and `sandbox.extraEnv`.
 
 ## Required LLM Configuration
