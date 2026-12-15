@@ -66,9 +66,6 @@ export function emptyMcpGatewayConfig(): McpGatewayConfig {
   };
 }
 
-const TOKEN_EXCHANGE_WARNING = (name: string) =>
-  `upstream "${name}" sets twoStageExchange, which is not supported yet; calls to it return an error`;
-
 function fail(message: string): never {
   throw new Error(message);
 }
@@ -143,17 +140,40 @@ function parseAuth(value: unknown, path: string, env: NodeJS.ProcessEnv): McpAut
   const obj = asObject(value, path);
   const type = obj.type;
   if (type === 'token-exchange') {
-    rejectUnknown(obj, ['type', 'audience', 'scope', 'twoStageExchange'], path);
+    rejectUnknown(obj, ['type', 'audience', 'scope', 'twoStageExchange', 'backstageAuthUrl'], path);
     if (typeof obj.audience !== 'string' || !obj.audience.trim()) fail(`${path}.audience is required`);
     if (obj.scope !== undefined && typeof obj.scope !== 'string') fail(`${path}.scope must be a string`);
     if (obj.twoStageExchange !== undefined && typeof obj.twoStageExchange !== 'boolean') {
       fail(`${path}.twoStageExchange must be a boolean`);
+    }
+    let backstageAuthUrl: string | undefined;
+    if (obj.backstageAuthUrl !== undefined) {
+      if (obj.twoStageExchange !== true) {
+        fail(`${path}.backstageAuthUrl requires twoStageExchange: true`);
+      }
+      if (typeof obj.backstageAuthUrl !== 'string') {
+        fail(`${path}.backstageAuthUrl must be an http(s) URL`);
+      }
+      let parsed: URL;
+      try {
+        parsed = new URL(obj.backstageAuthUrl);
+      } catch {
+        fail(`${path}.backstageAuthUrl must be an http(s) URL`);
+      }
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        fail(`${path}.backstageAuthUrl must be an http(s) URL`);
+      }
+      if (parsed.username || parsed.password) {
+        fail(`${path}.backstageAuthUrl must not include credentials`);
+      }
+      backstageAuthUrl = parsed.toString();
     }
     return {
       type: 'token-exchange',
       audience: obj.audience,
       ...(obj.scope ? { scope: obj.scope } : {}),
       ...(obj.twoStageExchange !== undefined ? { twoStageExchange: obj.twoStageExchange } : {}),
+      ...(backstageAuthUrl ? { backstageAuthUrl } : {}),
     };
   }
   if (type === 'none') {
@@ -242,10 +262,7 @@ export function parseMcpGatewayConfig(value: unknown, env: NodeJS.ProcessEnv = p
         'Set TOKEN_EXCHANGE_ENABLED=true (Helm: tokenExchange.enabled) first, or use auth type static or none.',
     );
   }
-  // A single exchange is served. The second exchange (twoStageExchange) is still only parsed.
-  const warnings: string[] = exchangeUpstreams
-    .filter(upstream => upstream.auth.type === 'token-exchange' && upstream.auth.twoStageExchange)
-    .map(upstream => TOKEN_EXCHANGE_WARNING(upstream.name));
+  const warnings: string[] = [];
   let access: McpAccessConfig;
   if (root.access === undefined) {
     access = { default: 'all', unverified: [] };
@@ -316,15 +333,11 @@ export function resolveRunUpstreams(
 }
 
 /**
- * Upstreams in `names` the gateway can call.
- * `token-exchange` is included. `twoStageExchange` is not: that second exchange is not implemented.
+ * Upstreams in `names` the gateway can call (including both single-stage and
+ * two-stage `token-exchange`).
  */
 export function servableUpstreams(config: McpGatewayConfig, names: readonly string[]): string[] {
-  return names.filter(name => {
-    const upstream = config.upstreams.find(item => item.name === name);
-    if (!upstream) return false;
-    return !(upstream.auth.type === 'token-exchange' && upstream.auth.twoStageExchange === true);
-  });
+  return names.filter(name => config.upstreams.some(item => item.name === name));
 }
 
 /**

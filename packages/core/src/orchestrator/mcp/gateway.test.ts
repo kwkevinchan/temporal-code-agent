@@ -882,15 +882,18 @@ test('runs without a ticket are automatic: no token-exchange upstream, and no in
   }
 });
 
-test('a user run without a ticket is denied, a second exchange is not called, and a live ticket is exchanged without leaking tokens', async () => {
+test('a user run without a ticket is denied, single and two-stage exchanges work and cache without leaking tokens', async () => {
   const notes = await startUpstream({ tools: [{ name: 'read', inputSchema: { type: 'object' } }] });
   const people = await startUpstream({ tools: [{ name: 'lookup', inputSchema: { type: 'object' } }] });
   const catalog = await startUpstream({ tools: [{ name: 'search.query', inputSchema: { type: 'object' } }] });
   const key = Buffer.alloc(32, 4);
   const userAccess = jwtExp(Math.floor(Date.now() / 1000) + 3600);
   const upstreamToken = 'upstream-opaque-token';
+  const stage1Token = 'keycloak-stage1-backstage-token';
+  const backstageUserToken = 'backstage-user-identity-token';
   const refreshToken = 'refresh-token-plaintext';
   let exchanges = 0;
+  let backstageExchanges = 0;
   let refreshes = 0;
   const fetchImpl: typeof fetch = async (url, init) => {
     const href = String(url);
@@ -904,12 +907,30 @@ test('a user run without a ticket is denied, a second exchange is not called, an
         });
       }
       exchanges += 1;
-      assert.equal(body.get('audience'), 'people-api');
+      const aud = body.get('audience');
       assert.equal(body.get('subject_token'), userAccess);
-      return new Response(JSON.stringify({ access_token: upstreamToken, expires_in: 300 }), {
+      const issued = aud === 'backstage' ? stage1Token : upstreamToken;
+      return new Response(JSON.stringify({ access_token: issued, expires_in: 300 }), {
         status: 200,
         headers: { 'content-type': 'application/json' },
       });
+    }
+    if (href.endsWith('/api/auth/keycloak-bearer/refresh')) {
+      backstageExchanges += 1;
+      const authHeader =
+        init?.headers && !Array.isArray(init.headers)
+          ? (init.headers as Record<string, string>).Authorization
+          : undefined;
+      assert.equal(authHeader, `Bearer ${stage1Token}`);
+      return new Response(
+        JSON.stringify({
+          backstageIdentity: {
+            token: backstageUserToken,
+            expiresInSeconds: 3600,
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
     }
     return fetch(url, init);
   };
@@ -963,8 +984,7 @@ test('a user run without a ticket is denied, a second exchange is not called, an
     const denied = await post(stack.port, bare.key, rpc('tools/call', { name: 'people__lookup', arguments: {} }));
     assert.match(toolText(denied), new RegExp(NO_USER_AUTH_MESSAGE('people').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
     const staged = await post(stack.port, bare.key, rpc('tools/call', { name: 'catalog__search.query', arguments: {} }));
-    assert.match(toolText(staged), /not supported yet/);
-    assert.equal(toolText(staged), NOT_SUPPORTED_MESSAGE('catalog'));
+    assert.equal(toolText(staged), NO_USER_AUTH_MESSAGE('catalog'));
     const noted = await post(stack.port, bare.key, rpc('tools/call', { name: 'notes__read', arguments: {} }));
     assert.equal(noted.json?.result?.isError, false);
     assert.equal((await stack.stores.runs.find('run-user'))?.extra.reauthRequired, undefined);
@@ -1003,9 +1023,18 @@ test('a user run without a ticket is denied, a second exchange is not called, an
     assert.equal(logged.includes(upstreamToken), false);
     assert.equal(logged.includes(userAccess), false);
     assert.equal(logged.includes(refreshToken), false);
+    catalog.mode.current = { kind: 'text', text: `bs ${backstageUserToken} and ${stage1Token}` };
     const stagedLive = await post(stack.port, live.key, rpc('tools/call', { name: 'catalog__search.query', arguments: {} }));
-    assert.equal(toolText(stagedLive), NOT_SUPPORTED_MESSAGE('catalog'));
-    assert.equal(exchanges, 1);
+    assert.equal(stagedLive.json?.result?.isError, false);
+    assert.equal(toolText(stagedLive).includes(backstageUserToken), false);
+    assert.equal(toolText(stagedLive).includes(stage1Token), false);
+    assert.match(toolText(stagedLive), /\[redacted\]/);
+    const stagedAgain = await post(stack.port, live.key, rpc('tools/call', { name: 'catalog__search.query', arguments: {} }));
+    assert.equal(stagedAgain.json?.result?.isError, false);
+    assert.equal(exchanges, 2, 'stage 1 ran once for people and once for catalog');
+    assert.equal(backstageExchanges, 1, 'Backstage user token is cached per run');
+    const catalogAuths = catalog.hits.filter(hit => hit.rpcMethod === 'tools/call').map(hit => hit.authorization);
+    assert.deepEqual(catalogAuths, [`Bearer ${backstageUserToken}`, `Bearer ${backstageUserToken}`]);
 
     const near = jwtExp(Math.floor(Date.now() / 1000) + 10);
     const nearTicket = encryptTicket(

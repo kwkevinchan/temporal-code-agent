@@ -265,7 +265,11 @@ export function orchestratorActivities(
      * branch. Never fails the run: every error is returned as a status.
      */
     async proposeRepoMemory(args: ProposeRepoMemoryArgs): Promise<ProposeRepoMemoryResult> {
-      return proposeRepoMemory(args);
+      const result = await proposeRepoMemory(args);
+      if (result.status === 'error') {
+        console.warn(`[repo-memory] proposeRepoMemory failed: ${result.reason ?? 'unknown error'}`);
+      }
+      return result;
     },
     /**
      * Validate the user ticket and, when it is usable, store the ciphertext and
