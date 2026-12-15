@@ -32,3 +32,43 @@ spec:
     repo: owner/name
     baseBranch: main
     spec: 在 README 加一行說明
+  messages:
+    signals:
+      - name: humanAnswer
+        description: Reply while the run is waiting. The answer is appended to the spec.
+        inputSchema:
+          type: object
+          required: [answer]
+          properties:
+            answer:
+              type: string
+              title: Reply
+              minLength: 1
+              'ui:widget': textarea
+            answeredBy:
+              type: string
+              title: Answered by
+        userField: answeredBy
+      - name: stopRun
+        description: Stop the run without pushing.
+        inputSchema:
+          type: object
+          properties:
+            reason:
+              type: string
+              title: Reason
+            stoppedBy:
+              type: string
+              title: Stopped by
+        userField: stoppedBy
+  approval:
+    searchAttribute: ApprovalPending
+    summaryQuery: pendingQuestion
+    approve:
+      kind: signal
+      name: humanAnswer
+      label: Send reply
+    reject:
+      kind: signal
+      name: stopRun
+      label: Stop

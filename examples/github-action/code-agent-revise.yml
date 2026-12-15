@@ -1,0 +1,57 @@
+# Start a revise-mode codeAgentWorkflow for an existing pull request.
+#
+# Copy this file and revise-payload.mjs to `.github/workflows/` on the default
+# branch. Replace the workflow_run list below with the CI workflows whose
+# failures should start a revise. Do not list this workflow.
+#
+# Secrets: TEMPORAL_ADDRESS.
+# Variables: TEMPORAL_NAMESPACE (optional), CODE_AGENT_APPROVERS (optional,
+# comma-separated group: or user: refs).
+name: code-agent-revise
+
+on:
+  pull_request_review:
+    types: [submitted]
+  workflow_run:
+    # Names or filenames of the CI workflows to watch. workflow_run only runs
+    # from the default branch, and this list cannot be a wildcard.
+    workflows: ["CI"]
+    types: [completed]
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: read
+  pull-requests: read
+  actions: read
+
+jobs:
+  revise:
+    # The script checks the same conditions again, including a null-safe scan
+    # of every workflow_run pull request. This expression only drops events
+    # that cannot possibly match, and it does not call startsWith on a missing
+    # pull_requests head.
+    if: |
+      (github.event_name == 'pull_request_review' && github.event.review.state == 'changes_requested' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.event.pull_request.head.ref, 'code-agent/') && (github.event.review.author_association == 'OWNER' || github.event.review.author_association == 'MEMBER' || github.event.review.author_association == 'COLLABORATOR')) ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.name != 'code-agent-revise' && github.event.workflow_run.path != '.github/workflows/code-agent-revise.yml' && github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow_run.pull_requests[0].number > 0) ||
+      (github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name == 'code-agent-fix' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.event.pull_request.head.ref, 'code-agent/'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install Temporal CLI
+        run: |
+          curl -sSf https://temporal.download/cli.sh | sh
+          echo "$HOME/.temporalio/bin" >> "$GITHUB_PATH"
+
+      - name: Start revise run
+        env:
+          TEMPORAL_ADDRESS: ${{ secrets.TEMPORAL_ADDRESS }}
+          TEMPORAL_NAMESPACE: ${{ vars.TEMPORAL_NAMESPACE }}
+          GH_TOKEN: ${{ github.token }}
+          CODE_AGENT_APPROVERS: ${{ vars.CODE_AGENT_APPROVERS }}
+        run: node .github/workflows/revise-payload.mjs

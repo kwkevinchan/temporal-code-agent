@@ -1,0 +1,26 @@
+# Revise-mode job for codeAgentWorkflow.
+#
+# Include this file from the repository root so the script path resolves:
+#
+#   include:
+#     - local: examples/gitlab-ci/.gitlab-ci.yml
+#
+# The job does not set workflow rules. CI/CD variables CODE_AGENT_GITLAB_TOKEN
+# and TEMPORAL_ADDRESS must be available on unprotected code-agent/* pipelines,
+# so leave them un-protected (masked is fine). The token needs only read_api.
+
+code-agent-revise:
+  stage: test
+  image: node:24-bookworm
+  timeout: 15m
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_LABELS =~ /(^|,)[[:space:]]*code-agent-fix[[:space:]]*(,|$)/ && $CI_MERGE_REQUEST_SOURCE_BRANCH_NAME =~ /^code-agent\// && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME !~ /^code-agent\//'
+    - when: never
+  script:
+    - |
+      set -euo pipefail
+      apt-get update
+      apt-get install -y --no-install-recommends curl ca-certificates
+      curl -sSf https://temporal.download/cli.sh | sh
+      export PATH="$HOME/.temporalio/bin:$PATH"
+      node examples/gitlab-ci/revise.mjs

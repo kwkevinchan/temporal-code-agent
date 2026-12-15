@@ -18,7 +18,8 @@ Temporal-based coding agent worker split into an orchestrator (holds LLM credent
 - `examples/` — optional examples:
   - `examples/sandbox-pg/` — isolated disposable PostgreSQL for repository test suites
   - `examples/backstage/` — Backstage `TemporalWorkflow` entity, agent skill definition, and an MCP gateway sample
-  - `examples/github-action/` — minimal GitHub Actions workflow dispatching `codeAgentWorkflow` on issue labels
+  - `examples/github-action/` — GitHub Actions workflows that start `codeAgentWorkflow` on an issue label, or revise an existing `code-agent/*` pull request from review comments, a failed CI run, or the `code-agent-fix` label
+  - `examples/gitlab-ci/` — GitLab CI job that starts a revise run when a merge request has the `code-agent-fix` label
 - `Dockerfile` — two targets: `orchestrator` (git, ssh) and `sandbox` (git, OpenCode)
 
 ## Install on Kubernetes
@@ -113,7 +114,7 @@ If any of these variables is unset or blank, the orchestrator exits immediately 
 - optional `humanAnswerTimeoutHours`: wait for a human answer, default 12, must be > 0 and < 24
   (shorter than the 24 hour workspace GC).
 
-A large `spec` (review comments, CI logs) is truncated to `MAX_SPEC_CHARS` in `readInput`.
+A large `spec` (review comments, CI logs) is truncated to `MAX_SPEC_CHARS` in `readInput`. The GitHub Actions and GitLab CI examples truncate that text again before `temporal workflow start`, because the original workflow input stays in history. See [`examples/github-action/`](./examples/github-action/README.md) and [`examples/gitlab-ci/`](./examples/gitlab-ci/README.md). When continuing an existing pull request, set `baseBranch` to that pull request's base and `targetBranch` to its `code-agent/*` head.
 
 ### Human wait (coder)
 
