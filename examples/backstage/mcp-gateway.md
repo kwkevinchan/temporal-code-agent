@@ -44,7 +44,7 @@ backend:
 
 ### Orchestrator MCP config (two-stage `token-exchange`)
 
-When `twoStageExchange: true` is set, the orchestrator exchanges the run's Keycloak token for `audience`, then calls `GET <origin>/api/auth/keycloak-bearer/refresh` (or an explicit `backstageAuthUrl`) to obtain a Backstage user identity token. The Backstage token is cached in memory per run until shortly before expiry, dropped when the run ends, and never logged.
+When `twoStageExchange: true` is set, the orchestrator sends the run's Keycloak user access token directly to `GET <origin>/api/auth/keycloak-bearer/refresh` (or an explicit `backstageAuthUrl`) to obtain a Backstage user identity token. The Backstage token is cached in memory per run until shortly before expiry, dropped when the run ends, and never logged.
 
 ```json
 {

@@ -239,7 +239,7 @@ The gateway is off unless `MCP_UPSTREAMS_FILE` (a path, what the chart mounts) o
 
 `name` matches `^[a-z0-9][a-z0-9-]{0,31}$` so the `__` separator stays unambiguous. `tools` is the allowlist. `writeApproval` is `"off"` (the default) or `"per-call"`; any other value fails startup. `limits` on an upstream override the document defaults, which override the built-in defaults (30 calls per run, 16 KiB per response, 256 KiB per run, 10 s per call). The document-level `maxCallsPerRun` and `maxRunBytes` cap the whole run across all upstreams; an upstream's own `maxCallsPerRun` and `maxRunBytes` cap only that upstream's calls within the run. Unknown fields fail startup. A static `tokenEnv` must already be set in the environment; the chart fills it from `mcp.staticTokens`. `auth.type` `none` sends no `Authorization` header.
 
-`token-exchange` (`audience`, optional `scope`, optional boolean `twoStageExchange` for upstreams that need a second exchange for a user token) is guarded by the master switch `TOKEN_EXCHANGE_ENABLED` (default `false`; Helm `tokenExchange.enabled`). With the switch off, a config that has a `token-exchange` upstream fails startup with an error that names the variable. With it on, a single exchange is served. `twoStageExchange: true` is parsed only: startup logs a warning and a call returns `uses auth type token-exchange, which is not supported yet`. See [Token exchange](#token-exchange-off-by-default).
+`token-exchange` (`audience`, optional `scope`, optional boolean `twoStageExchange` and optional `backstageAuthUrl` for Backstage upstreams that exchange the run's Keycloak token for a Backstage user token) is guarded by the master switch `TOKEN_EXCHANGE_ENABLED` (default `false`; Helm `tokenExchange.enabled`). With the switch off, a config that has a `token-exchange` upstream fails startup with an error that names the variable. With it on, both single-stage and `twoStageExchange: true` upstreams are served. See [Token exchange](#token-exchange-off-by-default).
 
 ### Which upstreams a run may call
 
@@ -304,7 +304,7 @@ If the refresh token is rejected, the tool call returns `Authorization expired; 
 
 If a re-login and pending approvals are both due after the same round, the re-login wait runs first, then the approval wait. Pending repository requests are decided in that same approval wait when any are pending; a round that has only write approvals keeps the write-approval wait.
 
-`twoStageExchange: true` stays parsed only. Calls to that upstream return the not-supported error and do not exchange.
+`twoStageExchange: true` exchanges the run's Keycloak user access token directly against Backstage's `keycloak-bearer` refresh endpoint (`GET <origin>/api/auth/keycloak-bearer/refresh` or `backstageAuthUrl`), caches the Backstage user token per run until 60 seconds before expiry, drops it when the run ends, and redacts it from all logs and outputs.
 
 Settings required when the switch is on (missing or invalid values fail startup):
 
@@ -321,7 +321,7 @@ To turn it on:
 1. On the Keycloak client, enable **Standard token exchange**, and set **Allow refresh token in Standard Token Exchange** (Advanced tab) to **Same session**.
 2. ai-chat and the orchestrator use the same Keycloak client, because only the client that received a refresh token can refresh it. Put that client's secret in an existing Secret and point `tokenExchange.existingSecret` at it (rendered as `TOKEN_EXCHANGE_CLIENT_SECRET`). Put the shared encryption key in a Secret and point `tokenExchange.keySecret` at it.
 3. For Backstage upstreams, install the Backstage keycloak-bearer provider module, with its audience limited to the client the token is exchanged for.
-4. Set each `token-exchange` upstream's `audience`. A Backstage upstream that needs a second exchange, from the run's Keycloak token to a Backstage user token, sets `"twoStageExchange": true` (parsed only; that call is not served).
+4. Set each `token-exchange` upstream's `audience`. A Backstage upstream that needs a Backstage user token sets `"twoStageExchange": true` (and optionally `"backstageAuthUrl"`).
 5. Set `TOKEN_EXCHANGE_ENABLED=true`, or `tokenExchange.enabled: true` in the chart, plus the token endpoint and client id. ai-chat has its own switch on its side. Register the `ReauthPending` Bool search attribute, and allow the `reauth` signal (`temporal.control.allowedSignals`).
 
 The chat UI shows a re-login button from its own status payload. This service exposes the pending state as the `ReauthPending` search attribute and the `pendingReauth` query. It does not build that status payload. The chat reads run state through the Backstage Temporal plugin's `temporal:get-workflow` action, which reports `inputRequired` from `ApprovalPending` but does not expose `ReauthPending` yet. Until that plugin adds a `reauthRequired` field derived from `ReauthPending`, the re-login button does not appear.

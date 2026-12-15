@@ -199,16 +199,15 @@ export class TokenExchangeService {
       return { ok: false, message: user.reason === 'reauth' ? REAUTH_MESSAGE : NO_USER_AUTH_MESSAGE(target.name) };
     }
     try {
-      const exchanged = await this.exchangeGrant(user.accessToken, target);
       if (target.twoStageExchange) {
-        this.track(exchanged.accessToken, runId);
         if (!target.backstageAuthUrl) {
           return { ok: false, message: `Upstream "${target.name}" two-stage exchange is missing backstageAuthUrl.` };
         }
-        const bs = await this.exchangeBackstageToken(exchanged.accessToken, target.backstageAuthUrl);
+        const bs = await this.exchangeBackstageToken(user.accessToken, target.backstageAuthUrl);
         this.remember(runId, target.name, bs.token, bs.expiresAt);
         return { ok: true, headers: { Authorization: `Bearer ${bs.token}` } };
       }
+      const exchanged = await this.exchangeGrant(user.accessToken, target);
       this.remember(runId, target.name, exchanged.accessToken, exchanged.expiresAt);
       return { ok: true, headers: { Authorization: `Bearer ${exchanged.accessToken}` } };
     } catch {
@@ -223,6 +222,7 @@ export class TokenExchangeService {
     const res = await this.fetchImpl(refreshUrl, {
       method: 'GET',
       headers: { Authorization: `Bearer ${keycloakToken}` },
+      signal: AbortSignal.timeout(TOKEN_REQUEST_TIMEOUT_MS),
     });
     if (!res.ok) {
       throw new Error(`Backstage token exchange failed (${res.status})`);
