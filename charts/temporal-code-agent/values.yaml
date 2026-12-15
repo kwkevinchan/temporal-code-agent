@@ -115,6 +115,8 @@ mcp:
   #     key: token
   staticTokens: {}
   # Gateway document. See the README for the schema. Rendered only when enabled.
+  # An upstream writeApproval is "off" (default) or "per-call". Quote the value:
+  # unquoted off is a boolean in YAML 1.1, and the chart rejects that.
   config: {}
 
 # Master switch for token exchange. Off by default: no env is rendered, and an

@@ -140,6 +140,23 @@ test('loadMcpGatewayConfig reads one of the env sources and is absent when unset
   }
 });
 
+test('writeApproval defaults to off and rejects unknown values', () => {
+  const loaded = parseMcpGatewayConfig({ upstreams: [docs] });
+  assert.equal(loaded.config.upstreams[0].writeApproval, 'off');
+  const perCall = parseMcpGatewayConfig({
+    upstreams: [{ ...docs, writeTools: ['publish'], writeApproval: 'per-call' }],
+  });
+  assert.equal(perCall.config.upstreams[0].writeApproval, 'per-call');
+  assert.deepEqual(perCall.config.upstreams[0].writeTools, ['publish']);
+  for (const writeApproval of ['sometimes', '', true, 'on', null]) {
+    assert.throws(
+      () => parseMcpGatewayConfig({ upstreams: [{ ...docs, writeApproval }] }),
+      /writeApproval must be "off" or "per-call"/,
+      JSON.stringify(writeApproval),
+    );
+  }
+});
+
 test('deriveMcpPublicUrl prefers MCP_PUBLIC_URL and otherwise rewrites a trailing /v1', () => {
   assert.equal(deriveMcpPublicUrl('http://orchestrator:8080/v1', 'http://public.example/mcp/'), 'http://public.example/mcp');
   assert.equal(deriveMcpPublicUrl('http://orchestrator:8080/v1/'), 'http://orchestrator:8080/mcp');

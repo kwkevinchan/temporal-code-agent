@@ -12,11 +12,16 @@ const LIMIT_KEYS = ['maxCallsPerRun', 'maxResponseBytes', 'maxRunBytes', 'timeou
 const TOOL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const TOKEN_ENV_RE = /^[A-Z_][A-Z0-9_]*$/;
 
+/** `off` hides write tools. `per-call` lists them and requires one approval per call. */
+export type WriteApprovalMode = 'off' | 'per-call';
+
 export type McpUpstreamConfig = {
   name: string;
   url: string;
   tools: string[];
   writeTools: string[];
+  /** Default `off`. Unknown values are rejected at startup. */
+  writeApproval: WriteApprovalMode;
   limits: McpLimits;
   auth: McpAuthConfig;
 };
@@ -169,7 +174,7 @@ function parseUpstream(
 ): McpUpstreamConfig {
   const path = `upstreams[${index}]`;
   const obj = asObject(value, path);
-  rejectUnknown(obj, ['name', 'url', 'tools', 'writeTools', 'limits', 'auth'], path);
+  rejectUnknown(obj, ['name', 'url', 'tools', 'writeTools', 'writeApproval', 'limits', 'auth'], path);
   if (typeof obj.name !== 'string' || !UPSTREAM_NAME_RE.test(obj.name)) {
     fail(`${path}.name must match ${UPSTREAM_NAME_RE}`);
   }
@@ -186,15 +191,23 @@ function parseUpstream(
   if (url.username || url.password) fail(`${path}.url must not include credentials`);
   const tools = parseToolList(obj.tools, `${path}.tools`);
   const writeTools = obj.writeTools === undefined ? [] : parseToolList(obj.writeTools, `${path}.writeTools`);
+  const writeApproval = parseWriteApproval(obj.writeApproval, path);
   if (obj.auth === undefined) fail(`${path}.auth is required`);
   return {
     name: obj.name,
     url: url.toString(),
     tools,
     writeTools,
+    writeApproval,
     limits: parseLimits(obj.limits, limits, `${path}.limits`),
     auth: parseAuth(obj.auth, `${path}.auth`, env),
   };
+}
+
+function parseWriteApproval(value: unknown, path: string): 'off' | 'per-call' {
+  if (value === undefined) return 'off';
+  if (value === 'off' || value === 'per-call') return value;
+  fail(`${path}.writeApproval must be "off" or "per-call"`);
 }
 
 /** Strict parse of the upstream document. `env` is read for static token presence only. */

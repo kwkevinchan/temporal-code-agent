@@ -41,25 +41,36 @@ export type ToolAnnotations = {
 };
 
 /**
- * Whether a tool may be forwarded.
- *
- * Write tools are not forwarded. A later approval flow should change this
- * function (and only this function) to return `allow` once the run has an
- * approval for the call. Today it never does.
- *
- * A tool is blocked when its name is in `writeTools`, or when the upstream
+ * A tool is a write when its name is in `writeTools`, or when the upstream
  * annotations explicitly set `readOnlyHint: false` or `destructiveHint: true`.
  * Missing annotations are not treated as a write: many servers omit them.
+ */
+export function isWriteTool(
+  toolName: string,
+  annotations: ToolAnnotations | undefined,
+  writeTools: readonly string[],
+): boolean {
+  if (writeTools.includes(toolName)) return true;
+  if (annotations?.readOnlyHint === false) return true;
+  if (annotations?.destructiveHint === true) return true;
+  return false;
+}
+
+/**
+ * Whether a tool may be forwarded.
+ *
+ * A write stays blocked until the caller passes `approved`. That flag means
+ * this run has one unused approval for these exact arguments, which the
+ * gateway has already consumed. `writeApproval: "off"` never passes it.
  */
 export function classifyTool(
   toolName: string,
   annotations: ToolAnnotations | undefined,
   writeTools: readonly string[],
+  approved = false,
 ): 'allow' | 'blocked' {
-  if (writeTools.includes(toolName)) return 'blocked';
-  if (annotations?.readOnlyHint === false) return 'blocked';
-  if (annotations?.destructiveHint === true) return 'blocked';
-  return 'allow';
+  if (!isWriteTool(toolName, annotations, writeTools)) return 'allow';
+  return approved ? 'allow' : 'blocked';
 }
 
 /**

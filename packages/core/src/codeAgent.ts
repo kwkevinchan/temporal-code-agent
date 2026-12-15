@@ -40,6 +40,13 @@ export const ASK_HUMAN_WAIT_PATCH = 'ask-human-wait';
  * refresh while waiting. Histories recorded before this marker skip all of it.
  */
 export const TOKEN_EXCHANGE_PATCH = 'token-exchange-ticket';
+/**
+ * Replay marker for the write-approval wait. Histories recorded before this
+ * marker do not read pending write calls and do not wait for them.
+ */
+export const WRITE_APPROVAL_PATCH = 'mcp-write-approval';
+
+const WRITE_APPROVAL_TIMEOUT_REASON = 'timed out waiting for approval';
 
 const RENEWED_SPEC_NOTE =
   '## Authorization renewed\nThe initiator signed in again. User authorization is available for this run.';
@@ -64,6 +71,8 @@ export type CodeAgentWorkflowDeps = {
     | 'reauthStatus'
     | 'acceptReauthTicket'
     | 'clearReauth'
+    | 'pendingWriteApprovals'
+    | 'decideWriteApprovals'
   >;
   git: Pick<OrchestratorActivities, 'pushAndOpenPR' | 'countAgentRevisions'> &
     Partial<Pick<OrchestratorActivities, 'branchLinks'>>;
@@ -191,6 +200,65 @@ function buildRetrySpec(baseSpec: string, round: number, maxAttempts: number, la
   );
 }
 
+type WriteCallView = { upstream: string; tool: string; arguments: unknown };
+
+function writeCallLines(pending: readonly WriteCallView[]): string[] {
+  return pending.map(item => `- ${item.upstream}__${item.tool} ${JSON.stringify(item.arguments ?? {})}`);
+}
+
+function formatWriteQuestion(pending: readonly WriteCallView[]): string {
+  return [
+    'These write calls need approval before they run:',
+    ...writeCallLines(pending),
+    '',
+    'To approve all of them, start the reply with "approve", "approved", "yes", or "ok", or with 「核准」 or 「同意」.',
+    'Any other reply rejects them and continues the run; the reply is the reason.',
+    'The approval drawer reject button sends stop, which ends the run.',
+  ].join('\n');
+}
+
+/**
+ * Approval words. An English word must stand alone or be followed by
+ * whitespace or punctuation, so "okay" or "yesterday" do not approve.
+ */
+const WRITE_APPROVAL_WORDS = ['approve', 'approved', 'yes', 'ok'] as const;
+const WRITE_APPROVAL_WORDS_ZH = ['核准', '同意'] as const;
+
+/**
+ * A reply approves every pending call only when the trimmed text starts with
+ * an approval word. Everything else rejects them, and the trimmed reply is
+ * the reason.
+ */
+function writeReplyDecision(answer: string): { decision: 'approve' } | { decision: 'reject'; reason: string } {
+  const trimmed = answer.trim();
+  const lower = trimmed.toLowerCase();
+  const english = WRITE_APPROVAL_WORDS.some(word => {
+    if (!lower.startsWith(word)) return false;
+    const next = trimmed.slice(word.length);
+    return next === '' || /^[\s\p{P}]/u.test(next);
+  });
+  const chinese = WRITE_APPROVAL_WORDS_ZH.some(word => trimmed.startsWith(word));
+  if (english || chinese) return { decision: 'approve' };
+  return { decision: 'reject', reason: trimmed };
+}
+
+function appendWriteNote(
+  spec: string,
+  decision: 'approve' | 'reject',
+  pending: readonly WriteCallView[],
+  reason: string | undefined,
+  answeredBy: string | undefined,
+): string {
+  const who = answeredBy ? ` (${answeredBy})` : '';
+  const lead =
+    decision === 'approve'
+      ? 'These calls were approved. Call each one again with the same arguments. Each approval runs once.'
+      : 'These calls were not approved.';
+  const reasonLine = decision === 'reject' && reason ? `Reason: ${reason}` : undefined;
+  const body = [`## Write approval${who}`, lead, ...(reasonLine ? [reasonLine] : []), ...writeCallLines(pending)].join('\n');
+  return truncateHeadTail(`${spec}\n\n${body}`, MAX_SPEC_CHARS);
+}
+
 /**
  * Pure workflow implementation parameterized by `SandboxProvider` and
  * orchestrator dependencies so workflow tests can run with a fake sandbox
@@ -258,6 +326,9 @@ export async function runCodeAgentWorkflow(
   let outcome: CodeAgentResult | undefined;
   let ticketAccepted = false;
   let refreshIntervalMs: number | undefined;
+  // Set once patched() has been called, before the sandbox loop. Early returns
+  // above that call keep the previous command sequence.
+  let writeApprovalsOn = false;
 
   const execAgent = (agentHandle: SandboxHandle, roundSpec: string) =>
     deps.sandboxProvider.exec(agentHandle, {
@@ -426,6 +497,55 @@ export async function runCodeAgentWorkflow(
     completedRounds = 0;
   }
 
+  type WriteRound =
+    | { kind: 'none' }
+    | { kind: 'stopped'; wait: SharedWaitOutcome<HumanAnswer>; pending: PendingQuestion }
+    | { kind: 'round' };
+
+  /**
+   * After a round, wait when this run has pending write calls. Re-login is the
+   * caller's job and runs first. A question in the same round runs after this.
+   * Timeout rejects the calls and the run continues. stopRun ends the run.
+   */
+  async function maybeWriteApproval(): Promise<WriteRound> {
+    if (!writeApprovalsOn) return { kind: 'none' };
+    const listed = await deps.orchestrator.pendingWriteApprovals({ runId });
+    if (listed.pending.length === 0) return { kind: 'none' };
+    const question: PendingQuestion = {
+      reason: 'write_approval',
+      question: formatWriteQuestion(listed.pending),
+    };
+    const ids = listed.pending.map(item => item.id);
+    const wait = await waitForHuman(question);
+    if (wait.status === 'stopped') return { kind: 'stopped', wait, pending: question };
+    const decided =
+      wait.status === 'timeout'
+        ? { decision: 'reject' as const, reason: WRITE_APPROVAL_TIMEOUT_REASON }
+        : writeReplyDecision(wait.answer.answer);
+    const answeredBy = wait.status === 'answered' ? wait.answer.answeredBy : undefined;
+    await deps.orchestrator.decideWriteApprovals({
+      runId,
+      ids,
+      decision: decided.decision,
+      ...(decided.decision === 'reject' && decided.reason ? { reason: decided.reason } : {}),
+      ...(answeredBy ? { answeredBy } : {}),
+    });
+    spec = appendWriteNote(
+      spec,
+      decided.decision,
+      listed.pending,
+      decided.decision === 'reject' ? decided.reason : undefined,
+      answeredBy,
+    );
+    await issueKey(Math.max(0, originalMaxTokens - usedTokens));
+    resumedFromWait = true;
+    verifyPassed = false;
+    lastVerify = undefined;
+    completedRounds = 0;
+    session.answer = undefined;
+    return { kind: 'round' };
+  }
+
   // One patched() call per run. Old histories have no marker and take neither branch.
   // The activity sees only ciphertext. With the switch off it does not decrypt.
   if (runtime.patched(TOKEN_EXCHANGE_PATCH) && input.aiChatTicket) {
@@ -466,6 +586,10 @@ export async function runCodeAgentWorkflow(
       spec = appendHumanAnswer(spec, wait.answer, MAX_SPEC_CHARS);
     }
   }
+
+  // One call per run, after the paths that return before the sandbox. Old
+  // histories have no marker, so they do not read or wait for write approvals.
+  writeApprovalsOn = runtime.patched(WRITE_APPROVAL_PATCH);
 
   try {
     // Size TTL across failover attempts (which reset coder verify rounds from 1: up to
@@ -514,7 +638,13 @@ export async function runCodeAgentWorkflow(
                 outcome = stoppedDuringRun(session, [...collectedArtifacts]);
                 break sandboxAttempts;
               }
-              if (after !== 'renewed') break;
+              const write = await maybeWriteApproval();
+              if (write.kind === 'stopped') {
+                outcome = outcomeFromWait(write.wait, write.pending, { artifacts: [...collectedArtifacts] });
+                break sandboxAttempts;
+              }
+              if (after === 'renewed' || write.kind === 'round') continue;
+              break;
             }
             break;
           }
@@ -567,6 +697,17 @@ export async function runCodeAgentWorkflow(
                 outcome = stoppedDuringRun(session, [...collectedArtifacts]);
                 break sandboxAttempts;
               }
+              const write = await maybeWriteApproval();
+              if (write.kind === 'stopped') {
+                outcome = outcomeFromWait(write.wait, write.pending, {
+                  artifacts: [...collectedArtifacts],
+                  completedRounds,
+                  maxAttempts,
+                });
+                break sandboxAttempts;
+              }
+              // A renewed sign-in starts another round now. Otherwise a question in
+              // this round is handled next, and a write approval runs a round after that.
               if (after === 'renewed') continue coderWork;
 
               if (result.question && runtime.patched(ASK_HUMAN_WAIT_PATCH)) {
@@ -587,6 +728,8 @@ export async function runCodeAgentWorkflow(
                 await afterAnswer(wait.answer);
                 continue coderWork;
               }
+
+              if (write.kind === 'round') continue coderWork;
 
               if (!result.patchRef) break coderWork;
               if (verifyPassed) break coderWork;

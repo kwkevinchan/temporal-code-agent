@@ -4,7 +4,14 @@ import { ActivityFailure, ApplicationFailure, TimeoutFailure, type SearchAttribu
 import { MAX_SANDBOX_RETRIES, runCodeAgentWorkflow, type CodeAgentWorkflowDeps } from './codeAgent';
 import type { PatchRef } from './config';
 import { readInput } from './input';
-import type { AcceptTicketArgs, AcceptTicketResult, IssueRunKeyArgs, ReauthStatus } from './orchestrator/activities';
+import type {
+  AcceptTicketArgs,
+  AcceptTicketResult,
+  DecideWriteApprovalsArgs,
+  IssueRunKeyArgs,
+  PendingWriteApprovals,
+  ReauthStatus,
+} from './orchestrator/activities';
 import type { VerifiedGrant, VerifyGrantInput } from './orchestrator/grant';
 import { FakeSandboxProvider } from './sandbox/fakeProvider';
 import type { PendingQuestion, PendingReauth, WaitRuntime } from './wait';
@@ -28,7 +35,13 @@ type TestWaitHandle = {
 };
 
 function createTestRuntime(
-  options: { patched?: boolean; tokenExchange?: boolean; actions?: WaitAction[]; clock?: { now: number } } = {},
+  options: {
+    patched?: boolean;
+    tokenExchange?: boolean;
+    writeApproval?: boolean;
+    actions?: WaitAction[];
+    clock?: { now: number };
+  } = {},
 ): WaitRuntime & TestWaitHandle {
   const handlers = new Map<string, (...args: unknown[]) => unknown>();
   const upserts: SearchAttributes[] = [];
@@ -79,6 +92,7 @@ function createTestRuntime(
     patched: (id: string) => {
       if (options.patched === false) return false;
       if (id === 'token-exchange-ticket') return options.tokenExchange === true;
+      if (id === 'mcp-write-approval') return options.writeApproval === true;
       return true;
     },
     ...(options.clock ? { now: () => options.clock!.now } : {}),
@@ -133,7 +147,14 @@ function makeDeps(
     changeNumber?: number;
     revisionCount?: number;
     revokeUsedTokens?: number[];
-    wait?: { patched?: boolean; tokenExchange?: boolean; actions?: WaitAction[]; clock?: { now: number } };
+    wait?: {
+      patched?: boolean;
+      tokenExchange?: boolean;
+      writeApproval?: boolean;
+      actions?: WaitAction[];
+      clock?: { now: number };
+    };
+    writeApprovals?: PendingWriteApprovals[];
     onVerifyGrant?: (runtime: WaitRuntime & TestWaitHandle) => void;
   } = {},
 ) {
@@ -144,6 +165,7 @@ function makeDeps(
     tickets: [] as AcceptTicketArgs[],
     reauthTickets: [] as string[],
     refreshes: [] as string[],
+    writeDecisions: [] as DecideWriteApprovalsArgs[],
     sources: [] as Array<{ repo: string; branch: string }>,
     revoked: [] as string[],
     pushed: [] as Array<{
@@ -178,6 +200,7 @@ function makeDeps(
 
   const runtime = createTestRuntime(options.wait);
   let revokeIndex = 0;
+  let writeCursor = 0;
 
   const deps: CodeAgentWorkflowDeps = {
     orchestrator: {
@@ -237,6 +260,17 @@ function makeDeps(
       },
       async clearReauth() {
         events.push('clearReauth');
+      },
+      async pendingWriteApprovals() {
+        events.push('pendingWriteApprovals');
+        const next = options.writeApprovals?.[writeCursor] ?? { pending: [] };
+        writeCursor += 1;
+        return next;
+      },
+      async decideWriteApprovals(args) {
+        events.push('decideWriteApprovals');
+        calls.writeDecisions.push(args);
+        return { updated: args.ids.length };
       },
     },
     git: {
@@ -1527,4 +1561,277 @@ test('waiting refreshes the ticket on each tick, then a failed refresh is picked
     runtime.upserts.some(attrs => 'ApprovalPending' in attrs && attrs.ReauthPending),
     false,
   );
+});
+
+const publishRequest = {
+  id: 'w1',
+  upstream: 'docs',
+  tool: 'publish',
+  arguments: { title: 'notes' },
+  requestedAt: '2026-12-15T00:00:00.000Z',
+};
+
+const editRequest = {
+  id: 'w2',
+  upstream: 'docs',
+  tool: 'edit',
+  arguments: { path: 'a.ts' },
+  requestedAt: '2026-12-15T00:00:01.000Z',
+};
+
+test('a round with no pending write calls does not wait', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: { summary: 'read only', artifacts: [] },
+  });
+  const { deps, events, runtime } = makeDeps(sandbox, { wait: { writeApproval: true } });
+  const result = await runCodeAgentWorkflow([researcherInput], deps);
+  assert.equal(result.summary, 'read only');
+  assert.equal(sandbox.executed.length, 1);
+  assert.equal(events.filter(event => event === 'pendingWriteApprovals').length, 1);
+  assert.equal(events.includes('decideWriteApprovals'), false);
+  assert.equal(runtime.upserts.some(attrs => 'ApprovalPending' in attrs), false);
+});
+
+test('an unpatched history does not read write approvals', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: { summary: 'old history', artifacts: [] },
+  });
+  const { deps, calls, events } = makeDeps(sandbox, {
+    wait: { patched: false, writeApproval: true },
+    writeApprovals: [{ pending: [publishRequest] }],
+  });
+  await runCodeAgentWorkflow([researcherInput], deps);
+  assert.equal(events.includes('pendingWriteApprovals'), false);
+  assert.equal(calls.writeDecisions.length, 0);
+  assert.equal(sandbox.executed.length, 1);
+});
+
+test('approving pending write calls runs another researcher round with the approval note', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: (_handle, input, call) => ({
+      summary: call === 1 ? 'asked' : `again:${input.spec.includes('docs__publish')}`,
+      artifacts: [],
+    }),
+  });
+  let question: PendingQuestion | undefined;
+  const { deps, calls, events, runtime } = makeDeps(sandbox, {
+    wait: {
+      writeApproval: true,
+      actions: [
+        {
+          type: 'inspect',
+          onWait: api => {
+            question = api.pending();
+          },
+          then: { type: 'answer', answer: 'approve', answeredBy: 'user:erin' },
+        },
+      ],
+    },
+    writeApprovals: [{ pending: [publishRequest, editRequest] }],
+  });
+  const result = await runCodeAgentWorkflow(
+    [{ ...researcherInput, approvers: ['group:platform'] }],
+    deps,
+  );
+  assert.match(result.summary, /again:true/);
+  assert.equal(sandbox.executed.length, 2);
+  assert.equal(sandbox.created.length, 1);
+  assert.match(question?.question ?? '', /docs__publish/);
+  assert.match(question?.question ?? '', /docs__edit/);
+  assert.match(question?.question ?? '', /"title":"notes"/);
+  assert.match(question?.question ?? '', /approve/);
+  assert.match(question?.question ?? '', /核准/);
+  assert.equal(question?.reason, 'write_approval');
+  assert.match(sandbox.executed[1].input.spec, /These calls were approved/);
+  assert.match(sandbox.executed[1].input.spec, /same arguments/);
+  assert.match(sandbox.executed[1].input.spec, /docs__publish/);
+  assert.match(sandbox.executed[1].input.spec, /docs__edit/);
+  assert.match(sandbox.executed[1].input.spec, /user:erin/);
+  assert.equal(calls.writeDecisions.length, 1);
+  assert.equal(calls.writeDecisions[0].decision, 'approve');
+  assert.deepEqual(calls.writeDecisions[0].ids, ['w1', 'w2']);
+  assert.equal(calls.writeDecisions[0].answeredBy, 'user:erin');
+  assert.equal(calls.writeDecisions[0].reason, undefined);
+  assert.deepEqual(runtime.upserts[0], { ApprovalPending: [true], ApprovalGroups: ['group:platform'] });
+  assert.deepEqual(runtime.upserts[1], { ApprovalPending: [false], ApprovalGroups: [] });
+  const revoke = events.indexOf('revokeRunKey');
+  const decide = events.indexOf('decideWriteApprovals');
+  const reissue = events.lastIndexOf('issueRunKey');
+  assert.ok(revoke !== -1 && revoke < decide && decide < reissue);
+  assert.ok(reissue < events.lastIndexOf('exec'));
+});
+
+test('a reply that does not start with an approval word rejects, and the reply is the reason', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: (_handle, input, call) => ({
+      summary: call === 1 ? 'asked' : 'continued',
+      artifacts: [],
+    }),
+  });
+  const { deps, calls } = makeDeps(sandbox, {
+    wait: { writeApproval: true, actions: [{ type: 'answer', answer: '  REJECT not now  ', answeredBy: 'user:erin' }] },
+    writeApprovals: [{ pending: [publishRequest] }],
+  });
+  const result = await runCodeAgentWorkflow([researcherInput], deps);
+  assert.equal(result.summary, 'continued');
+  assert.equal(result.reason, undefined);
+  assert.equal(calls.writeDecisions[0].decision, 'reject');
+  assert.equal(calls.writeDecisions[0].reason, 'REJECT not now');
+  assert.equal(calls.writeDecisions[0].answeredBy, 'user:erin');
+  assert.match(sandbox.executed[1].input.spec, /were not approved/);
+  assert.match(sandbox.executed[1].input.spec, /Reason: REJECT not now/);
+
+  const zh = new FakeSandboxProvider({
+    execResult: (_handle, input, call) => ({ summary: call === 1 ? 'asked' : 'continued', artifacts: [] }),
+  });
+  const zhRun = makeDeps(zh, {
+    wait: { writeApproval: true, actions: [{ type: 'answer', answer: '拒絕 不可以' }] },
+    writeApprovals: [{ pending: [publishRequest] }],
+  });
+  await runCodeAgentWorkflow([researcherInput], zhRun.deps);
+  assert.equal(zhRun.calls.writeDecisions[0].decision, 'reject');
+  assert.equal(zhRun.calls.writeDecisions[0].reason, '拒絕 不可以');
+  assert.equal(zhRun.calls.writeDecisions[0].answeredBy, undefined);
+  assert.match(zh.executed[1].input.spec, /Reason: 拒絕 不可以/);
+});
+
+test('only an explicit approval word at the start approves write calls', async () => {
+  const run = async (answer: string) => {
+    const sandbox = new FakeSandboxProvider({
+      execResult: (_handle, _input, call) => ({ summary: call === 1 ? 'asked' : 'continued', artifacts: [] }),
+    });
+    const d = makeDeps(sandbox, {
+      wait: { writeApproval: true, actions: [{ type: 'answer', answer }] },
+      writeApprovals: [{ pending: [publishRequest] }],
+    });
+    await runCodeAgentWorkflow([researcherInput], d.deps);
+    return d.calls.writeDecisions[0];
+  };
+  for (const answer of ['approve', '  Approved.  ', 'YES please', 'ok', 'Ok, go ahead', '核准', '同意，可以']) {
+    assert.equal((await run(answer)).decision, 'approve', answer);
+  }
+  for (const answer of ['no', "please don't", 'okay', 'yesterday', 'Ship it', 'do not approve', '不核准']) {
+    const decided = await run(answer);
+    assert.equal(decided.decision, 'reject', answer);
+    assert.equal(decided.reason, answer.trim() || undefined, answer);
+  }
+});
+
+test('a write-approval timeout rejects the calls and the run continues', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: (_handle, _input, call) => ({ summary: call === 1 ? 'asked' : 'after timeout', artifacts: [] }),
+  });
+  const { deps, calls, runtime } = makeDeps(sandbox, {
+    wait: { writeApproval: true, actions: [{ type: 'timeout' }] },
+    writeApprovals: [{ pending: [publishRequest] }],
+  });
+  const result = await runCodeAgentWorkflow([researcherInput], deps);
+  assert.equal(result.summary, 'after timeout');
+  assert.equal(result.reason, undefined);
+  assert.equal(calls.writeDecisions[0].decision, 'reject');
+  assert.equal(calls.writeDecisions[0].reason, 'timed out waiting for approval');
+  assert.equal(calls.writeDecisions[0].answeredBy, undefined);
+  assert.match(sandbox.executed[1].input.spec, /were not approved/);
+  assert.match(sandbox.executed[1].input.spec, /timed out waiting for approval/);
+  assert.deepEqual(
+    runtime.upserts.filter(attrs => 'ApprovalPending' in attrs),
+    [{ ApprovalPending: [true] }, { ApprovalPending: [false] }],
+  );
+});
+
+test('stopRun during a write-approval wait ends the run', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: { summary: 'asked', artifacts: [] },
+  });
+  const { deps, calls, events } = makeDeps(sandbox, {
+    wait: { writeApproval: true, actions: [{ type: 'stop', stoppedBy: 'user:erin', reason: 'enough' }] },
+    writeApprovals: [{ pending: [publishRequest] }],
+  });
+  const result = await runCodeAgentWorkflow([researcherInput], deps);
+  assert.equal(result.reason, 'stopped');
+  assert.match(result.summary, /user:erin/);
+  assert.equal(sandbox.executed.length, 1);
+  assert.equal(calls.writeDecisions.length, 0);
+  assert.equal(events.filter(event => event === 'kill').length, 1);
+});
+
+test('the coder path runs another round after write approval, then verifies and pushes', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: (_handle, input, call) =>
+      call === 1
+        ? { summary: 'need the tool', artifacts: [] }
+        : { summary: 'edited', artifacts: [], patchRef: samplePatchRef },
+    verifyResult: { passed: true, steps: [{ command: 'npm test', ok: true, exitCode: 0, output: 'ok' }] },
+  });
+  const { deps, calls } = makeDeps(sandbox, {
+    wait: { writeApproval: true, actions: [{ type: 'answer', answer: 'yes' }] },
+    writeApprovals: [{ pending: [publishRequest] }],
+  });
+  const result = await runCodeAgentWorkflow([baseCoderInput], deps);
+  assert.equal(sandbox.executed.length, 2);
+  assert.equal(sandbox.created.length, 1);
+  assert.match(sandbox.executed[1].input.spec, /were approved/);
+  assert.match(sandbox.executed[1].input.spec, /docs__publish/);
+  assert.equal(sandbox.verified.length, 1);
+  assert.equal(calls.pushed.length, 1);
+  assert.equal(calls.writeDecisions[0].decision, 'approve');
+  assert.ok(result.summary.includes('edited'));
+});
+
+test('a question in the same round is handled after the write-approval wait', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: (_handle, _input, call) =>
+      call === 1
+        ? { summary: 'both', artifacts: [], question: 'which env?' }
+        : { summary: 'done', artifacts: [], patchRef: samplePatchRef },
+    verifyResult: { passed: true, steps: [{ command: 'npm test', ok: true, exitCode: 0, output: 'ok' }] },
+  });
+  const { deps, calls } = makeDeps(sandbox, {
+    wait: {
+      writeApproval: true,
+      actions: [
+        { type: 'answer', answer: 'approve the call', answeredBy: 'user:sam' },
+        { type: 'answer', answer: 'use prod', answeredBy: 'user:sam' },
+      ],
+    },
+    writeApprovals: [{ pending: [publishRequest] }],
+  });
+  await runCodeAgentWorkflow([baseCoderInput], deps);
+  assert.equal(sandbox.executed.length, 2);
+  const spec = sandbox.executed[1].input.spec;
+  assert.ok(spec.indexOf('Write approval') < spec.indexOf('Human answer'));
+  assert.match(spec, /were approved/);
+  assert.match(spec, /use prod/);
+  assert.equal(calls.writeDecisions[0].decision, 'approve');
+  assert.equal(calls.pushed.length, 1);
+});
+
+test('re-login is waited before write approval, then the researcher runs another round', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: (_handle, input, call) => ({
+      summary: call === 1 ? 'first' : 'second',
+      artifacts: [],
+    }),
+  });
+  const { deps, calls, runtime } = makeDeps(sandbox, {
+    wait: {
+      tokenExchange: true,
+      writeApproval: true,
+      actions: [
+        { type: 'reauth', ticket: 'cipher-renewed' },
+        { type: 'answer', answer: 'yes' },
+      ],
+    },
+    writeApprovals: [{ pending: [publishRequest] }],
+  });
+  installAcceptedTicket(deps, [], calls, [idle, pendingReauth, idle, idle], () => true);
+  const result = await runCodeAgentWorkflow([{ ...researcherInput, aiChatTicket: 'cipher-start' }], deps);
+  assert.equal(result.summary, 'second');
+  assert.equal(sandbox.executed.length, 2);
+  assert.match(sandbox.executed[1].input.spec, /Authorization renewed/);
+  assert.match(sandbox.executed[1].input.spec, /were approved/);
+  assert.ok(sandbox.executed[1].input.spec.indexOf('Authorization renewed') < sandbox.executed[1].input.spec.indexOf('Write approval'));
+  const reauthAt = runtime.upserts.findIndex(attrs => attrs.ReauthPending?.[0] === true);
+  const approvalAt = runtime.upserts.findIndex(attrs => attrs.ApprovalPending?.[0] === true);
+  assert.ok(reauthAt !== -1 && approvalAt !== -1 && reauthAt < approvalAt);
 });

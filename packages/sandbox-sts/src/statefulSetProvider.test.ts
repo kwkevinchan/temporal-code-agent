@@ -100,6 +100,12 @@ function makeDeps(sandboxProvider: CodeAgentWorkflowDeps['sandboxProvider']) {
         return { accepted: false };
       },
       async clearReauth() {},
+      async pendingWriteApprovals() {
+        return { pending: [] };
+      },
+      async decideWriteApprovals() {
+        return { updated: 0 };
+      },
     },
     git: {
       async pushAndOpenPR(args) {

@@ -35,6 +35,7 @@ mcp:
       - name: docs
         url: https://mcp.example.com/mcp
         tools: [search]
+        writeApproval: "off"
         auth:
           type: static
           tokenEnv: MCP_TOKEN_DOCS

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { RunKeyRecord } from '../store/types';
 import type { McpCallLogStore, McpCallOutcome } from '../store/types';
@@ -5,10 +6,17 @@ import type { RunStore } from '../store/types';
 import { createAuthProvider, type AuthHeadersResult, type McpRunAuthContext, type UpstreamAuthProvider } from './auth';
 import type { McpGatewayConfig, McpUpstreamConfig } from './config';
 import type { RunContextSource } from './runContext';
-import { classifyTool, DEFAULT_MAX_MCP_REQUEST_BYTES, MCP_PROTOCOL_VERSION, prefixToolName, splitPrefixedToolName } from './limits';
+import { classifyTool, DEFAULT_MAX_MCP_REQUEST_BYTES, isWriteTool, MCP_PROTOCOL_VERSION, prefixToolName, splitPrefixedToolName } from './limits';
 import { redactForLog, redactText } from './redact';
 import { AUTOMATIC_RUN_MESSAGE, NO_USER_AUTH_MESSAGE, loadTokenExchangeConfig, NOT_SUPPORTED_MESSAGE, TokenExchangeService } from './tokenExchange';
-import { McpUpstreamClient, UpstreamCallError } from './upstream';
+import { McpUpstreamClient, UpstreamCallError, type UpstreamTool } from './upstream';
+import {
+  approvalRequestedMessage,
+  argumentCapMessage,
+  pendingCapMessage,
+  consumeWriteApproval,
+  findOrRecordWriteApproval,
+} from './writeApproval';
 import { renderToolContent, UNTRUSTED_NOTICE } from './wrap';
 
 export type McpGatewayOptions = {
@@ -170,8 +178,12 @@ export class McpGateway {
   }
 
   private publishedTool(upstream: McpUpstreamConfig, tool: { name: string; description?: string; inputSchema?: unknown; annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean } }) {
-    if (!upstream.tools.includes(tool.name)) return [];
-    if (classifyTool(tool.name, tool.annotations, upstream.writeTools) === 'blocked') return [];
+    const allowlisted = upstream.tools.includes(tool.name);
+    const namedWrite = upstream.writeTools.includes(tool.name);
+    if (!allowlisted && !namedWrite) return [];
+    const write = isWriteTool(tool.name, tool.annotations, upstream.writeTools);
+    // Off keeps writes hidden. per-call lists them so the agent can request approval.
+    if (write && upstream.writeApproval !== 'per-call') return [];
     return [
       {
         name: prefixToolName(upstream.name, tool.name),
@@ -231,9 +243,47 @@ export class McpGateway {
     const secrets = this.secretsFor(run.key, upstream);
     const base = baseOf(secrets);
     const allowlisted = upstream.tools.includes(split.tool);
-    const listedWrite = upstream.writeTools.includes(split.tool);
-    if (!allowlisted && !listedWrite) return deny(`Tool "${name}" is not available for this run.`, secrets);
-    if (listedWrite) return this.blocked(base, name, started);
+    const namedWrite = upstream.writeTools.includes(split.tool);
+    if (!allowlisted && !namedWrite) return deny(`Tool "${name}" is not available for this run.`, secrets);
+    // Named writes with approval off never touch the upstream and do not spend budget.
+    if (namedWrite && upstream.writeApproval !== 'per-call') {
+      return this.blocked(base, name, started);
+    }
+
+    let approvedWrite = false;
+    let approvedCall: { upstream: string; tool: string; arguments: unknown } | undefined;
+    let sharedClient: McpUpstreamClient | undefined;
+    let prefetched: UpstreamTool[] | undefined;
+    let prefetchError: unknown;
+    if (upstream.writeApproval === 'per-call') {
+      sharedClient = this.client(upstream, auth.headers);
+      // Annotation writes are only known after tools/list. A named write is already known.
+      if (!namedWrite) {
+        try {
+          prefetched = await sharedClient.listTools();
+        } catch (error) {
+          prefetchError = error;
+        }
+      }
+      const meta = prefetched?.find(tool => tool.name === split.tool);
+      const write = namedWrite || (meta !== undefined && isWriteTool(meta.name, meta.annotations, upstream.writeTools));
+      if (write) {
+        const gate = await this.gateWrite({
+          upstream,
+          tool: split.tool,
+          name,
+          args,
+          base,
+          secrets,
+          started,
+        });
+        if (gate === 'approved') {
+          approvedCall = { upstream: upstream.name, tool: split.tool, arguments: args };
+        } else if (gate !== 'forward') {
+          return gate;
+        }
+      }
+    }
 
     const reserved = await this.options.calls.reserveOrReject({
       ...base,
@@ -243,6 +293,7 @@ export class McpGateway {
       runMaxBytes: this.options.config.limits.maxRunBytes,
     });
     if (!reserved.ok) {
+      // The approval was not consumed yet, so a call over the limit keeps it.
       const message =
         reserved.reason === 'calls'
           ? `Call limit of ${reserved.scope === 'run' ? this.options.config.limits.maxCallsPerRun : upstream.limits.maxCallsPerRun} per run reached.`
@@ -250,17 +301,29 @@ export class McpGateway {
       return toolError(message);
     }
 
-    const client = this.client(upstream, auth.headers);
+    if (approvedCall) {
+      const runs = this.options.runStore;
+      const consumed = runs ? await consumeWriteApproval(runs, { ...approvedCall, runId: base.runId }) : false;
+      if (!consumed) {
+        // Another call used the approval first. Release the reservation and ask again.
+        await this.finish(reserved.id, 'blocked', 0, 0, started);
+        const again = await this.gateWrite({ upstream, tool: split.tool, name, args, base, secrets, started });
+        return again === 'approved' || again === 'forward' ? toolError(approvalRequestedMessage(name)) : again;
+      }
+      approvedWrite = true;
+    }
+
+    const client = sharedClient ?? this.client(upstream, auth.headers);
     try {
-      const tools = await client.listTools();
+      const tools = prefetched ?? (prefetchError ? throwPrefetch(prefetchError) : await client.listTools());
       const meta = tools.find(tool => tool.name === split.tool);
       if (!meta) {
         await this.finish(reserved.id, 'error', 0, 0, started);
         return toolError(`Tool "${name}" is not provided by the upstream.`);
       }
-      if (classifyTool(meta.name, meta.annotations, upstream.writeTools) === 'blocked') {
+      if (classifyTool(meta.name, meta.annotations, upstream.writeTools, approvedWrite) === 'blocked') {
         await this.finish(reserved.id, 'blocked', 0, 0, started);
-        return toolError(`Tool "${name}" requires human approval, not available yet.`);
+        return toolError(writeOffMessage(name));
       }
       const result = await client.callTool(split.tool, args);
       const rendered = renderToolContent(prefixToolName(upstream.name, split.tool), result.content, text =>
@@ -304,10 +367,56 @@ export class McpGateway {
     return provider.headers(ctx);
   }
 
+  /**
+   * Per-call writes: do not forward and do not wait here. An unused identical
+   * approval is consumed and the caller forwards once. Anything else is logged
+   * as `blocked` and does not spend the call budget.
+   */
+  private async gateWrite(input: {
+    upstream: McpUpstreamConfig;
+    tool: string;
+    name: string;
+    args: unknown;
+    base: { runId: string; initiator: string | null; upstream: string | null; tool: string; params: unknown };
+    secrets: string[];
+    started: number;
+  }): Promise<'approved' | 'forward' | ReturnType<typeof toolError>> {
+    const runs = this.options.runStore;
+    if (!runs) {
+      return this.blocked(
+        input.base,
+        input.name,
+        input.started,
+        'Write approval cannot be recorded because the run store is not configured.',
+      );
+    }
+    const outcome = await findOrRecordWriteApproval(runs, {
+      runId: input.base.runId,
+      upstream: input.upstream.name,
+      tool: input.tool,
+      arguments: input.args,
+      secrets: input.secrets,
+      now: this.options.now?.() ?? Date.now(),
+      id: randomUUID(),
+    });
+    if (outcome.kind === 'approved') return 'approved';
+    if (outcome.kind === 'forward') return 'forward';
+    const message =
+      outcome.kind === 'capped'
+        ? pendingCapMessage()
+        : outcome.kind === 'too_large'
+          ? argumentCapMessage()
+          : outcome.kind === 'missing'
+            ? 'Write approval cannot be recorded because this run has no run row.'
+            : approvalRequestedMessage(input.name);
+    return this.blocked(input.base, input.name, input.started, message);
+  }
+
   private async blocked(
     base: { runId: string; initiator: string | null; upstream: string | null; tool: string; params: unknown },
     name: string,
     started: number,
+    message = writeOffMessage(name),
   ) {
     await this.options.calls.append({
       ...base,
@@ -316,7 +425,7 @@ export class McpGateway {
       durationMs: elapsed(started),
       outcome: 'blocked',
     });
-    return toolError(`Tool "${name}" requires human approval, not available yet.`);
+    return toolError(message);
   }
 
   private failureOf(error: unknown): {
@@ -406,6 +515,14 @@ function buildExchange(options: McpGatewayOptions, env: NodeJS.ProcessEnv): Toke
 
 function elapsed(started: number): number {
   return Math.max(0, Date.now() - started);
+}
+
+function throwPrefetch(error: unknown): never {
+  throw error;
+}
+
+function writeOffMessage(name: string): string {
+  return `Tool "${name}" is a write tool, and this upstream does not allow write tools.`;
 }
 
 function toolError(text: string) {
