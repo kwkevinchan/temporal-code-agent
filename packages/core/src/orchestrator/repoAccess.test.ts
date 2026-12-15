@@ -234,8 +234,8 @@ test('/bundle returns 403 for a repo that is not on the run list and allows one 
   );
 });
 
-test('a run with no repository list is denied, and the switch off does not check a list', async () => {
-  await withEnv({ GIT_ALLOWED_REPOS: 'owner/app', REPO_ACCESS_ENABLED: undefined }, async () => {
+test('a run with no repository list may download readable repos only, and the switch off does not check a list', async () => {
+  await withEnv({ GIT_ALLOWED_REPOS: 'owner/app', GIT_READABLE_REPOS: 'owner/lib', REPO_ACCESS_ENABLED: undefined }, async () => {
     const stores = createMemoryOrchestratorStores();
     await stores.runs.register({
       runId: 'run/old',
@@ -248,18 +248,22 @@ test('a run with no repository list is denied, and the switch off does not check
     });
     assert.equal((await stores.runs.find('run/old'))?.extra.repos, undefined);
     const record = await stores.runs.find('run/old');
-    assert.match(bundleDenial(record, 'owner/app', 'main') ?? '', /no repository list/);
+    assert.equal(bundleDenial(record, 'owner/app', 'main'), undefined);
+    assert.match(bundleDenial(record, 'owner/secret', 'main') ?? '', /not allowed/);
     const guarded = await listenProxy(stores, { guard: true });
     const open = await listenProxy(stores, { guard: false });
     try {
       const key = await stores.runKeys.issue('run/old', 60_000, 100);
-      const denied = await getBundle(guarded.port, key, 'owner/app', 'main');
-      assert.equal(denied.status, 403);
-      assert.equal(guarded.calls(), 0);
+      const target = await getBundle(guarded.port, key, 'owner/app', 'main');
+      assert.equal(target.status, 200);
+      assert.equal(guarded.calls(), 1);
+      const other = await getBundle(guarded.port, key, 'owner/secret', 'main');
+      assert.equal(other.status, 403);
+      assert.equal(guarded.calls(), 1);
       const allowed = await getBundle(open.port, key, 'owner/app', 'main');
       assert.equal(allowed.status, 200);
       assert.equal(open.calls(), 1);
-      assert.equal((await stores.bundleDownloads.listBundleDownloadsByRun('run/old')).length, 0);
+      assert.equal((await stores.bundleDownloads.listBundleDownloadsByRun('run/old')).length, 1);
       await stores.runs.lockRun('run/old', async current => ({
         result: true,
         update: { extra: { ...(current?.extra ?? {}), repos: [] } },

@@ -111,7 +111,7 @@ export function readRepoList(extra: Record<string, unknown> | undefined): Grante
 
 /**
  * Why this bundle download is refused, or undefined when the run may have it.
- * A run with no recorded list is denied for every repository. A granted
+ * A run with no recorded list may download any readable repository. A granted
  * repository is allowed here even when it is not on the readable allowlist:
  * that list auto-approves, and a human approval is what adds the rest.
  * Being granted does not make a repository writable.
@@ -119,7 +119,9 @@ export function readRepoList(extra: Record<string, unknown> | undefined): Grante
 export function bundleDenial(record: RunRecord | undefined, repo: string, branch: string): string | undefined {
   if (!record) return 'run has no repository list';
   const list = readRepoList(record.extra);
-  if (!list) return 'run has no repository list';
+  // A run created before the switch was turned on has no list. It keeps the
+  // earlier rule: any repository on the readable allowlist.
+  if (!list) return isReadable(repo) ? undefined : 'repo not allowed';
   if (!list.some(item => item.repo === repo && item.branch === branch)) {
     return 'repo is not granted to this run';
   }

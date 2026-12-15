@@ -66,7 +66,7 @@ test('a reference directory is readable and not writable, and the prompt names i
   assert.deepEqual(researcher.permission.list, { [`${refsDir}/**`]: 'allow' });
 
   const coder = buildOpenCodeConfig({ ...base, role: 'coder', refsDir, mcpUrl: 'http://orchestrator:8080/mcp' });
-  assert.deepEqual(coder.permission.edit, { '*': 'allow', [`${refsDir}/**`]: 'deny' });
+  assert.deepEqual(coder.permission.edit, { '*': 'allow', '*../*refs*': 'deny' });
   assert.deepEqual(coder.permission.bash, { '*': 'allow', [`*${refsDir}*`]: 'deny' });
   assert.equal(coder.permission.request_repo_access, 'allow');
   assert.equal(coder.permission.external_directory && typeof coder.permission.external_directory === 'object', true);

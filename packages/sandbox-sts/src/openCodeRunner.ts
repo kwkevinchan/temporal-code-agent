@@ -76,7 +76,10 @@ function referencePermissions(refsDir: string, writes: boolean): Record<string, 
     list: read,
     ...(writes
       ? {
-          edit: { '*': 'allow', [`${refsDir}/**`]: 'deny' },
+          // Edit patterns are relative to the worktree, so an absolute path never
+          // matches. The reference directory is outside the worktree, and every
+          // path to it starts with "..".
+          edit: { '*': 'allow', '*../*refs*': 'deny' },
           bash: { '*': 'allow', [`*${refsDir}*`]: 'deny' },
         }
       : {}),
