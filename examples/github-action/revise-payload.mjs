@@ -23,7 +23,9 @@ import { pathToFileURL } from 'node:url';
 
 export const MAX_SPEC_CHARS = 32_000;
 const TRUSTED_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
-const TRUSTED_PERMISSIONS = new Set(['admin', 'maintain', 'write', 'triage', 'read']);
+// `read` is not enough: labelling needs triage or more, and on a public repository
+// read access says nothing about trust.
+const TRUSTED_PERMISSIONS = new Set(['admin', 'maintain', 'write', 'triage']);
 const BRANCH_RE = /^[A-Za-z0-9_][A-Za-z0-9._/-]{0,99}$/;
 const AGENT_BRANCH_RE = /^code-agent\/[A-Za-z0-9._/-]+$/;
 const INSTRUCTION =
