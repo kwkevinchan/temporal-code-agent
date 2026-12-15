@@ -57,10 +57,10 @@ grant:
   existingSecret: '' # Secret with ASYNC_TASK_GRANT_SECRET (and optionally ASYNC_TASK_GRANT_AUDIENCE)
   allowUnverifiedRuns: false
 
-# Upsert ApprovalPending / ApprovalGroups when a run waits for a human.
+# Upsert ApprovalPending / ApprovalGroups / ReauthPending when a run waits.
 # Default on. Set false when the Temporal namespace has not registered those
 # attributes: an upsert of an unknown attribute fails the workflow task and
-# retries forever.
+# retries forever. ReauthPending is a Bool.
 upsertSearchAttributes: true
 
 orchestrator:
@@ -118,11 +118,26 @@ mcp:
   config: {}
 
 # Master switch for token exchange. Off by default: no env is rendered, and an
-# upstream with auth type token-exchange fails rendering. The exchange itself
-# arrives in a later change.
+# upstream with auth type token-exchange fails rendering. With it on, a single
+# exchange is served. twoStageExchange is still only parsed.
+# The encryption key must be the same key the chat service uses to seal the
+# user ticket. It comes from a Secret. The chart does not render a key or a
+# token endpoint unless the values below are set.
 tokenExchange:
   enabled: false
   # Existing Secret that holds the Keycloak client secret (shared with ai-chat).
   # Rendered as TOKEN_EXCHANGE_CLIENT_SECRET only when enabled and set.
   existingSecret: ''
   clientSecretKey: TOKEN_EXCHANGE_CLIENT_SECRET
+  # Keycloak client id. Rendered as TOKEN_EXCHANGE_CLIENT_ID when set.
+  clientId: ''
+  # Token endpoint. Set tokenUrl, or both baseUrl and realm.
+  tokenUrl: ''
+  baseUrl: ''
+  realm: ''
+  # Existing Secret with the 32-byte encryption key (base64 or base64url).
+  keySecret: ''
+  keySecretKey: TOKEN_EXCHANGE_KEY
+  # Seconds between refreshes while a run is waiting. 600 is 10 minutes.
+  # Rendered as TOKEN_EXCHANGE_REFRESH_INTERVAL only when enabled and non-zero.
+  refreshIntervalSeconds: 600

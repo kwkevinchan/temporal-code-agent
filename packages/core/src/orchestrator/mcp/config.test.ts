@@ -73,7 +73,7 @@ test('static tokens are required at startup; token-exchange needs the master swi
     { MCP_TOKEN_DOCS: 'static-token-value' },
   );
   assert.deepEqual(loaded.config.upstreams[0].auth, { type: 'static', tokenEnv: 'MCP_TOKEN_DOCS' });
-  // token-exchange is parsed so access rules can name it, but it is not served yet.
+  // token-exchange is parsed so access rules can name it, and it is served when the switch is on.
   const exchange = { ...docs, name: 'people', auth: { type: 'token-exchange', audience: 'people-api' } };
   // Off by default: a token-exchange upstream fails startup and says what to enable.
   assert.throws(
@@ -87,11 +87,18 @@ test('static tokens are required at startup; token-exchange needs the master swi
   assert.throws(() => parseMcpGatewayConfig({ upstreams: [docs] }, { TOKEN_EXCHANGE_ENABLED: 'yes' }), /must be "true" or "false"/);
   assert.equal(tokenExchangeEnabled({}), false);
   assert.equal(tokenExchangeEnabled({ TOKEN_EXCHANGE_ENABLED: 'true' }), true);
-  // On: parsed, startup warns, not served yet.
+  // On: a single exchange is served. twoStageExchange still warns and is not served.
   const on = { TOKEN_EXCHANGE_ENABLED: 'true' };
   const withExchange = parseMcpGatewayConfig({ upstreams: [docs, exchange] }, on);
-  assert.match(withExchange.warnings[0], /people.*token-exchange, which is not supported yet/);
-  assert.deepEqual(servableUpstreams(withExchange.config, ['docs', 'people']), ['docs']);
+  assert.deepEqual(withExchange.warnings, []);
+  assert.deepEqual(servableUpstreams(withExchange.config, ['docs', 'people']), ['docs', 'people']);
+  const staged = {
+    ...exchange,
+    auth: { type: 'token-exchange' as const, audience: 'people-api', twoStageExchange: true },
+  };
+  const withStage = parseMcpGatewayConfig({ upstreams: [docs, staged] }, on);
+  assert.match(withStage.warnings[0], /people.*twoStageExchange, which is not supported yet/);
+  assert.deepEqual(servableUpstreams(withStage.config, ['docs', 'people']), ['docs']);
   assert.throws(
     () => parseMcpGatewayConfig({ upstreams: [{ ...exchange, auth: { type: 'token-exchange' } }] }, on),
     /audience is required/,

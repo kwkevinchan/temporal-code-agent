@@ -8,14 +8,13 @@ import type { McpRunStore, RunStore } from '../store/types';
  *   without a user ticket). No user identity, so upstreams whose auth acts as
  *   the initiator are not available.
  *
- * `user` and `model` come only from the encrypted ticket's protected header,
- * which a later change adds. A run without a ticket is always `automatic`.
- * Whether the grant was verified is separate: it decides the initiator and the
- * upstream access list, not the trigger.
+ * `user` and `model` come only from the encrypted ticket's protected header.
+ * A run without a ticket is always `automatic`. Whether the grant was verified
+ * is separate: it decides the initiator and the upstream access list, not the trigger.
  */
 export type RunTrigger = 'user' | 'model' | 'automatic';
 
-/** What the trigger is derived from. The ticket fields are filled in once tickets exist. */
+/** What the trigger is derived from. */
 export type TriggerSource = {
   /** Trigger from the verified ticket's protected header, when the run has one. */
   ticketTrigger?: 'user' | 'model';

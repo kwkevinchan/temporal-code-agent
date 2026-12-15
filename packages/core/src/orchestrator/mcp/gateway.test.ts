@@ -9,6 +9,8 @@ import { MCP_PROTOCOL_VERSION } from './limits';
 import { parseMcpGatewayConfig } from './config';
 import { McpGateway } from './gateway';
 import { runContextFromStore } from './runContext';
+import { encryptTicket } from './ticket';
+import { NO_USER_AUTH_MESSAGE, NOT_SUPPORTED_MESSAGE, REAUTH_MESSAGE } from './tokenExchange';
 
 const TOKEN = 'static-token-value';
 
@@ -213,6 +215,7 @@ async function startStack(opts: {
   now?: () => number;
   maxRequestBytes?: number;
   mount?: boolean;
+  fetchImpl?: typeof fetch;
 }): Promise<Stack> {
   const env = opts.env ?? {};
   const loaded = parseMcpGatewayConfig(
@@ -229,6 +232,9 @@ async function startStack(opts: {
     runs: runContextFromStore(stores.runs, stores.mcpRuns),
     calls: stores.mcpCalls,
     env,
+    runStore: stores.runs,
+    now: opts.now,
+    fetchImpl: opts.fetchImpl,
     maxRequestBytes: opts.maxRequestBytes,
   });
   const proxy = new LlmProxy({
@@ -811,7 +817,13 @@ test('runs without a ticket are automatic: no token-exchange upstream, and no in
   const notes = await startUpstream({ tools: [{ name: 'read', inputSchema: { type: 'object' } }] });
   const people = await startUpstream({ tools: [{ name: 'lookup', inputSchema: { type: 'object' } }] });
   const stack = await startStack({
-    env: { TOKEN_EXCHANGE_ENABLED: 'true' },
+    env: {
+      TOKEN_EXCHANGE_ENABLED: 'true',
+      TOKEN_EXCHANGE_KEY: Buffer.alloc(32, 7).toString('base64'),
+      TOKEN_EXCHANGE_TOKEN_URL: 'http://127.0.0.1:9/token',
+      TOKEN_EXCHANGE_CLIENT_ID: 'code-agent',
+      TOKEN_EXCHANGE_CLIENT_SECRET: 'client-secret-value',
+    },
     access: { default: 'all', unverified: ['notes'] },
     upstreams: [
       up('notes', notes.url, ['read']),
@@ -854,3 +866,176 @@ test('runs without a ticket are automatic: no token-exchange upstream, and no in
     await people.close();
   }
 });
+
+test('a user run without a ticket is denied, a second exchange is not called, and a live ticket is exchanged without leaking tokens', async () => {
+  const notes = await startUpstream({ tools: [{ name: 'read', inputSchema: { type: 'object' } }] });
+  const people = await startUpstream({ tools: [{ name: 'lookup', inputSchema: { type: 'object' } }] });
+  const catalog = await startUpstream({ tools: [{ name: 'search.query', inputSchema: { type: 'object' } }] });
+  const key = Buffer.alloc(32, 4);
+  const userAccess = jwtExp(Math.floor(Date.now() / 1000) + 3600);
+  const upstreamToken = 'upstream-opaque-token';
+  const refreshToken = 'refresh-token-plaintext';
+  let exchanges = 0;
+  let refreshes = 0;
+  const fetchImpl: typeof fetch = async (url, init) => {
+    const href = String(url);
+    if (href.endsWith('/token')) {
+      const body = new URLSearchParams(String(init?.body ?? ''));
+      if (body.get('grant_type') === 'refresh_token') {
+        refreshes += 1;
+        return new Response(refreshToken, { status: 400 });
+      }
+      exchanges += 1;
+      assert.equal(body.get('audience'), 'people-api');
+      assert.equal(body.get('subject_token'), userAccess);
+      return new Response(JSON.stringify({ access_token: upstreamToken, expires_in: 300 }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    return fetch(url, init);
+  };
+  const env = {
+    TOKEN_EXCHANGE_ENABLED: 'true',
+    TOKEN_EXCHANGE_KEY: key.toString('base64'),
+    TOKEN_EXCHANGE_TOKEN_URL: 'http://idp.example/token',
+    TOKEN_EXCHANGE_CLIENT_ID: 'code-agent',
+    TOKEN_EXCHANGE_CLIENT_SECRET: 'client-secret-value',
+  };
+  const stack = await startStack({
+    env,
+    fetchImpl,
+    access: { default: 'all' },
+    upstreams: [
+      up('notes', notes.url, ['read']),
+      up('people', people.url, ['lookup'], { auth: { type: 'token-exchange', audience: 'people-api' } }),
+      up('catalog', catalog.url, ['search.query'], {
+        auth: { type: 'token-exchange', audience: 'backstage', twoStageExchange: true },
+      }),
+    ],
+  });
+  const ticket = encryptTicket(
+    key,
+    {
+      alg: 'dir',
+      enc: 'A256GCM',
+      workflowId: 'wf',
+      requestedBy: 'user:default/alice',
+      exp: Math.floor(Date.now() / 1000) + 300,
+      trigger: 'user',
+    },
+    { accessToken: userAccess, refreshToken },
+  );
+  const logs: string[] = [];
+  const warn = console.warn;
+  const error = console.error;
+  console.warn = (message?: unknown) => logs.push(String(message));
+  console.error = (message?: unknown) => logs.push(String(message));
+  try {
+    await stack.stores.runs.register({
+      runId: 'run-user',
+      trigger: 'user',
+      initiator: 'user:default/alice',
+      verified: true,
+      upstreams: ['notes', 'people', 'catalog'],
+      maxTokens: 1_000,
+      ttlMs: 120_000,
+    });
+    const bare = await issue(stack.acts, 'run-user', true, 'user:default/alice');
+    const denied = await post(stack.port, bare.key, rpc('tools/call', { name: 'people__lookup', arguments: {} }));
+    assert.match(toolText(denied), new RegExp(NO_USER_AUTH_MESSAGE('people').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+    const staged = await post(stack.port, bare.key, rpc('tools/call', { name: 'catalog__search.query', arguments: {} }));
+    assert.match(toolText(staged), /not supported yet/);
+    assert.equal(toolText(staged), NOT_SUPPORTED_MESSAGE('catalog'));
+    const noted = await post(stack.port, bare.key, rpc('tools/call', { name: 'notes__read', arguments: {} }));
+    assert.equal(noted.json?.result?.isError, false);
+    assert.equal((await stack.stores.runs.find('run-user'))?.extra.reauthRequired, undefined);
+    assert.equal(exchanges, 0);
+    assert.equal(callsOf(people.hits, 'tools/call').length, 0);
+
+    await stack.stores.runs.register({
+      runId: 'run-ticket',
+      trigger: 'user',
+      initiator: 'user:default/alice',
+      verified: true,
+      upstreams: ['notes', 'people', 'catalog'],
+      maxTokens: 1_000,
+      ttlMs: 120_000,
+    });
+    await stack.stores.runs.lockRun('run-ticket', async record => ({
+      result: true,
+      update: { extra: { ...(record?.extra ?? {}), ticket } },
+    }));
+    const live = await issue(stack.acts, 'run-ticket', true, 'user:default/alice');
+    assert.equal((await stack.stores.runs.find('run-ticket'))?.trigger, 'user');
+    assert.equal((await stack.stores.runs.find('run-ticket'))?.extra.ticket, ticket);
+    people.mode.current = { kind: 'text', text: `seen ${upstreamToken} and ${userAccess}` };
+    const call = await post(stack.port, live.key, rpc('tools/call', { name: 'people__lookup', arguments: { q: 'x' } }));
+    assert.equal(call.json?.result?.isError, false);
+    assert.equal(toolText(call).includes(upstreamToken), false);
+    assert.equal(toolText(call).includes(userAccess), false);
+    assert.match(toolText(call), /\[redacted\]/);
+    const again = await post(stack.port, live.key, rpc('tools/call', { name: 'people__lookup', arguments: {} }));
+    assert.equal(again.json?.result?.isError, false);
+    assert.equal(exchanges, 1, 'the upstream token is cached');
+    assert.equal(refreshes, 0);
+    const auths = people.hits.filter(hit => hit.rpcMethod === 'tools/call').map(hit => hit.authorization);
+    assert.deepEqual(auths, [`Bearer ${upstreamToken}`, `Bearer ${upstreamToken}`]);
+    const logged = JSON.stringify(await stack.stores.mcpCalls.listByRun('run-ticket'));
+    assert.equal(logged.includes(upstreamToken), false);
+    assert.equal(logged.includes(userAccess), false);
+    assert.equal(logged.includes(refreshToken), false);
+    const stagedLive = await post(stack.port, live.key, rpc('tools/call', { name: 'catalog__search.query', arguments: {} }));
+    assert.equal(toolText(stagedLive), NOT_SUPPORTED_MESSAGE('catalog'));
+    assert.equal(exchanges, 1);
+
+    const near = jwtExp(Math.floor(Date.now() / 1000) + 10);
+    const nearTicket = encryptTicket(
+      key,
+      {
+        alg: 'dir',
+        enc: 'A256GCM',
+        workflowId: 'wf',
+        requestedBy: 'user:default/alice',
+        exp: Math.floor(Date.now() / 1000) + 300,
+        trigger: 'model',
+      },
+      { accessToken: near, refreshToken },
+    );
+    await stack.stores.runs.register({
+      runId: 'run-stale',
+      trigger: 'model',
+      initiator: 'user:default/alice',
+      verified: true,
+      upstreams: ['notes', 'people'],
+      maxTokens: 1_000,
+      ttlMs: 120_000,
+    });
+    await stack.stores.runs.lockRun('run-stale', async record => ({
+      result: true,
+      update: { extra: { ...(record?.extra ?? {}), ticket: nearTicket }, trigger: 'model' },
+    }));
+    const stale = await issue(stack.acts, 'run-stale', true, 'user:default/alice');
+    const expired = await post(stack.port, stale.key, rpc('tools/call', { name: 'people__lookup', arguments: {} }));
+    assert.equal(toolText(expired), REAUTH_MESSAGE);
+    assert.equal(toolText(expired).includes(refreshToken), false);
+    const mark = (await stack.stores.runs.find('run-stale'))?.extra.reauthRequired as { upstream?: string };
+    assert.equal(mark.upstream, 'people');
+    const still = await post(stack.port, stale.key, rpc('tools/call', { name: 'notes__read', arguments: {} }));
+    assert.equal(still.json?.result?.isError, false);
+    assert.equal(logs.some(line => line.includes(refreshToken) || line.includes(upstreamToken) || line.includes(userAccess)), false);
+  } finally {
+    console.warn = warn;
+    console.error = error;
+    await stack.close();
+    await notes.close();
+    await people.close();
+    await catalog.close();
+  }
+});
+
+function jwtExp(exp: number): string {
+  const header = Buffer.from(JSON.stringify({ alg: 'none', typ: 'JWT' })).toString('base64url');
+  const body = Buffer.from(JSON.stringify({ exp })).toString('base64url');
+  return `${header}.${body}.sig`;
+}

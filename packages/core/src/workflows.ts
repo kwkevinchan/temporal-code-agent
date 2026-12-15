@@ -17,7 +17,7 @@ import type { SandboxProvider } from './sandbox/provider';
 import type { WaitRuntime } from './wait';
 
 export type { CodeAgentResult };
-export { humanAnswer, pendingQuestion, stopRun } from './wait';
+export { humanAnswer, pendingQuestion, pendingReauth, reauth, stopRun } from './wait';
 
 export type SandboxProviderFactory = (deps: {
   discoverSandboxes: () => Promise<string[]>;

@@ -140,6 +140,9 @@ While waiting:
   across keys; the new key's `maxTokens` is the remaining budget. The sandbox handle is kept
   while waiting (only the final cleanup kills it). If the shard is gone after the wait, the
   workflow fails with `SandboxLostDuringWait`.
+- A run that has a user ticket refreshes it on a timer during this wait (and during the
+  re-login wait below) so an idle session does not drop the refresh token. The interval is
+  `TOKEN_EXCHANGE_REFRESH_INTERVAL` (default 10 minutes).
 
 ## Grant Verification
 
@@ -188,7 +191,7 @@ The gateway is off unless `MCP_UPSTREAMS_FILE` (a path, what the chart mounts) o
 
 `name` matches `^[a-z0-9][a-z0-9-]{0,31}$` so the `__` separator stays unambiguous. `tools` is the allowlist. `limits` on an upstream override the document defaults, which override the built-in defaults (30 calls per run, 16 KiB per response, 256 KiB per run, 10 s per call). The document-level `maxCallsPerRun` and `maxRunBytes` cap the whole run across all upstreams; an upstream's own `maxCallsPerRun` and `maxRunBytes` cap only that upstream's calls within the run. Unknown fields fail startup. A static `tokenEnv` must already be set in the environment; the chart fills it from `mcp.staticTokens`. `auth.type` `none` sends no `Authorization` header.
 
-`token-exchange` (`audience`, optional `scope`, optional boolean `twoStageExchange` for upstreams that need a second exchange for a user token) is guarded by the master switch `TOKEN_EXCHANGE_ENABLED` (default `false`; Helm `tokenExchange.enabled`). With the switch off, a config that has a `token-exchange` upstream fails startup with an error that names the variable. With it on, the type is parsed so access rules can name it, but it is not implemented yet: startup logs a warning and its tools are not listed. A call from an `automatic` run (every run today, see below) gets the automatic-run error; a `user` or `model` run would get `uses auth type token-exchange, which is not supported yet`. The auth provider interface takes the run id, initiator and trigger so that flow can be added without a new endpoint.
+`token-exchange` (`audience`, optional `scope`, optional boolean `twoStageExchange` for upstreams that need a second exchange for a user token) is guarded by the master switch `TOKEN_EXCHANGE_ENABLED` (default `false`; Helm `tokenExchange.enabled`). With the switch off, a config that has a `token-exchange` upstream fails startup with an error that names the variable. With it on, a single exchange is served. `twoStageExchange: true` is parsed only: startup logs a warning and a call returns `uses auth type token-exchange, which is not supported yet`. See [Token exchange](#token-exchange-off-by-default).
 
 ### Which upstreams a run may call
 
@@ -197,11 +200,11 @@ This comes from orchestrator config, not from the grant. Grant claims are a fixe
 Two separate things decide what a run may do:
 
 - **Whether the grant was verified** decides the initiator and the access list. With a verified grant the initiator is its `requestedBy` and the run gets `access.byAction[<grant action>]` when present, otherwise `access.default` (a list of upstream names or `"all"`). The grant verifier only accepts grants for its configured action (`temporal:start-workflow`), so that is the action every verified run has. Without a verified grant (`ALLOW_UNVERIFIED_RUNS`, CI or review triggers) there is no initiator: `aiChat.requestedBy` on the input is caller-supplied and is never used as the initiator. Those runs get `access.unverified`, which defaults to none and may only name upstreams whose auth does not act as a user (`static`, `none`); naming a `token-exchange` upstream there fails startup.
-- **The trigger** (`user`, `model` or `automatic`) decides whether auth that acts as the user may be used. `user` and `model` will come only from the encrypted ticket's protected header, which a later change adds; a run without a ticket is always `automatic`. So today every run is `automatic`, and a call to a `token-exchange` upstream returns `This run was triggered automatically and has no user identity, so upstream "<name>" cannot be used.` and is logged as `denied`. `resolveTrigger` in `mcp/runContext.ts` is the one place the trigger is computed.
+- **The trigger** (`user`, `model` or `automatic`) decides whether auth that acts as the user may be used. `user` and `model` come only from the encrypted ticket's protected header. A run without a valid ticket is `automatic`. An `automatic` call to a `token-exchange` upstream returns `This run was triggered automatically and has no user identity, so upstream "<name>" cannot be used.` and is logged as `denied`. A `user` or `model` run whose ticket cannot be used returns `This run has no user authorization, so upstream "<name>" cannot be used.` `resolveTrigger` in `mcp/runContext.ts` is the one place the trigger is computed.
 
 A name that is not a configured upstream fails startup. Omitted `access` means verified runs get every upstream and unverified runs get none.
 
-The gateway reads run-level context only through `RunContextSource.get(runId) -> { initiator, verified, trigger, upstreams }`. That is backed by `orchestrator_runs` (trigger, initiator, verified, upstream list, accumulated token usage, waiting metadata, expiry). `issueRunKey` registers the row insert-once (`ON CONFLICT DO NOTHING`), so a later key reissue does not change initiator, verified, or the upstream list. Reissuing a key extends the row's expiry to cover the new key TTL and never shortens it. Rows written before this table existed may still sit in `orchestrator_mcp_runs`; the gateway reads those as a fallback and the old table is not dropped. Nothing about MCP is stored on the run key. `issueRunKey` adds `mcpUrl` to the activity result only when the run has an upstream the gateway can serve. The context rides on the existing `issueRunKey` call (extra activity arguments do not affect replay; a new activity would). The human's answer text is not stored on the run table.
+The gateway reads run-level context only through `RunContextSource.get(runId) -> { initiator, verified, trigger, upstreams }`. That is backed by `orchestrator_runs` (trigger, initiator, verified, upstream list, accumulated token usage, waiting metadata, expiry, and `extra`). `extra.ticket` is the encrypted user ticket (ciphertext only). `extra.reauthRequired` is set when the initiator must sign in again. `issueRunKey` registers the row insert-once (`ON CONFLICT DO NOTHING`), so a later key reissue does not change initiator, verified, the upstream list, the trigger, or the ticket. Reissuing a key extends the row's expiry to cover the new key TTL and never shortens it. Rows written before this table existed may still sit in `orchestrator_mcp_runs`; the gateway reads those as a fallback and the old table is not dropped. Nothing about MCP is stored on the run key. `issueRunKey` adds `mcpUrl` to the activity result only when the run has an upstream the gateway can serve. The human's answer text is not stored on the run table. Plaintext tokens are not stored on the run row, in workflow history, or in the call log.
 
 ### Limits and the call log
 
@@ -225,17 +228,41 @@ Backstage as an upstream: Backstage's `externalAccess` (jwks) treats a token exc
 
 ### Token exchange (off by default)
 
-Token exchange is behind the master switch `TOKEN_EXCHANGE_ENABLED` (default `false`; Helm `tokenExchange.enabled`). **The exchange itself, token refresh and the two-stage exchange arrive in a later change.** Until then, turning the switch on only lets a config name `token-exchange` upstreams: startup warns, their tools are not listed, and calls return an error.
+Token exchange is behind the master switch `TOKEN_EXCHANGE_ENABLED` (default `false`; Helm `tokenExchange.enabled`). With the switch off, only `static` and `none` upstreams are accepted. A config that contains a `token-exchange` upstream fails startup with an error that says to set `TOKEN_EXCHANGE_ENABLED=true` first. A ticket in the workflow input is ignored: it is not decrypted and not stored. If one was present, the orchestrator logs one warning, `token exchange is disabled; ignoring the user ticket`, and the run continues as `automatic`.
 
-With the switch off, only `static` and `none` upstreams are accepted. A config that contains a `token-exchange` upstream fails startup with an error that says to set `TOKEN_EXCHANGE_ENABLED=true` first.
+With the switch on, a single exchange is served. The chat service puts an encrypted ticket (`aiChatTicket`, JWE ciphertext) in the same trusted last argument as `aiChat` and `aiChatGrant`. The workflow accepts it only when the grant was verified and the protected header's `workflowId` and `requestedBy` match this run. The header `trigger` (`user` or `model`) is written to the run row. The row stores the ciphertext, never the access token or the refresh token. An expired ticket is normal: if it still has a refresh token, the first upstream call refreshes it; if it does not, the run has no usable user authorization.
 
-To turn it on later, these steps apply to the orchestrator:
+On each `token-exchange` call the orchestrator refreshes the user access token when it expires within 60 seconds (or when the JWT `exp` claim cannot be read), then exchanges it for the upstream `audience` (RFC 8693, optional `scope`). The upstream token is cached in memory for that run and upstream until shortly before it expires, and is sent as `Authorization: Bearer`. Tokens are redacted from logs, call records, and tool results. Refresh is serialized per run (a row lock, or a per-run mutex in the memory store).
+
+If the refresh token is rejected, the tool call returns `Authorization expired; the initiator must sign in again to continue.` and the run is marked `extra.reauthRequired`. The call does not wait. After that agent round, a `user` or `model` run waits for the initiator to sign in again:
+
+- Search attribute `ReauthPending` (Bool) is true while waiting and false after. It is not `ApprovalPending`. The namespace must have registered `ReauthPending` (the same `UPSERT_SEARCH_ATTRIBUTES` switch covers it). The local dev server registers it in `deploy/docker-compose.yaml`.
+- Query `pendingReauth` returns `{ upstream, at }` while waiting.
+- Signal `reauth` with `{ ticket }` (ciphertext). The signal name has to be allowed by the Temporal plugin signal allow-list (`temporal.control.allowedSignals`). A ticket that does not match this run's workflow id, `requestedBy`, and a `user` or `model` trigger is ignored and logged without its contents. A valid ticket replaces the stored ciphertext, clears the mark, and the same sandbox continues with a note that authorization was renewed.
+- The wait uses `humanAnswerTimeoutHours` (default 12). On timeout the mark and the ticket are cleared and the run continues without user authorization; later token-exchange calls return the no-authorization error. `stopRun` ends the wait the same way it ends a human wait.
+- While a run with a ticket is in the human wait or this wait, the token is refreshed every `TOKEN_EXCHANGE_REFRESH_INTERVAL` (default 10 minutes; Helm `tokenExchange.refreshIntervalSeconds`). A failed refresh marks the run for a sign-in.
+
+`twoStageExchange: true` stays parsed only. Calls to that upstream return the not-supported error and do not exchange.
+
+Settings required when the switch is on (missing or invalid values fail startup):
+
+| Env | Helm | |
+| --- | --- | --- |
+| `TOKEN_EXCHANGE_KEY` | `tokenExchange.keySecret` / `keySecretKey` | 32-byte key, base64 or base64url, from a Secret. The same key the chat service uses to seal the ticket. |
+| `TOKEN_EXCHANGE_TOKEN_URL` | `tokenExchange.tokenUrl` | Keycloak token endpoint. Or set `TOKEN_EXCHANGE_BASE_URL` and `TOKEN_EXCHANGE_REALM` (`tokenExchange.baseUrl`, `tokenExchange.realm`). |
+| `TOKEN_EXCHANGE_CLIENT_ID` | `tokenExchange.clientId` | Keycloak client id. |
+| `TOKEN_EXCHANGE_CLIENT_SECRET` | `tokenExchange.existingSecret` | Client secret, from a Secret. |
+| `TOKEN_EXCHANGE_REFRESH_INTERVAL` | `tokenExchange.refreshIntervalSeconds` | Optional. Default 600 seconds. A bare number is seconds; `ms`, `s`, `m`, and `h` are also accepted. Minimum 1 second. |
+
+To turn it on:
 
 1. On the Keycloak client, enable **Standard token exchange**, and set **Allow refresh token in Standard Token Exchange** (Advanced tab) to **Same session**.
-2. ai-chat and the orchestrator use the same Keycloak client, because only the client that received a refresh token can refresh it. Put that client's secret in an existing Secret and point `tokenExchange.existingSecret` at it (rendered as `TOKEN_EXCHANGE_CLIENT_SECRET`).
+2. ai-chat and the orchestrator use the same Keycloak client, because only the client that received a refresh token can refresh it. Put that client's secret in an existing Secret and point `tokenExchange.existingSecret` at it (rendered as `TOKEN_EXCHANGE_CLIENT_SECRET`). Put the shared encryption key in a Secret and point `tokenExchange.keySecret` at it.
 3. For Backstage upstreams, install the Backstage keycloak-bearer provider module, with its audience limited to the client the token is exchanged for.
-4. Set each `token-exchange` upstream's `audience`. A Backstage upstream that needs a second exchange, from the run's Keycloak token to a Backstage user token, sets `"twoStageExchange": true`.
-5. Set `TOKEN_EXCHANGE_ENABLED=true`, or `tokenExchange.enabled: true` in the chart. ai-chat has its own switch on its side.
+4. Set each `token-exchange` upstream's `audience`. A Backstage upstream that needs a second exchange, from the run's Keycloak token to a Backstage user token, sets `"twoStageExchange": true` (parsed only; that call is not served).
+5. Set `TOKEN_EXCHANGE_ENABLED=true`, or `tokenExchange.enabled: true` in the chart, plus the token endpoint and client id. ai-chat has its own switch on its side. Register the `ReauthPending` Bool search attribute, and allow the `reauth` signal (`temporal.control.allowedSignals`).
+
+The chat UI shows a re-login button from its own status payload. This service exposes the pending state as the `ReauthPending` search attribute and the `pendingReauth` query. It does not build that status payload; a truthy read of `ReauthPending` (or a non-empty `pendingReauth`) is what the button needs.
 
 ## Development
 

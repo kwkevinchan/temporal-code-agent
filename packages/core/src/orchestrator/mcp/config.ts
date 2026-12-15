@@ -53,7 +53,7 @@ export type LoadedMcpConfig = {
 };
 
 const TOKEN_EXCHANGE_WARNING = (name: string) =>
-  `upstream "${name}" uses auth type token-exchange, which is not supported yet; calls to it return an error`;
+  `upstream "${name}" sets twoStageExchange, which is not supported yet; calls to it return an error`;
 
 function fail(message: string): never {
   throw new Error(message);
@@ -220,7 +220,10 @@ export function parseMcpGatewayConfig(value: unknown, env: NodeJS.ProcessEnv = p
         'Set TOKEN_EXCHANGE_ENABLED=true (Helm: tokenExchange.enabled) first, or use auth type static or none.',
     );
   }
-  const warnings: string[] = exchangeUpstreams.map(upstream => TOKEN_EXCHANGE_WARNING(upstream.name));
+  // A single exchange is served. The second exchange (twoStageExchange) is still only parsed.
+  const warnings: string[] = exchangeUpstreams
+    .filter(upstream => upstream.auth.type === 'token-exchange' && upstream.auth.twoStageExchange)
+    .map(upstream => TOKEN_EXCHANGE_WARNING(upstream.name));
   let access: McpAccessConfig;
   if (root.access === undefined) {
     access = { default: 'all', unverified: [] };
@@ -290,11 +293,15 @@ export function resolveRunUpstreams(
   return list === 'all' ? config.upstreams.map(upstream => upstream.name) : [...list];
 }
 
-/** Upstreams in `names` the gateway can serve today (token-exchange is not implemented yet). */
+/**
+ * Upstreams in `names` the gateway can call.
+ * `token-exchange` is included. `twoStageExchange` is not: that second exchange is not implemented.
+ */
 export function servableUpstreams(config: McpGatewayConfig, names: readonly string[]): string[] {
   return names.filter(name => {
     const upstream = config.upstreams.find(item => item.name === name);
-    return upstream !== undefined && upstream.auth.type !== 'token-exchange';
+    if (!upstream) return false;
+    return !(upstream.auth.type === 'token-exchange' && upstream.auth.twoStageExchange === true);
   });
 }
 

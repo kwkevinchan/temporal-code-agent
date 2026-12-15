@@ -1,0 +1,585 @@
+import { strict as assert } from 'node:assert';
+import { test } from 'node:test';
+import { LlmProxy } from '../proxy';
+import { orchestratorActivities } from '../activities';
+import { createMemoryOrchestratorStores, createPostgresOrchestratorStores } from '../store';
+import type { RunStore } from '../store/types';
+import { decryptTicket, encryptTicket, type TicketHeader, type TicketPayload } from './ticket';
+import {
+  loadTokenExchangeConfig,
+  NO_USER_AUTH_MESSAGE,
+  REAUTH_MESSAGE,
+  TICKET_LIFETIME_SECONDS,
+  TokenExchangeService,
+  TOKEN_EXCHANGE_GRANT,
+  ACCESS_TOKEN_TYPE,
+} from './tokenExchange';
+
+const KEY = Buffer.alloc(32, 9);
+const CLIENT_SECRET = 'client-secret-value';
+const ACCESS = 'access-token-plaintext';
+const REFRESH = 'refresh-token-plaintext';
+const ROTATED = 'rotated-refresh-token';
+const UPSTREAM_TOKEN = 'upstream-opaque-token';
+
+const baseEnv: NodeJS.ProcessEnv = {
+  TOKEN_EXCHANGE_ENABLED: 'true',
+  TOKEN_EXCHANGE_KEY: KEY.toString('base64url'),
+  TOKEN_EXCHANGE_TOKEN_URL: 'http://idp.example/token',
+  TOKEN_EXCHANGE_CLIENT_ID: 'code-agent',
+  TOKEN_EXCHANGE_CLIENT_SECRET: CLIENT_SECRET,
+};
+
+function jwt(exp: number): string {
+  const header = Buffer.from(JSON.stringify({ alg: 'none', typ: 'JWT' })).toString('base64url');
+  const body = Buffer.from(JSON.stringify({ exp })).toString('base64url');
+  return `${header}.${body}.sig`;
+}
+
+function ticketHeader(now: number, extra: Partial<TicketHeader> = {}): TicketHeader {
+  return {
+    alg: 'dir',
+    enc: 'A256GCM',
+    workflowId: 'wf-1',
+    requestedBy: 'user:default/alice',
+    exp: Math.floor(now / 1000) + 300,
+    trigger: 'user',
+    ...extra,
+  };
+}
+
+function seal(now: number, payload: TicketPayload, extra: Partial<TicketHeader> = {}): string {
+  return encryptTicket(KEY, ticketHeader(now, extra), payload);
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  });
+}
+
+async function seed(runs: RunStore, runId: string, ticket: string, trigger: 'user' | 'model' = 'user') {
+  await runs.register({
+    runId,
+    trigger,
+    initiator: 'user:default/alice',
+    verified: true,
+    upstreams: ['people'],
+    maxTokens: 1_000,
+    ttlMs: 120_000,
+  });
+  await runs.lockRun(runId, async record => ({
+    result: true,
+    update: { extra: { ...(record?.extra ?? {}), ticket }, trigger },
+  }));
+}
+
+test('loadTokenExchangeConfig is off by default and names each missing setting when on', () => {
+  assert.equal(loadTokenExchangeConfig({}), undefined);
+  assert.equal(loadTokenExchangeConfig({ TOKEN_EXCHANGE_ENABLED: 'false' }), undefined);
+  assert.throws(() => loadTokenExchangeConfig({ TOKEN_EXCHANGE_ENABLED: 'yes' }), /TOKEN_EXCHANGE_ENABLED/);
+  assert.throws(() => loadTokenExchangeConfig({ TOKEN_EXCHANGE_ENABLED: 'true' }), /TOKEN_EXCHANGE_KEY/);
+  assert.throws(
+    () => loadTokenExchangeConfig({ TOKEN_EXCHANGE_ENABLED: 'true', TOKEN_EXCHANGE_KEY: Buffer.alloc(16).toString('base64') }),
+    /TOKEN_EXCHANGE_KEY/,
+  );
+  assert.throws(
+    () =>
+      loadTokenExchangeConfig({
+        TOKEN_EXCHANGE_ENABLED: 'true',
+        TOKEN_EXCHANGE_KEY: KEY.toString('base64'),
+      }),
+    /TOKEN_EXCHANGE_TOKEN_URL/,
+  );
+  const fromRealm = loadTokenExchangeConfig({
+    TOKEN_EXCHANGE_ENABLED: 'true',
+    TOKEN_EXCHANGE_KEY: KEY.toString('base64'),
+    TOKEN_EXCHANGE_BASE_URL: 'https://idp.example.com',
+    TOKEN_EXCHANGE_REALM: 'my realm',
+    TOKEN_EXCHANGE_CLIENT_ID: 'code-agent',
+    TOKEN_EXCHANGE_CLIENT_SECRET: CLIENT_SECRET,
+    TOKEN_EXCHANGE_REFRESH_INTERVAL: '10m',
+  });
+  assert.equal(
+    fromRealm?.tokenUrl,
+    'https://idp.example.com/realms/my%20realm/protocol/openid-connect/token',
+  );
+  assert.equal(fromRealm?.refreshIntervalMs, 600_000);
+  assert.equal(loadTokenExchangeConfig({ ...baseEnv, TOKEN_EXCHANGE_REFRESH_INTERVAL: '600' })?.refreshIntervalMs, 600_000);
+  assert.throws(
+    () => loadTokenExchangeConfig({ ...baseEnv, TOKEN_EXCHANGE_REFRESH_INTERVAL: '500ms' }),
+    /at least 1 second/,
+  );
+});
+
+test('acceptTicket stores ciphertext and trigger only when the grant and header match', async () => {
+  const now = 1_700_000_000_000;
+  const stores = createMemoryOrchestratorStores({ now: () => now });
+  const proxy = new LlmProxy({
+    upstreamBaseUrl: 'http://127.0.0.1:9/v1',
+    upstreamKey: 'llm-key',
+    model: 'm',
+    runKeyStore: stores.runKeys,
+    now: () => now,
+  });
+  const exchange = new TokenExchangeService({
+    config: loadTokenExchangeConfig(baseEnv)!,
+    runs: stores.runs,
+    now: () => now,
+    fetchImpl: async () => jsonResponse({ access_token: 'unused-access' }),
+  });
+  const acts = orchestratorActivities(
+    proxy,
+    'http://orchestrator:8080/v1',
+    undefined,
+    undefined,
+    undefined,
+    {},
+    undefined,
+    stores.runs,
+    exchange,
+  );
+  const warnings: string[] = [];
+  const original = console.warn;
+  console.warn = (message?: unknown) => {
+    warnings.push(String(message));
+  };
+  const runId = 'wf-1/run-1';
+  const good = seal(now, { accessToken: jwt(Math.floor(now / 1000) + 3600), refreshToken: REFRESH });
+  try {
+    const unverified = await acts.acceptTicket({
+      runId,
+      workflowId: 'wf-1',
+      verified: false,
+      requestedBy: 'user:default/alice',
+      ticket: good,
+      maxTokens: 100,
+      ttlSeconds: 60,
+    });
+    assert.equal(unverified.accepted, false);
+    assert.equal(await stores.runs.find(runId), undefined);
+
+    const wrongWorkflow = await acts.acceptTicket({
+      runId,
+      workflowId: 'other',
+      verified: true,
+      requestedBy: 'user:default/alice',
+      ticket: good,
+      maxTokens: 100,
+      ttlSeconds: 60,
+    });
+    assert.equal(wrongWorkflow.accepted, false);
+
+    const wrongUser = await acts.acceptTicket({
+      runId,
+      workflowId: 'wf-1',
+      verified: true,
+      requestedBy: 'user:default/bob',
+      ticket: good,
+      maxTokens: 100,
+      ttlSeconds: 60,
+    });
+    assert.equal(wrongUser.accepted, false);
+    assert.equal(await stores.runs.find(runId), undefined);
+
+    const expired = seal(
+      now,
+      { accessToken: ACCESS },
+      { exp: Math.floor(now / 1000) - 10 },
+    );
+    const expiredResult = await acts.acceptTicket({
+      runId,
+      workflowId: 'wf-1',
+      verified: true,
+      requestedBy: 'user:default/alice',
+      ticket: expired,
+      maxTokens: 100,
+      ttlSeconds: 60,
+    });
+    assert.equal(expiredResult.accepted, false);
+    assert.ok(warnings.some(line => line.includes('expired and has no refresh token')));
+
+    const expiredKeep = seal(
+      now,
+      { accessToken: ACCESS, refreshToken: REFRESH },
+      { exp: Math.floor(now / 1000) - 10, trigger: 'model' },
+    );
+    const kept = await acts.acceptTicket({
+      runId: 'wf-1/expired',
+      workflowId: 'wf-1',
+      verified: true,
+      requestedBy: 'user:default/alice',
+      ticket: expiredKeep,
+      maxTokens: 100,
+      ttlSeconds: 60,
+    });
+    assert.equal(kept.accepted, true);
+    assert.equal(kept.trigger, 'model');
+    assert.equal((await stores.runs.find('wf-1/expired'))?.extra.ticket, expiredKeep);
+
+    const accepted = await acts.acceptTicket({
+      runId,
+      workflowId: 'wf-1',
+      verified: true,
+      requestedBy: 'user:default/alice',
+      ticket: good,
+      maxTokens: 100,
+      ttlSeconds: 60,
+    });
+    assert.deepEqual(
+      { accepted: accepted.accepted, trigger: accepted.trigger },
+      { accepted: true, trigger: 'user' },
+    );
+    assert.equal(JSON.stringify(accepted).includes(ACCESS), false);
+    assert.equal(JSON.stringify(accepted).includes(REFRESH), false);
+    const row = await stores.runs.find(runId);
+    assert.equal(row?.trigger, 'user');
+    assert.equal(row?.initiator, 'user:default/alice');
+    assert.equal(row?.extra.ticket, good);
+
+    await acts.issueRunKey({
+      runId,
+      ttlSeconds: 30,
+      maxTokens: 50,
+      mcp: { verified: true, requestedBy: 'user:default/mallory' },
+    });
+    const reissued = await stores.runs.find(runId);
+    assert.equal(reissued?.trigger, 'user');
+    assert.equal(reissued?.initiator, 'user:default/alice');
+    assert.equal(reissued?.extra.ticket, good);
+
+    assert.equal(warnings.some(line => line.includes(good) || line.includes(REFRESH) || line.includes(ACCESS)), false);
+  } finally {
+    console.warn = original;
+    await proxy.close();
+    await stores.close();
+  }
+});
+
+test('with the switch off a ticket is not decrypted and one warning omits its contents', async () => {
+  const stores = createMemoryOrchestratorStores();
+  const proxy = new LlmProxy({
+    upstreamBaseUrl: 'http://127.0.0.1:9/v1',
+    upstreamKey: 'llm-key',
+    model: 'm',
+    runKeyStore: stores.runKeys,
+  });
+  const acts = orchestratorActivities(
+    proxy,
+    'http://orchestrator:8080/v1',
+    undefined,
+    undefined,
+    undefined,
+    {},
+    undefined,
+    stores.runs,
+    undefined,
+  );
+  const garbage = `not-a-jwe-${ACCESS}-${REFRESH}`;
+  const warnings: string[] = [];
+  const original = console.warn;
+  console.warn = (message?: unknown) => {
+    warnings.push(String(message));
+  };
+  try {
+    const result = await acts.acceptTicket({
+      runId: 'wf-1/off',
+      workflowId: 'wf-1',
+      verified: true,
+      requestedBy: 'user:default/alice',
+      ticket: garbage,
+      maxTokens: 10,
+      ttlSeconds: 30,
+    });
+    assert.deepEqual(result, { accepted: false });
+    assert.deepEqual(warnings, ['token exchange is disabled; ignoring the user ticket']);
+    assert.equal(warnings.some(line => line.includes(garbage) || line.includes(ACCESS)), false);
+    assert.equal(await stores.runs.find('wf-1/off'), undefined);
+    const refreshed = await acts.refreshUserTicket({ runId: 'wf-1/off' });
+    assert.deepEqual(refreshed, { ok: true });
+  } finally {
+    console.warn = original;
+    await proxy.close();
+    await stores.close();
+  }
+});
+
+test('token exchange sends audience and scope, caches, refreshes near expiry, and stores a rotated refresh token', async () => {
+  let now = 1_700_000_000_000;
+  const calls: URLSearchParams[] = [];
+  const freshAccess = jwt(Math.floor(now / 1000) + 3600);
+  const nearAccess = jwt(Math.floor(now / 1000) + 30);
+  const refreshedAccess = jwt(Math.floor(now / 1000) + 3600);
+  const fetchImpl: typeof fetch = async (_url, init) => {
+    const body = new URLSearchParams(String(init?.body ?? ''));
+    calls.push(body);
+    if (body.get('grant_type') === 'refresh_token') {
+      return jsonResponse({
+        access_token: refreshedAccess,
+        refresh_token: ROTATED,
+        expires_in: 3600,
+      });
+    }
+    return jsonResponse({ access_token: UPSTREAM_TOKEN, expires_in: 120 });
+  };
+  const stores = createMemoryOrchestratorStores({ now: () => now });
+  const exchange = new TokenExchangeService({
+    config: loadTokenExchangeConfig(baseEnv)!,
+    runs: stores.runs,
+    now: () => now,
+    fetchImpl,
+  });
+  const runId = 'wf-1/run';
+  await seed(stores.runs, runId, seal(now, { accessToken: freshAccess, refreshToken: REFRESH }));
+  try {
+    const first = await exchange.authorizationHeader(runId, { name: 'people', audience: 'people-api', scope: 'openid' });
+    assert.deepEqual(first, { ok: true, headers: { Authorization: `Bearer ${UPSTREAM_TOKEN}` } });
+    const exchangeCall = calls[0];
+    assert.equal(exchangeCall.get('grant_type'), TOKEN_EXCHANGE_GRANT);
+    assert.equal(exchangeCall.get('subject_token'), freshAccess);
+    assert.equal(exchangeCall.get('subject_token_type'), ACCESS_TOKEN_TYPE);
+    assert.equal(exchangeCall.get('audience'), 'people-api');
+    assert.equal(exchangeCall.get('scope'), 'openid');
+    assert.equal(exchangeCall.get('client_id'), 'code-agent');
+    assert.equal(exchangeCall.get('client_secret'), CLIENT_SECRET);
+    assert.equal(calls.length, 1);
+
+    await exchange.authorizationHeader(runId, { name: 'people', audience: 'people-api', scope: 'openid' });
+    assert.equal(calls.length, 1, 'a cached upstream token is reused');
+
+    now += 70_000;
+    await exchange.authorizationHeader(runId, { name: 'people', audience: 'people-api' });
+    assert.equal(calls.length, 2, 'the cache is dropped shortly before expiry');
+
+    const nearId = 'wf-1/near';
+    await seed(stores.runs, nearId, seal(now, { accessToken: nearAccess, refreshToken: REFRESH }));
+    calls.length = 0;
+    const near = await exchange.authorizationHeader(nearId, { name: 'people', audience: 'people-api' });
+    assert.equal(near.ok, true);
+    assert.equal(calls[0].get('grant_type'), 'refresh_token');
+    assert.equal(calls[0].get('refresh_token'), REFRESH);
+    assert.equal(calls[1].get('grant_type'), TOKEN_EXCHANGE_GRANT);
+    assert.equal(calls[1].get('subject_token'), refreshedAccess);
+    const stored = decryptTicket(KEY, String((await stores.runs.find(nearId))?.extra.ticket));
+    assert.equal(stored.payload.accessToken, refreshedAccess);
+    assert.equal(stored.payload.refreshToken, ROTATED);
+    assert.equal(stored.header.workflowId, 'wf-1');
+    assert.equal(stored.header.requestedBy, 'user:default/alice');
+    assert.equal(stored.header.trigger, 'user');
+    assert.equal(stored.header.exp, Math.floor(now / 1000) + TICKET_LIFETIME_SECONDS);
+    assert.ok(exchange.secrets().includes(CLIENT_SECRET));
+    assert.ok(exchange.secrets().includes(UPSTREAM_TOKEN));
+    assert.ok(exchange.secrets().includes(ROTATED));
+    const dumped = JSON.stringify({ calls: calls.map(call => call.toString()), secrets: 'hidden' });
+    assert.equal(dumped.includes(REFRESH), true);
+    assert.equal(JSON.stringify(near).includes(REFRESH), false);
+  } finally {
+    await stores.close();
+  }
+});
+
+test('a failed refresh marks re-login and does not log the token', async () => {
+  const now = 1_700_000_000_000;
+  const logs: string[] = [];
+  const original = console.warn;
+  console.warn = (message?: unknown) => {
+    logs.push(String(message));
+  };
+  const stores = createMemoryOrchestratorStores({ now: () => now });
+  const fetchImpl: typeof fetch = async () => new Response(REFRESH, { status: 400 });
+  const exchange = new TokenExchangeService({
+    config: loadTokenExchangeConfig(baseEnv)!,
+    runs: stores.runs,
+    now: () => now,
+    fetchImpl,
+  });
+  const runId = 'wf-1/fail';
+  const near = jwt(Math.floor(now / 1000) + 10);
+  await seed(stores.runs, runId, seal(now, { accessToken: near, refreshToken: REFRESH }, { trigger: 'model' }));
+  try {
+    const result = await exchange.authorizationHeader(runId, { name: 'people', audience: 'people-api' });
+    assert.deepEqual(result, { ok: false, message: REAUTH_MESSAGE });
+    const row = await stores.runs.find(runId);
+    assert.equal((row?.extra.reauthRequired as { upstream: string }).upstream, 'people');
+    assert.equal(typeof (row?.extra.reauthRequired as { at: string }).at, 'string');
+    assert.equal(JSON.stringify(result).includes(REFRESH), false);
+    assert.equal(JSON.stringify(result).includes(near), false);
+    assert.equal(logs.some(line => line.includes(REFRESH) || line.includes(near)), false);
+
+    const bare = 'wf-1/bare';
+    await seed(stores.runs, bare, seal(now, { accessToken: 'opaque-access-without-exp' }));
+    const missing = await exchange.userAccessToken('wf-1/missing');
+    assert.deepEqual(missing, { ok: false, reason: 'no-auth' });
+    const header = await exchange.authorizationHeader(bare, { name: 'docs', audience: 'docs-api' });
+    assert.equal(header.ok, false);
+    if (!header.ok) assert.equal(header.message, NO_USER_AUTH_MESSAGE('docs'));
+    assert.equal((await stores.runs.find(bare))?.extra.reauthRequired, undefined);
+  } finally {
+    console.warn = original;
+    await stores.close();
+  }
+});
+
+test('concurrent refresh is serialized in memory and the second caller sees the updated ticket', async () => {
+  const stores = createMemoryOrchestratorStores();
+  try {
+    await assertSerializedRefresh(stores.runs);
+  } finally {
+    await stores.close();
+  }
+});
+
+const DATABASE_URL = process.env.DATABASE_URL;
+test(
+  'concurrent refresh is serialized in Postgres',
+  { skip: !DATABASE_URL && process.env.REQUIRE_POSTGRES_TESTS !== 'true' },
+  async () => {
+    assert.ok(DATABASE_URL, 'DATABASE_URL must be set when REQUIRE_POSTGRES_TESTS=true');
+    const stores = await createPostgresOrchestratorStores({ databaseUrl: DATABASE_URL, sweepIntervalMs: 0 });
+    try {
+      await assertSerializedRefresh(stores.runs, `pg-${Date.now()}`);
+    } finally {
+      await stores.close();
+    }
+  },
+);
+
+async function assertSerializedRefresh(runs: RunStore, runId = 'wf-1/lock') {
+  const now = 1_700_000_000_000;
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => {
+    release = resolve;
+  });
+  let refreshes = 0;
+  const refreshedAccess = jwt(Math.floor(now / 1000) + 7200);
+  const fetchImpl: typeof fetch = async (_url, init) => {
+    const body = new URLSearchParams(String(init?.body ?? ''));
+    if (body.get('grant_type') === 'refresh_token') {
+      refreshes += 1;
+      if (refreshes === 1) await gate;
+      return jsonResponse({ access_token: refreshedAccess, refresh_token: ROTATED, expires_in: 7200 });
+    }
+    return jsonResponse({ access_token: UPSTREAM_TOKEN, expires_in: 60 });
+  };
+  const exchange = new TokenExchangeService({
+    config: loadTokenExchangeConfig(baseEnv)!,
+    runs,
+    now: () => now,
+    fetchImpl,
+  });
+  const near = jwt(Math.floor(now / 1000) + 5);
+  await seed(runs, runId, seal(now, { accessToken: near, refreshToken: REFRESH }));
+  const first = exchange.userAccessToken(runId, 'people');
+  const started = Date.now();
+  while (refreshes < 1) {
+    if (Date.now() - started > 2_000) throw new Error('first refresh did not start');
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  let secondDone = false;
+  const second = exchange.userAccessToken(runId, 'people').then(result => {
+    secondDone = true;
+    return result;
+  });
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(secondDone, false, 'the second refresh must wait for the row lock');
+  assert.equal(refreshes, 1);
+  release();
+  const [a, b] = await Promise.all([first, second]);
+  assert.equal(a.ok, true);
+  assert.equal(b.ok, true);
+  assert.equal(refreshes, 1, 'the waiter re-reads the refreshed ticket');
+  if (a.ok && b.ok) {
+    assert.equal(a.accessToken, refreshedAccess);
+    assert.equal(b.accessToken, refreshedAccess);
+  }
+  const stored = decryptTicket(KEY, String((await runs.find(runId))?.extra.ticket));
+  assert.equal(stored.payload.refreshToken, ROTATED);
+}
+
+test('acceptReauthTicket replaces ciphertext only when the header matches the run', async () => {
+  const now = 1_700_000_000_000;
+  const stores = createMemoryOrchestratorStores({ now: () => now });
+  const exchange = new TokenExchangeService({
+    config: loadTokenExchangeConfig(baseEnv)!,
+    runs: stores.runs,
+    now: () => now,
+    fetchImpl: async () => jsonResponse({ access_token: 'x' }),
+  });
+  const acts = orchestratorActivities(
+    undefined,
+    'http://orchestrator:8080/v1',
+    undefined,
+    undefined,
+    undefined,
+    {},
+    undefined,
+    stores.runs,
+    exchange,
+  );
+  const warnings: string[] = [];
+  const original = console.warn;
+  console.warn = (message?: unknown) => {
+    warnings.push(String(message));
+  };
+  const runId = 'wf-1/re';
+  const current = seal(now, { accessToken: jwt(Math.floor(now / 1000) + 3600), refreshToken: REFRESH });
+  await seed(stores.runs, runId, current);
+  await stores.runs.lockRun(runId, async record => ({
+    result: true,
+    update: { extra: { ...(record?.extra ?? {}), reauthRequired: { upstream: 'people', at: '2026-01-01T00:00:00.000Z' } } },
+  }));
+  const replacement = seal(now, { accessToken: jwt(Math.floor(now / 1000) + 4000), refreshToken: 'next-refresh' }, { trigger: 'model' });
+  try {
+    const mismatch = await acts.acceptReauthTicket({
+      runId,
+      workflowId: 'other',
+      requestedBy: 'user:default/alice',
+      ticket: replacement,
+    });
+    assert.equal(mismatch.accepted, false);
+    assert.equal((await stores.runs.find(runId))?.extra.ticket, current);
+
+    await stores.runs.register({
+      runId: 'wf-1/auto',
+      trigger: 'automatic',
+      initiator: 'user:default/alice',
+      verified: true,
+      upstreams: ['people'],
+      maxTokens: 10,
+      ttlMs: 60_000,
+    });
+    const automatic = await acts.acceptReauthTicket({
+      runId: 'wf-1/auto',
+      workflowId: 'wf-1',
+      requestedBy: 'user:default/alice',
+      ticket: replacement,
+    });
+    assert.equal(automatic.accepted, false);
+
+    const accepted = await acts.acceptReauthTicket({
+      runId,
+      workflowId: 'wf-1',
+      requestedBy: 'user:default/alice',
+      ticket: replacement,
+    });
+    assert.deepEqual(accepted, { accepted: true });
+    const row = await stores.runs.find(runId);
+    assert.equal(row?.extra.ticket, replacement);
+    assert.equal(row?.extra.reauthRequired, undefined);
+    assert.equal(row?.trigger, 'model');
+    assert.equal(JSON.stringify(accepted).includes('next-refresh'), false);
+    assert.equal(warnings.some(line => line.includes(replacement) || line.includes('next-refresh')), false);
+
+    await acts.clearReauth({ runId });
+    const cleared = await stores.runs.find(runId);
+    assert.equal(cleared?.extra.ticket, undefined);
+    assert.equal(cleared?.extra.reauthRequired, undefined);
+    assert.equal(cleared?.trigger, 'model');
+    const status = await acts.reauthStatus({ runId });
+    assert.deepEqual(status, { trigger: 'model' });
+  } finally {
+    console.warn = original;
+    await stores.close();
+  }
+});

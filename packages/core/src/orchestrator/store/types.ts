@@ -111,8 +111,9 @@ export type RunWaitState = {
 
 /**
  * Run-level state: MCP context, token usage across keys, waiting metadata.
- * Key material and per-key used live on {@link RunKeyRecord}. Extra JSON is
- * reserved for later repo lists and encrypted tickets.
+ * Key material and per-key used live on {@link RunKeyRecord}. `extra` holds the
+ * encrypted user ticket (`extra.ticket`) and, when a sign-in is required,
+ * `extra.reauthRequired`. It never holds a plaintext token.
  */
 export type RunRecord = {
   runId: string;
@@ -142,6 +143,16 @@ export type RunRegister = {
   ttlMs: number;
 };
 
+/**
+ * Writes applied before a {@link RunStore.lockRun} transaction commits.
+ * `extra` replaces the whole JSON object. `trigger` is set only when present,
+ * so a key reissue that does not pass it leaves the column alone.
+ */
+export type RunLockUpdate = {
+  extra?: Record<string, unknown>;
+  trigger?: RunRecord['trigger'];
+};
+
 export interface RunStore extends ExpiringStore {
   /**
    * Insert-once for trigger, initiator, verified, upstreams, and maxTokens.
@@ -159,6 +170,16 @@ export interface RunStore extends ExpiringStore {
    */
   accumulateUsage(runId: string, key: string, used: number): Promise<{ usedTokens: number } | undefined>;
   setWaiting(runId: string, waiting: RunWaitState | null): Promise<void>;
+  /**
+   * Serialize work on one run row. The callback sees the row as it is after
+   * the lock is taken (re-read, not a snapshot from before the wait).
+   * Postgres uses `SELECT ... FOR UPDATE`. The memory store uses a per-run mutex.
+   * `update` is written before the lock is released. Omit it to leave the row unchanged.
+   */
+  lockRun<T>(
+    runId: string,
+    fn: (record: RunRecord | undefined) => Promise<{ result: T; update?: RunLockUpdate }>,
+  ): Promise<T>;
 }
 
 export type McpCallLogRecord = {

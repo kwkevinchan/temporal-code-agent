@@ -22,6 +22,7 @@ import type {
   PatchStoreBackend,
   RunKeyRecord,
   RunKeyStore,
+  RunLockUpdate,
   RunRecord,
   RunRegister,
   RunStore,
@@ -496,6 +497,35 @@ export class PostgresRunStore extends ExpiringTableStore implements RunStore {
       `UPDATE orchestrator_runs SET waiting = $2, wait_reason = $3 WHERE run_id = $1`,
       [runId, waiting.waiting, waiting.reason],
     );
+  }
+
+  async lockRun<T>(
+    runId: string,
+    fn: (record: RunRecord | undefined) => Promise<{ result: T; update?: RunLockUpdate }>,
+  ): Promise<T> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const res = await client.query(`${RUN_SELECT} WHERE run_id = $1 FOR UPDATE`, [runId]);
+      const record = res.rows[0] ? runFromRow(res.rows[0]) : undefined;
+      const out = await fn(record);
+      if (record && out.update) {
+        const extra = out.update.extra ?? record.extra;
+        const trigger = out.update.trigger ?? record.trigger;
+        await client.query(`UPDATE orchestrator_runs SET extra = $2::jsonb, trigger = $3 WHERE run_id = $1`, [
+          runId,
+          JSON.stringify(extra),
+          trigger,
+        ]);
+      }
+      await client.query('COMMIT');
+      return out.result;
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
   }
 }
 

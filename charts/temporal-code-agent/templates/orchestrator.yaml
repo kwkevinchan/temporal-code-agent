@@ -101,6 +101,28 @@ spec:
                   name: {{ . }}
                   key: {{ $.Values.tokenExchange.clientSecretKey | default "TOKEN_EXCHANGE_CLIENT_SECRET" }}
             {{- end }}
+            {{- with .Values.tokenExchange.clientId }}
+            - { name: TOKEN_EXCHANGE_CLIENT_ID, value: {{ . | quote }} }
+            {{- end }}
+            {{- with .Values.tokenExchange.tokenUrl }}
+            - { name: TOKEN_EXCHANGE_TOKEN_URL, value: {{ . | quote }} }
+            {{- end }}
+            {{- with .Values.tokenExchange.baseUrl }}
+            - { name: TOKEN_EXCHANGE_BASE_URL, value: {{ . | quote }} }
+            {{- end }}
+            {{- with .Values.tokenExchange.realm }}
+            - { name: TOKEN_EXCHANGE_REALM, value: {{ . | quote }} }
+            {{- end }}
+            {{- with .Values.tokenExchange.keySecret }}
+            - name: TOKEN_EXCHANGE_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . }}
+                  key: {{ $.Values.tokenExchange.keySecretKey | default "TOKEN_EXCHANGE_KEY" }}
+            {{- end }}
+            {{- with .Values.tokenExchange.refreshIntervalSeconds }}
+            - { name: TOKEN_EXCHANGE_REFRESH_INTERVAL, value: {{ . | toString | quote }} }
+            {{- end }}
             {{- end }}
             {{- with .Values.orchestrator.extraEnv }}
             {{- toYaml . | nindent 12 }}

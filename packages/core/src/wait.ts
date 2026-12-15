@@ -28,6 +28,21 @@ export const humanAnswer = defineSignal<[HumanAnswer]>('humanAnswer');
 export const stopRun = defineSignal<[StopRun]>('stopRun');
 export const pendingQuestion = defineQuery<PendingQuestion | undefined>('pendingQuestion');
 
+/** The initiator must sign in again. `ticket` is JWE ciphertext, never a plaintext token. */
+export type ReauthSignal = {
+  ticket: string;
+};
+
+/** What `pendingReauth` returns while the run is in the re-login wait. */
+export type PendingReauth = {
+  upstream: string;
+  /** When the user authorization was found to be unusable (ISO-8601). */
+  at: string;
+};
+
+export const reauth = defineSignal<[ReauthSignal]>('reauth');
+export const pendingReauth = defineQuery<PendingReauth | undefined>('pendingReauth');
+
 export type WaitLog = {
   info: (message: string, attrs?: Record<string, unknown>) => void;
   warn: (message: string, attrs?: Record<string, unknown>) => void;
@@ -44,6 +59,8 @@ export type WaitRuntime = {
   condition: (fn: () => boolean, timeout?: number) => Promise<boolean>;
   sleep: (duration: number) => Promise<void>;
   log: WaitLog;
+  /** Clock for the wait loop. Workflows use Temporal's `Date.now` when omitted. */
+  now?: () => number;
 };
 
 export type WaitKind = {
@@ -70,23 +87,24 @@ export type WaitLoopResult = 'signaled' | 'timeout';
  * single condition and no extra activity runs.
  */
 export async function runWaitLoop(runtime: WaitRuntime, opts: WaitLoopOptions): Promise<WaitLoopResult> {
+  const now = runtime.now ?? Date.now;
   if (opts.timeoutMs <= 0) return opts.isDone() ? 'signaled' : 'timeout';
   if (!opts.tick) {
     const ok = await runtime.condition(opts.isDone, opts.timeoutMs);
     return ok ? 'signaled' : 'timeout';
   }
   const interval = opts.tickIntervalMs ?? DEFAULT_WAIT_TICK_MS;
-  const started = Date.now();
+  const started = now();
   while (true) {
     if (opts.isDone()) return 'signaled';
-    const elapsed = Date.now() - started;
+    const elapsed = now() - started;
     const remaining = opts.timeoutMs - elapsed;
     if (remaining <= 0) return 'timeout';
     const slice = Math.min(interval, remaining);
     const ok = await runtime.condition(opts.isDone, slice);
     if (ok) return 'signaled';
     if (opts.isDone()) return 'signaled';
-    const after = Date.now() - started;
+    const after = now() - started;
     if (after >= opts.timeoutMs) return 'timeout';
     await opts.tick();
   }
@@ -217,7 +235,63 @@ export function registerAskHumanHandlers(runtime: WaitRuntime, session: AskHuman
       return;
     }
     if (session.stop.requested) return;
-    session.stop = { requested: true, reason: parsed.reason, stoppedBy: parsed.stoppedBy };
+    // Mutate in place so another wait sharing this object (re-login) sees the stop.
+    session.stop.requested = true;
+    session.stop.reason = parsed.reason;
+    session.stop.stoppedBy = parsed.stoppedBy;
+  });
+}
+
+export function reauthKind(): WaitKind {
+  return {
+    enter: { ReauthPending: [true] },
+    leave: { ReauthPending: [false] },
+  };
+}
+
+export type ReauthSession = SharedWaitState<{ ticket: string }> & {
+  pending: PendingReauth | undefined;
+  /**
+   * True for the whole re-login episode, including ticket validation between
+   * loop iterations, so a signal that arrives then is not dropped.
+   */
+  armed: boolean;
+};
+
+export function createReauthSession(stop: AskHumanSession['stop']): ReauthSession {
+  return {
+    waiting: false,
+    pending: undefined,
+    stop,
+    armed: false,
+  };
+}
+
+export function parseReauthSignal(payload: unknown): { ticket: string } | undefined {
+  if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) return undefined;
+  const ticket = (payload as { ticket?: unknown }).ticket;
+  if (typeof ticket !== 'string' || ticket.trim() === '') return undefined;
+  return { ticket: ticket.trim() };
+}
+
+/** Register the re-login query and signal. Call this outside the wait. */
+export function registerReauthHandlers(runtime: WaitRuntime, session: ReauthSession): void {
+  runtime.setHandler(pendingReauth, () => (session.waiting ? session.pending : undefined));
+  runtime.setHandler(reauth, (payload: unknown) => {
+    const parsed = parseReauthSignal(payload);
+    if (!parsed) {
+      runtime.log.info('reauth ignored: malformed payload');
+      return;
+    }
+    if (!session.armed && !session.waiting) {
+      runtime.log.info('reauth ignored: not waiting');
+      return;
+    }
+    if (session.answer !== undefined) {
+      runtime.log.info('reauth ignored: already received');
+      return;
+    }
+    session.answer = { ticket: parsed.ticket };
   });
 }
 

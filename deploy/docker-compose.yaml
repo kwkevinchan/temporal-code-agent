@@ -12,6 +12,7 @@ services:
       - --search-attribute=BackstageInitiator=Keyword
       - --search-attribute=ApprovalPending=Bool
       - --search-attribute=ApprovalGroups=KeywordList
+      - --search-attribute=ReauthPending=Bool
     ports: ['127.0.0.1:8233:8233']
 
   orchestrator:
