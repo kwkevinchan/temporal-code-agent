@@ -12,7 +12,7 @@ Knowledge tools (`knowledge.search`, `knowledge.get_doc_outline`, `knowledge.rea
 
 1. Install `@kwkevinchan/backstage-plugin-ai-chat-backend-module-knowledge` and `@kwkevinchan/backstage-plugin-auth-backend-module-keycloak-bearer-provider` in Backstage.
 2. Configure `auth.providers.keycloak-bearer` in Backstage with `audience` set **strictly** to the dedicated orchestrator client id and `authorizedParties` (required) listing only that client, and restrict `/api/auth/keycloak-bearer/refresh` via Kubernetes `NetworkPolicy` or ingress rules so only the orchestrator can reach it.
-3. In Keycloak, add an audience mapper on the orchestrator client that adds the client itself to the access token. Without it, the exchange fails with `Requested audience not available`. See [Token exchange](../../README.md#token-exchange-off-by-default).
+3. In Keycloak, add an audience mapper on the orchestrator client that adds the client itself to the access token. Without it, the exchange fails with `Requested audience not available`. See [Token exchange](../../docs/token-exchange.md#token-exchange-off-by-default).
 4. Enable `TOKEN_EXCHANGE_ENABLED=true` (Helm: `tokenExchange.enabled: true`) on the orchestrator and `aiChat.tokenExchange.enabled: true` on `ai-chat`.
 5. **Do not use `static` auth for the knowledge upstream.** Always use `token-exchange` with `twoStageExchange: true`. Automatic runs without a user ticket receive a clear error without aborting the run.
 

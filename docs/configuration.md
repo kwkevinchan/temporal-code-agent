@@ -1,0 +1,184 @@
+# Configuration Reference
+
+This page lists all environment variables defined by `temporal-code-agent`, their Helm chart mappings, `extraEnv` override examples, and component configuration notes.
+
+## Environment Variables
+
+Scope and conventions:
+
+- Only variables defined by `temporal-code-agent` are listed. System passthrough variables (`PATH`, `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`) are omitted.
+- Static MCP upstream bearer tokens use user-chosen variable names (`upstreams[].auth.tokenEnv`) and are shown as `<MCP_STATIC_TOKEN_ENV>`.
+- Compile-time limits such as `MAX_SPEC_CHARS` (`32000`) are code constants rather than environment variables; see [Workflow input and human wait](./revise-and-human-wait.md).
+- The **Helm chart** column uses one of three forms:
+  - A value path in [`values.yaml`](../charts/temporal-code-agent/values.yaml) (for example `tokenExchange.enabled`)
+  - `Set by chart (do not override)` — computed automatically by the chart templates from release metadata, volume mounts, or pod fields
+  - `Not set by chart` — intended for non-chart deployments, or configured via `orchestrator.extraEnv` / `sandbox.extraEnv` when needed
+
+| Variable | Component | Default | Helm chart | Description | Since |
+|---|---|---|---|---|---|
+| `WORKER_ROLE` | `orchestrator`, `sandbox` | Required (`orchestrator` or `sandbox` baked into images) | Set by chart (do not override) | Selects which worker role `entrypoint.mjs` starts (`orchestrator` or `sandbox`). | `v0.0.1` |
+| `WORKFLOWS_PATH` | `orchestrator` | Unset (`entrypoint.mjs` defaults to `@temporal-code-agent/sandbox-sts/workflows`) | Not set by chart | Filesystem path to the compiled Temporal workflows module bundled by the orchestrator worker. | `v0.0.1` |
+| `TEMPORAL_ADDRESS` | `orchestrator`, `sandbox` | `localhost:7233` | `temporal.address` | Temporal frontend gRPC `host:port` address (required by the Helm chart). | `v0.0.1` |
+| `TEMPORAL_NAMESPACE` | `orchestrator`, `sandbox` | `default` | `temporal.namespace` | Temporal namespace polled by the orchestrator and sandbox workers. | `v0.0.1` |
+| `LLM_BASE_URL` | `orchestrator` | Required (none) | `llm.existingSecret`, `llm.baseUrl` | OpenAI-compatible upstream LLM API base URL (for example `https://llm.example.com/v1`). | `v0.0.1` |
+| `LLM_API_KEY` | `orchestrator` | Required (none) | `llm.existingSecret`, `llm.apiKey` | Upstream LLM API key, held only by the orchestrator and never exposed to sandboxes. | `v0.0.1` |
+| `LLM_MODEL` | `orchestrator` | Required (none) | `llm.existingSecret`, `llm.model` | Upstream model identifier enforced by the orchestrator LLM proxy on `/v1/chat/completions`. | `v0.0.1` |
+| `LLM_PUBLIC_URL` | `orchestrator` | `http://orchestrator:8080/v1` | Set by chart (do not override) | Sandbox-facing base URL for the orchestrator `/v1` proxy; also used to derive `/bundle` URLs and default `MCP_PUBLIC_URL`. | `v0.0.1` |
+| `PROXY_PORT` | `orchestrator` | `8080` | Not set by chart | TCP port on which the orchestrator listens for `/v1`, `/bundle`, `/repos`, `/patches`, and `/mcp` (keep `8080` in chart deployments to match the Service and NetworkPolicy). | `v0.0.1` |
+| `ORCHESTRATOR_DIR` | `orchestrator` | `/tmp/orchestrator` | Not set by chart | Local scratch directory on the orchestrator for bare git mirrors, SSH `known_hosts`, and disk-backed patches when `ORCHESTRATOR_STORE=memory`. | `v0.0.1` |
+| `ORCHESTRATOR_STORE` | `orchestrator` | `memory` | `store.type` | Orchestrator state backend (`memory` for single-replica ephemeral state, or `postgres` for multi-replica and restart-safe state). | `v0.0.1` |
+| `DATABASE_URL` | `orchestrator` | Required when `ORCHESTRATOR_STORE=postgres` | `store.postgres.existingSecret`, `store.postgres.key` | PostgreSQL connection string used when `ORCHESTRATOR_STORE=postgres`. | `v0.0.1` |
+| `MAX_PATCH_BYTES` | `orchestrator`, `sandbox` | `20971520` (20 MiB) | Not set by chart | Maximum git patch size in bytes accepted when creating and uploading a patch to `POST /patches` (set identically on both components if overridden). | `v0.0.1` |
+| `GIT_HOST` | `orchestrator` | `""` (SSH fallback) | `git.host` | Git provider integration (`github`, `gitlab`, or unset/empty for SSH push without automatic PR/MR creation). | `v0.0.1` |
+| `GIT_ALLOWED_REPOS` | `orchestrator` | `""` (empty list) | `git.allowedRepos` | Comma-separated writable repository allowlist (`owner/name`, or nested `group/subgroup/project` on GitLab); unioned with `GIT_WRITABLE_REPOS`. | `v0.0.1` |
+| `GIT_WRITABLE_REPOS` | `orchestrator` | `""` (empty list) | `git.writableRepos` | Additional comma-separated repositories that the orchestrator may both read and push (`GIT_ALLOWED_REPOS` remains an alias unioned into this list). | `v0.1.0` |
+| `GIT_READABLE_REPOS` | `orchestrator` | `""` (empty list) | `git.readableRepos` | Additional comma-separated repositories that the orchestrator may read and bundle without allowing pushes; unioned with the writable list. | `v0.1.0` |
+| `GIT_BLOCKED_PATHS` | `orchestrator` | `""` (built-in CI globs apply) | `git.blockedPaths` | Comma-separated extra path globs blocked from modification in agent commits on top of the built-in CI workflow paths. | `v0.0.1` |
+| `GIT_SSH_KEY_FILE` | `orchestrator` | Unset (ambient `ssh` config) | Set by chart (do not override) | Path to the SSH private key file when `GIT_HOST` is unset (the chart mounts `git.ssh.existingSecret` / `git.ssh.key` and copies it to `/tmp/id`). | `v0.0.1` |
+| `GITHUB_APP_ID` | `orchestrator` | Required when `GIT_HOST=github` | `git.github.appId` | GitHub App numeric ID used to mint installation access tokens when `GIT_HOST=github`. | `v0.0.1` |
+| `GITHUB_APP_PRIVATE_KEY_FILE` | `orchestrator` | Required when `GIT_HOST=github` | Set by chart (do not override) | Path to the GitHub App PEM private key file (the chart mounts `git.github.existingSecret` / `git.github.key` at `/run/git-host/<key>`). | `v0.0.1` |
+| `GITHUB_API_URL` | `orchestrator` | `https://api.github.com` | `git.github.apiUrl` | GitHub REST API base URL (set for GitHub Enterprise Server, for example `https://github.example.com/api/v3`). | `v0.0.1` |
+| `GITHUB_WEB_URL` | `orchestrator` | `https://github.com` (or `GITHUB_API_URL` without `/api/v3`) | `git.github.webUrl` | GitHub web base URL used for HTTPS git remotes and branch/compare links. | `v0.0.1` |
+| `GITLAB_TOKEN_FILE` | `orchestrator` | Required when `GIT_HOST=gitlab` | Set by chart (do not override) | Path to the GitLab project or group access token file with `write_repository` and `api` scopes (the chart mounts `git.gitlab.existingSecret` / `git.gitlab.key` at `/run/git-host/<key>`). | `v0.0.1` |
+| `GITLAB_BASE_URL` | `orchestrator` | `https://gitlab.com` | `git.gitlab.baseUrl` | GitLab instance base URL for HTTPS git remotes and Merge Requests REST API v4 calls. | `v0.0.1` |
+| `ASYNC_TASK_GRANT_SECRET` | `orchestrator` | Unset | `grant.existingSecret` | Shared HMAC secret (at least 32 characters) used by `@temporal-code-agent/grant-backstage` to verify Backstage AI Chat task grants (Secret key `ASYNC_TASK_GRANT_SECRET`). | `v0.0.1` |
+| `ASYNC_TASK_GRANT_AUDIENCE` | `orchestrator` | `code-agent-worker` | `grant.existingSecret` | Expected `audience` claim when verifying Backstage AI Chat task grants (optional Secret key `ASYNC_TASK_GRANT_AUDIENCE`). | `v0.0.1` |
+| `ALLOW_UNVERIFIED_RUNS` | `orchestrator` | `false` | `grant.allowUnverifiedRuns` | Allows runs without a verified grant token when set to `true` (for trusted networks, CI revise jobs, or local development). | `v0.0.1` |
+| `UPSERT_SEARCH_ATTRIBUTES` | `orchestrator` | `true` | `upsertSearchAttributes` | Upserts `ApprovalPending`, `ApprovalGroups`, and `ReauthPending` search attributes while a run waits (`false`, `0`, `off`, or `no` disables upserts). | `v0.1.0` |
+| `REPO_ACCESS_ENABLED` | `orchestrator` | `false` | `repoAccess.enabled` | Enables per-run repository lists, `GET /repos`, and the built-in `request_repo_access` MCP tool (`true`, `1`, `on`, or `yes`). | `v0.1.0` |
+| `REPO_MEMORY_ENABLED` | `orchestrator`, `sandbox` | `false` | `repoMemory.enabled` | Enables `.ai-chat/memory/*.md` coder prompt guidance and post-push memory extraction commits (`true`, `1`, `on`, or `yes`). | `v0.1.0` |
+| `REPO_MEMORY_MODEL` | `orchestrator` | Value of `LLM_MODEL` | Not set by chart | Optional model identifier overriding `LLM_MODEL` for the post-push `proposeRepoMemory` extraction call. | `v0.1.0` |
+| `MCP_UPSTREAMS_FILE` | `orchestrator` | Unset | Set by chart (do not override) | Path to the MCP gateway JSON configuration file (mounted by the chart at `/etc/mcp/upstreams.json` from `mcp.config` when `mcp.enabled=true`). | `v0.1.0` |
+| `MCP_UPSTREAMS` | `orchestrator` | Unset | Not set by chart | Inline JSON MCP gateway configuration for Docker Compose or local runs only; setting both `MCP_UPSTREAMS` and `MCP_UPSTREAMS_FILE` (`mcp.enabled=true`) fails startup. | `v0.1.0` |
+| `MCP_PUBLIC_URL` | `orchestrator` | `LLM_PUBLIC_URL` with trailing `/v1` replaced by `/mcp` | `mcp.publicUrl` | Sandbox-facing URL for the orchestrator `POST /mcp` endpoint. | `v0.1.0` |
+| `<MCP_STATIC_TOKEN_ENV>` | `orchestrator` | Required per `static` upstream | `mcp.staticTokens.<ENV_NAME>` | User-defined environment variable holding the bearer token for an upstream with `auth.type: "static"` (`auth.tokenEnv`, matching `^[A-Z_][A-Z0-9_]*$`). | `v0.1.0` |
+| `TOKEN_EXCHANGE_ENABLED` | `orchestrator` | `false` | `tokenExchange.enabled` | Master switch enabling OAuth 2.0 token exchange (`token-exchange` and `twoStageExchange`) and encrypted user tickets (`true` or `false`). | `v0.1.0` |
+| `TOKEN_EXCHANGE_KEY` | `orchestrator` | Required when `TOKEN_EXCHANGE_ENABLED=true` | `tokenExchange.keySecret`, `tokenExchange.keySecretKey` | Base64- or base64url-encoded 32-byte symmetric key shared with Backstage AI Chat to decrypt user tickets. | `v0.1.0` |
+| `TOKEN_EXCHANGE_TOKEN_URL` | `orchestrator` | Derived from `TOKEN_EXCHANGE_BASE_URL` and `TOKEN_EXCHANGE_REALM` | `tokenExchange.tokenUrl` | Full OAuth 2.0 / OIDC token endpoint URL; takes precedence over `TOKEN_EXCHANGE_BASE_URL` and `TOKEN_EXCHANGE_REALM`. | `v0.1.0` |
+| `TOKEN_EXCHANGE_BASE_URL` | `orchestrator` | Required with `TOKEN_EXCHANGE_REALM` when `TOKEN_EXCHANGE_TOKEN_URL` is unset | `tokenExchange.baseUrl` | Keycloak base URL used to construct `<baseUrl>/realms/<realm>/protocol/openid-connect/token`. | `v0.1.0` |
+| `TOKEN_EXCHANGE_REALM` | `orchestrator` | Required with `TOKEN_EXCHANGE_BASE_URL` when `TOKEN_EXCHANGE_TOKEN_URL` is unset | `tokenExchange.realm` | Keycloak realm name paired with `TOKEN_EXCHANGE_BASE_URL` when `TOKEN_EXCHANGE_TOKEN_URL` is unset. | `v0.1.0` |
+| `TOKEN_EXCHANGE_CLIENT_ID` | `orchestrator` | Required when `TOKEN_EXCHANGE_ENABLED=true` | `tokenExchange.clientId` | Keycloak client ID shared with Backstage AI Chat for token refresh and RFC 8693 token exchange. | `v0.1.0` |
+| `TOKEN_EXCHANGE_CLIENT_SECRET` | `orchestrator` | Required when `TOKEN_EXCHANGE_ENABLED=true` | `tokenExchange.existingSecret`, `tokenExchange.clientSecretKey` | Keycloak client secret for `TOKEN_EXCHANGE_CLIENT_ID`. | `v0.1.0` |
+| `TOKEN_EXCHANGE_REFRESH_INTERVAL` | `orchestrator` | `600` (`10m`) | `tokenExchange.refreshIntervalSeconds` | Interval between background token refreshes while a run with a user ticket waits (seconds, or number with `ms`, `s`, `m`, `h`; minimum `1s`). | `v0.1.0` |
+| `SANDBOX_DNS_HOST` | `orchestrator` | `sandbox` | Set by chart (do not override) | Headless Service DNS hostname queried by the orchestrator as a fallback when discovering live sandbox shards. | `v0.0.1` |
+| `SANDBOX_MAX_SHARDS` | `orchestrator` | `32` | Not set by chart | Upper bound on `agent-sandbox-<N>` task queues probed via Temporal `DescribeTaskQueue` during sandbox discovery. | `v0.0.1` |
+| `SANDBOX_SHARD` | `sandbox` | `0` | Set by chart (do not override) | Non-negative integer shard index selecting the `agent-sandbox-<shard>` task queue polled by the sandbox pod (`apps.kubernetes.io/pod-index` in the chart). | `v0.0.1` |
+| `WORKSPACE_ROOT` | `sandbox` | `/workspace` | Not set by chart | Root directory for sandbox git mirrors, worktrees, locks, and read-only `refs/` checkouts; must match the sandbox `/workspace` volume mount. | `v0.0.1` |
+| `HEARTBEAT_MS` | `sandbox` | `30000` (30 s) | Not set by chart | Interval in milliseconds between Temporal activity heartbeats emitted during workspace preparation, agent execution, and verification. | `v0.0.1` |
+| `AGENT_RUNNER` | `sandbox` | `opencode` | Not set by chart | Selects the sandbox `AgentRunner` implementation (currently only `opencode` is supported). | `v0.0.1` |
+
+## Helm Chart Values Mapping
+
+The table below maps [`charts/temporal-code-agent/values.yaml`](../charts/temporal-code-agent/values.yaml) fields to the environment variables, volumes, and Kubernetes resources they control.
+
+| Chart value | Default | Effect / environment variable |
+|---|---|---|
+| `image.orchestrator.repository`, `image.orchestrator.tag` | `ghcr.io/kwkevinchan/temporal-code-agent/orchestrator`, `""` (`appVersion`) | Orchestrator container image. |
+| `image.sandbox.repository`, `image.sandbox.tag` | `ghcr.io/kwkevinchan/temporal-code-agent/sandbox`, `""` (`appVersion`) | Sandbox container image. |
+| `image.pullPolicy`, `imagePullSecrets` | `IfNotPresent`, `[]` | Image pull policy and registry pull Secrets on both pods. |
+| `temporal.address` | `""` (required) | Sets `TEMPORAL_ADDRESS` on `orchestrator` and `sandbox`. |
+| `temporal.namespace` | `default` | Sets `TEMPORAL_NAMESPACE` on `orchestrator` and `sandbox`. |
+| `llm.existingSecret` | `""` | Existing Secret supplying `LLM_BASE_URL`, `LLM_API_KEY`, and `LLM_MODEL` to `orchestrator`. |
+| `llm.baseUrl`, `llm.apiKey`, `llm.model` | `""` | Creates `<fullname>-llm` Secret with `LLM_BASE_URL`, `LLM_API_KEY`, and `LLM_MODEL` when `llm.existingSecret` is empty. |
+| `git.host` | `ssh` | Selects `ssh` (omits `GIT_HOST`), `github` (`GIT_HOST=github`), or `gitlab` (`GIT_HOST=gitlab`). |
+| `git.allowedRepos` | `[]` (required non-empty) | Comma-joined into `GIT_ALLOWED_REPOS` on `orchestrator`. |
+| `git.writableRepos` | `[]` | Comma-joined into `GIT_WRITABLE_REPOS` when non-empty. |
+| `git.readableRepos` | `[]` | Comma-joined into `GIT_READABLE_REPOS` when non-empty. |
+| `git.blockedPaths` | `[]` | Comma-joined into `GIT_BLOCKED_PATHS` when non-empty. |
+| `git.ssh.existingSecret`, `git.ssh.key` | `""`, `id` | Required when `git.host=ssh`; mounts the Secret, copies the key to `/tmp/id` (`0600`), and sets `GIT_SSH_KEY_FILE=/tmp/id`. |
+| `git.github.appId` | `""` | Sets `GITHUB_APP_ID` when `git.host=github`. |
+| `git.github.existingSecret`, `git.github.key` | `""`, `private-key.pem` | Mounts the App PEM Secret and sets `GITHUB_APP_PRIVATE_KEY_FILE=/run/git-host/<key>` when `git.host=github`. |
+| `git.github.apiUrl`, `git.github.webUrl` | `""`, `""` | Sets `GITHUB_API_URL` and `GITHUB_WEB_URL` when non-empty and `git.host=github`. |
+| `git.gitlab.existingSecret`, `git.gitlab.key` | `""`, `token` | Mounts the token Secret and sets `GITLAB_TOKEN_FILE=/run/git-host/<key>` when `git.host=gitlab`. |
+| `git.gitlab.baseUrl` | `""` | Sets `GITLAB_BASE_URL` when non-empty and `git.host=gitlab`. |
+| `store.type` | `memory` | `memory` omits `ORCHESTRATOR_STORE`; `postgres` sets `ORCHESTRATOR_STORE=postgres`. |
+| `store.postgres.existingSecret`, `store.postgres.key` | `""`, `DATABASE_URL` | Populates `DATABASE_URL` from `secretKeyRef` when `store.type=postgres`. |
+| `grant.existingSecret` | `""` | Populates `ASYNC_TASK_GRANT_SECRET` and optional `ASYNC_TASK_GRANT_AUDIENCE` from `secretKeyRef` when non-empty. |
+| `grant.allowUnverifiedRuns` | `false` | Sets `ALLOW_UNVERIFIED_RUNS` (`"true"` or `"false"`). |
+| `upsertSearchAttributes` | `true` | Renders `UPSERT_SEARCH_ATTRIBUTES="false"` when set to `false` (omitted when `true`, which defaults to on). |
+| `orchestrator.replicas` | `1` | Orchestrator Deployment replica count (`> 1` requires `store.type=postgres`). |
+| `orchestrator.extraEnv` | `[]` | Extra Kubernetes `env` entries appended to the orchestrator container. |
+| `orchestrator.resources`, `nodeSelector`, `tolerations`, `affinity` | `{}` / `[]` | Pod scheduling and resource limits for `orchestrator`. |
+| `sandbox.replicas` | `1` | Sandbox StatefulSet replica count (`agent-sandbox-0` .. `agent-sandbox-<N-1>`). |
+| `sandbox.persistence.size`, `sandbox.persistence.storageClass` | `10Gi`, `""` | PersistentVolumeClaim template mounted at `/workspace` on each sandbox pod. |
+| `sandbox.extraEnv` | `[]` | Extra Kubernetes `env` entries appended to the sandbox container. |
+| `sandbox.resources`, `nodeSelector`, `tolerations`, `affinity` | `{ requests: { cpu: '1', memory: 1Gi } }` | Pod scheduling and resource limits for `sandbox`. |
+| `networkPolicy.*` | `enabled: true` | Restricts sandbox egress (DNS, Temporal, orchestrator `:8080`, public HTTPS) and orchestrator ingress (sandbox `:8080` only). |
+| `admissionPolicy.enabled` | `false` | Optional `ValidatingAdmissionPolicy` (Kubernetes 1.30+) blocking `LoadBalancer`, `NodePort`, and `externalIPs` Services. |
+| `repoAccess.enabled` | `false` | Renders `REPO_ACCESS_ENABLED="true"` on `orchestrator` when `true`. |
+| `repoMemory.enabled` | `false` | Renders `REPO_MEMORY_ENABLED="true"` on both `orchestrator` and `sandbox` when `true`. |
+| `mcp.enabled` | `false` | Renders `<fullname>-orchestrator-mcp` ConfigMap from `mcp.config` and sets `MCP_UPSTREAMS_FILE=/etc/mcp/upstreams.json`. |
+| `mcp.publicUrl` | `""` | Sets `MCP_PUBLIC_URL` when `mcp.enabled=true` and non-empty. |
+| `mcp.staticTokens` | `{}` | Maps each `<ENV_NAME>` to `{ secretName, key }` as a `secretKeyRef` on `orchestrator` when `mcp.enabled=true`. |
+| `mcp.config` | `{}` | JSON document written to `upstreams.json` in the MCP ConfigMap when `mcp.enabled=true`. |
+| `tokenExchange.enabled` | `false` | Renders `TOKEN_EXCHANGE_ENABLED="true"` on `orchestrator` when `true` (required for any `token-exchange` upstream). |
+| `tokenExchange.existingSecret`, `tokenExchange.clientSecretKey` | `""`, `TOKEN_EXCHANGE_CLIENT_SECRET` | Populates `TOKEN_EXCHANGE_CLIENT_SECRET` from `secretKeyRef` when `tokenExchange.enabled=true`. |
+| `tokenExchange.clientId` | `""` | Sets `TOKEN_EXCHANGE_CLIENT_ID` when `tokenExchange.enabled=true` and non-empty. |
+| `tokenExchange.tokenUrl` | `""` | Sets `TOKEN_EXCHANGE_TOKEN_URL` when `tokenExchange.enabled=true` and non-empty. |
+| `tokenExchange.baseUrl`, `tokenExchange.realm` | `""`, `""` | Sets `TOKEN_EXCHANGE_BASE_URL` and `TOKEN_EXCHANGE_REALM` when `tokenExchange.enabled=true` and non-empty. |
+| `tokenExchange.keySecret`, `tokenExchange.keySecretKey` | `""`, `TOKEN_EXCHANGE_KEY` | Populates `TOKEN_EXCHANGE_KEY` from `secretKeyRef` when `tokenExchange.enabled=true`. |
+| `tokenExchange.refreshIntervalSeconds` | `600` | Sets `TOKEN_EXCHANGE_REFRESH_INTERVAL` when `tokenExchange.enabled=true` and non-zero. |
+
+### Setting `Not set by chart` Variables with `extraEnv`
+
+Variables marked `Not set by chart` (such as `REPO_MEMORY_MODEL`, `SANDBOX_MAX_SHARDS`, `MAX_PATCH_BYTES`, or `HEARTBEAT_MS`) can be passed through `orchestrator.extraEnv` and `sandbox.extraEnv`:
+
+```yaml
+repoMemory:
+  enabled: true
+
+orchestrator:
+  extraEnv:
+    - name: REPO_MEMORY_MODEL
+      value: example/fast-extraction-model
+    - name: SANDBOX_MAX_SHARDS
+      value: "64"
+    - name: MAX_PATCH_BYTES
+      value: "52428800"
+
+sandbox:
+  replicas: 40
+  extraEnv:
+    - name: HEARTBEAT_MS
+      value: "15000"
+    - name: MAX_PATCH_BYTES
+      value: "52428800"
+```
+
+Keep these constraints in mind when using `extraEnv`:
+
+- Do not set `MCP_UPSTREAMS` via `orchestrator.extraEnv` when `mcp.enabled: true`: the chart already sets `MCP_UPSTREAMS_FILE`, and setting both variables fails startup. Use `mcp.config` in Helm deployments and reserve `MCP_UPSTREAMS` for Docker Compose or local runs.
+- Do not change `WORKSPACE_ROOT` unless the sandbox StatefulSet volume mount path (`/workspace`) is changed to match.
+- Do not change `PROXY_PORT` in chart deployments because the orchestrator `Service` and `NetworkPolicy` target container port `8080`.
+- When overriding `MAX_PATCH_BYTES`, set the same byte limit in both `orchestrator.extraEnv` and `sandbox.extraEnv`.
+
+## Required LLM Configuration
+
+The orchestrator has no vendor defaults. All three environment variables are required at startup:
+
+- `LLM_BASE_URL` — OpenAI-compatible upstream base URL (for example, `https://api.example.com/v1`)
+- `LLM_API_KEY` — upstream API key (held only by the orchestrator)
+- `LLM_MODEL` — target model identifier
+
+If any of these variables is unset or blank, the orchestrator exits immediately naming the missing variable(s).
+
+## Grant Verification
+
+Core depends only on the `GrantVerifier` interface in `@temporal-code-agent/core/grant`:
+
+- **Custom verifier**: implement `GrantVerifier` and wrap it with `withReplayProtection(verifier, { allowWithoutGrant, jtiStore })`.
+- **Backstage AI Chat adapter**: install `@temporal-code-agent/grant-backstage` and set `ASYNC_TASK_GRANT_SECRET` (at least 32 characters; optional `ASYNC_TASK_GRANT_AUDIENCE`).
+- **Without Backstage**: `@temporal-code-agent/core` and `@temporal-code-agent/sandbox-sts` run without `@kwkevinchan/backstage-plugin-ai-chat-common`. Set `ALLOW_UNVERIFIED_RUNS=true` only when starting workflows directly on a trusted network.
+
+## Git Host Configuration
+
+Set `GIT_HOST` on the orchestrator (`github`, `gitlab`, or unset for SSH fallback) along with `GIT_ALLOWED_REPOS`:
+
+- **GitHub App (`GIT_HOST=github`)**: `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY_FILE`, optional `GITHUB_API_URL`.
+- **GitLab Token (`GIT_HOST=gitlab`)**: `GITLAB_TOKEN_FILE`, optional `GITLAB_BASE_URL`. Mark CI/CD secret variables as **Protected** so unprotected `code-agent/*` branches cannot access them.
+- **Blocked CI paths**: `.github/workflows/**`, `.gitlab-ci.yml`, and `.gitlab/**` are blocked by default before commit/push; append extra globs via `GIT_BLOCKED_PATHS`.
+- **Writable and readable lists**: `GIT_WRITABLE_REPOS` is unioned with `GIT_ALLOWED_REPOS`. That union is the writable list, and `GIT_ALLOWED_REPOS` stays an alias of it. `GIT_READABLE_REPOS` is unioned with the writable list to form the readable list. When the two new variables are unset, both lists are exactly `GIT_ALLOWED_REPOS`, whether or not repository access is enabled. `sourceFor` and bundle creation use the readable list. With repository access on, a bundle the proxy already granted to a run is fetched even when that repository is not on the readable list; that is how a human approval becomes a checkout. `pushPatch` always requires the writable list: a repository that is only readable, or only granted to a run, is refused with `repo not writable` when it is readable and not writable, and with `repo not allowed` when it is not readable. A repository on neither list is still `repo not allowed` for `sourceFor` and for a push.
+
+## Orchestrator Store
+
+By default, run keys, run-level state (`orchestrator_runs`), consumed grant `jti` entries, repository grants, bundle downloads, and uploaded patches are stored in memory/local disk (`ORCHESTRATOR_STORE=memory`). For multi-replica or restart-safe deployments, set `ORCHESTRATOR_STORE=postgres` and `DATABASE_URL`.
