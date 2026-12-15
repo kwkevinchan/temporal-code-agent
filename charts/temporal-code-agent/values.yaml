@@ -141,7 +141,7 @@ mcp:
 
 # Master switch for token exchange. Off by default: no env is rendered, and an
 # upstream with auth type token-exchange fails rendering. With it on, a single
-# exchange is served. twoStageExchange is still only parsed.
+# exchange and twoStageExchange (Backstage user token) are served.
 # The encryption key must be the same key the chat service uses to seal the
 # user ticket. It comes from a Secret. The chart does not render a key or a
 # token endpoint unless the values below are set.

@@ -87,18 +87,42 @@ test('static tokens are required at startup; token-exchange needs the master swi
   assert.throws(() => parseMcpGatewayConfig({ upstreams: [docs] }, { TOKEN_EXCHANGE_ENABLED: 'yes' }), /must be "true" or "false"/);
   assert.equal(tokenExchangeEnabled({}), false);
   assert.equal(tokenExchangeEnabled({ TOKEN_EXCHANGE_ENABLED: 'true' }), true);
-  // On: a single exchange is served. twoStageExchange still warns and is not served.
+  // On: both single-stage and two-stage token exchange are served without warnings.
   const on = { TOKEN_EXCHANGE_ENABLED: 'true' };
   const withExchange = parseMcpGatewayConfig({ upstreams: [docs, exchange] }, on);
   assert.deepEqual(withExchange.warnings, []);
   assert.deepEqual(servableUpstreams(withExchange.config, ['docs', 'people']), ['docs', 'people']);
   const staged = {
     ...exchange,
-    auth: { type: 'token-exchange' as const, audience: 'people-api', twoStageExchange: true },
+    auth: {
+      type: 'token-exchange' as const,
+      audience: 'people-api',
+      twoStageExchange: true,
+      backstageAuthUrl: 'http://backstage.example.com/api/auth/keycloak-bearer/refresh',
+    },
   };
   const withStage = parseMcpGatewayConfig({ upstreams: [docs, staged] }, on);
-  assert.match(withStage.warnings[0], /people.*twoStageExchange, which is not supported yet/);
-  assert.deepEqual(servableUpstreams(withStage.config, ['docs', 'people']), ['docs']);
+  assert.deepEqual(withStage.warnings, []);
+  assert.deepEqual(servableUpstreams(withStage.config, ['docs', 'people']), ['docs', 'people']);
+  assert.throws(
+    () =>
+      parseMcpGatewayConfig(
+        {
+          upstreams: [
+            {
+              ...exchange,
+              auth: {
+                type: 'token-exchange',
+                audience: 'people-api',
+                backstageAuthUrl: 'http://backstage.example.com/api/auth/keycloak-bearer/refresh',
+              },
+            },
+          ],
+        },
+        on,
+      ),
+    /backstageAuthUrl requires twoStageExchange: true/,
+  );
   assert.throws(
     () => parseMcpGatewayConfig({ upstreams: [{ ...exchange, auth: { type: 'token-exchange' } }] }, on),
     /audience is required/,

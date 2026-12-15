@@ -104,6 +104,8 @@ type ExchangeTarget = {
   name: string;
   audience: string;
   scope?: string;
+  twoStageExchange?: boolean;
+  backstageAuthUrl?: string;
 };
 
 /**
@@ -197,12 +199,49 @@ export class TokenExchangeService {
       return { ok: false, message: user.reason === 'reauth' ? REAUTH_MESSAGE : NO_USER_AUTH_MESSAGE(target.name) };
     }
     try {
+      if (target.twoStageExchange) {
+        if (!target.backstageAuthUrl) {
+          return { ok: false, message: `Upstream "${target.name}" two-stage exchange is missing backstageAuthUrl.` };
+        }
+        const bs = await this.exchangeBackstageToken(user.accessToken, target.backstageAuthUrl);
+        this.remember(runId, target.name, bs.token, bs.expiresAt);
+        return { ok: true, headers: { Authorization: `Bearer ${bs.token}` } };
+      }
       const exchanged = await this.exchangeGrant(user.accessToken, target);
       this.remember(runId, target.name, exchanged.accessToken, exchanged.expiresAt);
       return { ok: true, headers: { Authorization: `Bearer ${exchanged.accessToken}` } };
     } catch {
       return { ok: false, message: `Upstream "${target.name}" token exchange failed.` };
     }
+  }
+
+  private async exchangeBackstageToken(
+    keycloakToken: string,
+    refreshUrl: string,
+  ): Promise<{ token: string; expiresAt?: number }> {
+    const res = await this.fetchImpl(refreshUrl, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${keycloakToken}` },
+      signal: AbortSignal.timeout(TOKEN_REQUEST_TIMEOUT_MS),
+    });
+    if (!res.ok) {
+      throw new Error(`Backstage token exchange failed (${res.status})`);
+    }
+    const body = (await res.json()) as {
+      backstageIdentity?: { token?: unknown; expiresInSeconds?: unknown };
+    };
+    const token = body?.backstageIdentity?.token;
+    if (typeof token !== 'string' || !token.trim()) {
+      throw new Error('Backstage token exchange response missing backstageIdentity.token');
+    }
+    const jwtExp = readJwtExp(token);
+    const expiresInSeconds = body?.backstageIdentity?.expiresInSeconds;
+    const expiresAt =
+      jwtExp ??
+      (typeof expiresInSeconds === 'number' && Number.isFinite(expiresInSeconds) && expiresInSeconds > 0
+        ? Math.floor(this.now() / 1000) + Math.floor(expiresInSeconds)
+        : undefined);
+    return { token, expiresAt };
   }
 
   private openStored(record: RunRecord | undefined): { header: TicketHeader; payload: TicketPayload } | undefined {

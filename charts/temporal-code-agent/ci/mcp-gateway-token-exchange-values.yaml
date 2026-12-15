@@ -1,5 +1,5 @@
 # MCP gateway on: one static upstream, one unauthenticated upstream, and one
-# token-exchange upstream. twoStageExchange is parsed only and is not served.
+# token-exchange upstream (including twoStageExchange for Backstage).
 # Not a production default: mcp.enabled stays false in values.yaml.
 temporal:
   address: temporal-frontend.temporal:7233

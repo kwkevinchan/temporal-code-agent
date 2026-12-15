@@ -62,7 +62,11 @@ export class McpGateway {
     this.providers = new Map(
       options.config.upstreams.map(upstream => [
         upstream.name,
-        createAuthProvider(upstream.auth, env, { exchange, upstreamName: upstream.name }),
+        createAuthProvider(upstream.auth, env, {
+          exchange,
+          upstreamName: upstream.name,
+          upstreamUrl: upstream.url,
+        }),
       ]),
     );
     this.maxRequestBytes = options.maxRequestBytes ?? DEFAULT_MAX_MCP_REQUEST_BYTES;
@@ -542,7 +546,7 @@ export class McpGateway {
 
 function buildExchange(options: McpGatewayOptions, env: NodeJS.ProcessEnv): TokenExchangeService | undefined {
   const needsExchange = options.config.upstreams.some(
-    upstream => upstream.auth.type === 'token-exchange' && upstream.auth.twoStageExchange !== true,
+    upstream => upstream.auth.type === 'token-exchange',
   );
   if (!needsExchange) return undefined;
   const config = loadTokenExchangeConfig(env);

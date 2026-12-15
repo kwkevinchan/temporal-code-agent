@@ -2,61 +2,104 @@
 
 This is a sample, not a default. The orchestrator does not ship an upstream. Nothing here is rendered by the Helm chart unless you copy it into `mcp.config` and set `mcp.enabled`.
 
-The sandbox only receives a run key. It calls the orchestrator at `/mcp`. The orchestrator calls the upstream with whatever `auth` you configure (`static`, `none`, or a single `token-exchange`). A second exchange is not served.
-
-> **Identity caveat.** Backstage's `externalAccess` (jwks) treats a token exchanged from Keycloak as an external service principal, not as a user. Backstage cannot filter these results per user (whether the upstream uses a static token or `token-exchange`): every run sees what that service principal may see. How to handle this is still open. The gateway itself is not affected.
-
-A Backstage upstream that needs a Backstage user token sets `auth: { type: token-exchange, audience: ..., twoStageExchange: true }`. `twoStageExchange` is parsed and validated, and calls to that upstream return an error: the second exchange is not implemented. Token exchange is off by default (`TOKEN_EXCHANGE_ENABLED`). A single exchange (no `twoStageExchange`) is served when the switch is on. See the README.
+The sandbox only receives a run key. It calls the orchestrator at `/mcp`. The orchestrator calls the upstream with whatever `auth` you configure (`static`, `none`, `token-exchange`, or `token-exchange` with `twoStageExchange: true`).
 
 `writeApproval` defaults to `"off"`. Write tools of that upstream are then hidden and are not forwarded. Set `"per-call"` to list them. Each call is recorded and waits for a person; one approval runs that call once. Quote the value in YAML (`"off"` or `"per-call"`). See the README.
 
-## App config
+## Backstage Knowledge Upstream (`token-exchange` + `twoStageExchange: true`)
 
-Expose two built-in actions on a server named `code-agent`. The ids below are the tool names the upstream lists.
+Knowledge tools (`knowledge.search`, `knowledge.get_doc_outline`, `knowledge.read_section`) enforce per-user Backstage Catalog entity read permissions. Because Backstage's `externalAccess` treats external JWTs as a service principal, calling Backstage as the initiating user requires **two-stage token exchange**:
+
+1. Install `@kwkevinchan/backstage-plugin-ai-chat-backend-module-knowledge` and `@kwkevinchan/backstage-plugin-auth-backend-module-keycloak-bearer-provider` in Backstage.
+2. Configure `auth.providers.keycloak-bearer` in Backstage with `audience` set **strictly** to the dedicated orchestrator client id, and restrict `/api/auth/keycloak-bearer/refresh` via Kubernetes `NetworkPolicy` or ingress rules so only the orchestrator can reach it.
+3. Enable `TOKEN_EXCHANGE_ENABLED=true` (Helm: `tokenExchange.enabled: true`) on the orchestrator and `aiChat.tokenExchange.enabled: true` on `ai-chat`.
+4. **Do not use `static` auth for the knowledge upstream.** Always use `token-exchange` with `twoStageExchange: true`. Automatic runs without a user ticket receive a clear error without aborting the run.
+
+### Backstage app-config
 
 ```yaml
+auth:
+  providers:
+    keycloak-bearer:
+      issuer: https://keycloak.example.com/realms/my-realm
+      audience: orchestrator
+      signIn:
+        resolvers:
+          - resolver: emailMatchingUserEntityProfileEmail
+
 backend:
   actions:
     pluginSources:
-      - search
+      - ai-chat
       - catalog
   mcpActions:
     servers:
-      code-agent:
+      code-agent-knowledge:
         filter:
           include:
-            - id: search.query
-            - id: catalog.get-catalog-entity
+            - id: knowledge.search
+            - id: knowledge.get_doc_outline
+            - id: knowledge.read_section
 ```
 
-The streamable HTTP endpoint for that server is:
+### Orchestrator MCP config (two-stage `token-exchange`)
 
-```text
-http://backstage.example.com/api/mcp-actions/v1/code-agent
-```
-
-## Upstream document
-
-`catalog` is the name the sandbox sees. Tool names keep a dot; the gateway adds the prefix, so the sandbox lists `catalog__search.query` and `catalog__catalog.get-catalog-entity`.
-
-`MCP_TOKEN_CATALOG` is an env var on the orchestrator. In the chart, map it with `mcp.staticTokens` to an existing Secret. Do not put the token in this file.
+When `twoStageExchange: true` is set, the orchestrator sends the run's Keycloak user access token directly to `GET <origin>/api/auth/keycloak-bearer/refresh` (or an explicit `backstageAuthUrl`) to obtain a Backstage user identity token. The Backstage token is cached in memory per run until shortly before expiry, dropped when the run ends, and never logged.
 
 ```json
 {
   "access": {
-    "default": ["catalog"],
+    "default": ["knowledge"],
     "unverified": []
   },
   "upstreams": [
     {
-      "name": "catalog",
-      "url": "http://backstage.example.com/api/mcp-actions/v1/code-agent",
-      "tools": ["search.query", "catalog.get-catalog-entity"],
-      "auth": { "type": "static", "tokenEnv": "MCP_TOKEN_CATALOG" }
+      "name": "knowledge",
+      "url": "http://backstage.example.com/api/mcp-actions/v1/code-agent-knowledge",
+      "tools": [
+        "knowledge.search",
+        "knowledge.get_doc_outline",
+        "knowledge.read_section"
+      ],
+      "auth": {
+        "type": "token-exchange",
+        "audience": "orchestrator",
+        "twoStageExchange": true
+      }
     }
   ]
 }
 ```
+
+```yaml
+tokenExchange:
+  enabled: true
+
+mcp:
+  enabled: true
+  publicUrl: http://code-agent-orchestrator:8080/mcp
+  config:
+    access:
+      default: [knowledge]
+      unverified: []
+    upstreams:
+      - name: knowledge
+        url: http://backstage.example.com/api/mcp-actions/v1/code-agent-knowledge
+        tools:
+          - knowledge.search
+          - knowledge.get_doc_outline
+          - knowledge.read_section
+        auth:
+          type: token-exchange
+          audience: orchestrator
+          twoStageExchange: true
+          # Optional override; defaults to <upstream origin>/api/auth/keycloak-bearer/refresh
+          # backstageAuthUrl: http://backstage.example.com/api/auth/keycloak-bearer/refresh
+```
+
+## Non-user Catalog sample (`static` auth)
+
+For a read-only non-user upstream where per-user filtering is not needed (not for `knowledge.*`), `static` auth can be used:
 
 ```yaml
 mcp:
@@ -78,5 +121,3 @@ mcp:
           type: static
           tokenEnv: MCP_TOKEN_CATALOG
 ```
-
-Runs with a verified grant (ai-chat dispatch) may call `catalog`. Runs without one get no upstreams; a `static` or `none` upstream can be added to `access.unverified` if those runs should use it. `access.byAction` can narrow or widen the list for the grant action.
