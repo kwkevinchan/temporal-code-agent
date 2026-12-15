@@ -1623,7 +1623,7 @@ test('approving pending write calls runs another researcher round with the appro
           onWait: api => {
             question = api.pending();
           },
-          then: { type: 'answer', answer: 'Ship it', answeredBy: 'user:erin' },
+          then: { type: 'answer', answer: 'approve', answeredBy: 'user:erin' },
         },
       ],
     },
@@ -1639,8 +1639,8 @@ test('approving pending write calls runs another researcher round with the appro
   assert.match(question?.question ?? '', /docs__publish/);
   assert.match(question?.question ?? '', /docs__edit/);
   assert.match(question?.question ?? '', /"title":"notes"/);
-  assert.match(question?.question ?? '', /reject/);
-  assert.match(question?.question ?? '', /拒絕/);
+  assert.match(question?.question ?? '', /approve/);
+  assert.match(question?.question ?? '', /核准/);
   assert.equal(question?.reason, 'write_approval');
   assert.match(sandbox.executed[1].input.spec, /These calls were approved/);
   assert.match(sandbox.executed[1].input.spec, /same arguments/);
@@ -1661,7 +1661,7 @@ test('approving pending write calls runs another researcher round with the appro
   assert.ok(reissue < events.lastIndexOf('exec'));
 });
 
-test('a reply that starts with reject or 拒絕 continues with the reason', async () => {
+test('a reply that does not start with an approval word rejects, and the reply is the reason', async () => {
   const sandbox = new FakeSandboxProvider({
     execResult: (_handle, input, call) => ({
       summary: call === 1 ? 'asked' : 'continued',
@@ -1676,10 +1676,10 @@ test('a reply that starts with reject or 拒絕 continues with the reason', asyn
   assert.equal(result.summary, 'continued');
   assert.equal(result.reason, undefined);
   assert.equal(calls.writeDecisions[0].decision, 'reject');
-  assert.equal(calls.writeDecisions[0].reason, 'not now');
+  assert.equal(calls.writeDecisions[0].reason, 'REJECT not now');
   assert.equal(calls.writeDecisions[0].answeredBy, 'user:erin');
   assert.match(sandbox.executed[1].input.spec, /were not approved/);
-  assert.match(sandbox.executed[1].input.spec, /Reason: not now/);
+  assert.match(sandbox.executed[1].input.spec, /Reason: REJECT not now/);
 
   const zh = new FakeSandboxProvider({
     execResult: (_handle, input, call) => ({ summary: call === 1 ? 'asked' : 'continued', artifacts: [] }),
@@ -1690,9 +1690,31 @@ test('a reply that starts with reject or 拒絕 continues with the reason', asyn
   });
   await runCodeAgentWorkflow([researcherInput], zhRun.deps);
   assert.equal(zhRun.calls.writeDecisions[0].decision, 'reject');
-  assert.equal(zhRun.calls.writeDecisions[0].reason, '不可以');
+  assert.equal(zhRun.calls.writeDecisions[0].reason, '拒絕 不可以');
   assert.equal(zhRun.calls.writeDecisions[0].answeredBy, undefined);
-  assert.match(zh.executed[1].input.spec, /Reason: 不可以/);
+  assert.match(zh.executed[1].input.spec, /Reason: 拒絕 不可以/);
+});
+
+test('only an explicit approval word at the start approves write calls', async () => {
+  const run = async (answer: string) => {
+    const sandbox = new FakeSandboxProvider({
+      execResult: (_handle, _input, call) => ({ summary: call === 1 ? 'asked' : 'continued', artifacts: [] }),
+    });
+    const d = makeDeps(sandbox, {
+      wait: { writeApproval: true, actions: [{ type: 'answer', answer }] },
+      writeApprovals: [{ pending: [publishRequest] }],
+    });
+    await runCodeAgentWorkflow([researcherInput], d.deps);
+    return d.calls.writeDecisions[0];
+  };
+  for (const answer of ['approve', '  Approved.  ', 'YES please', 'ok', 'Ok, go ahead', '核准', '同意，可以']) {
+    assert.equal((await run(answer)).decision, 'approve', answer);
+  }
+  for (const answer of ['no', "please don't", 'okay', 'yesterday', 'Ship it', 'do not approve', '不核准']) {
+    const decided = await run(answer);
+    assert.equal(decided.decision, 'reject', answer);
+    assert.equal(decided.reason, answer.trim() || undefined, answer);
+  }
 });
 
 test('a write-approval timeout rejects the calls and the run continues', async () => {
@@ -1742,7 +1764,7 @@ test('the coder path runs another round after write approval, then verifies and 
     verifyResult: { passed: true, steps: [{ command: 'npm test', ok: true, exitCode: 0, output: 'ok' }] },
   });
   const { deps, calls } = makeDeps(sandbox, {
-    wait: { writeApproval: true, actions: [{ type: 'answer', answer: 'go' }] },
+    wait: { writeApproval: true, actions: [{ type: 'answer', answer: 'yes' }] },
     writeApprovals: [{ pending: [publishRequest] }],
   });
   const result = await runCodeAgentWorkflow([baseCoderInput], deps);

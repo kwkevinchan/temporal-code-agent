@@ -9,7 +9,9 @@ import {
   approvalRequestedMessage,
   argumentCapMessage,
   canonicalJson,
+  argumentsHash,
   MAX_PENDING_WRITE_APPROVALS,
+  MAX_SETTLED_WRITE_APPROVALS,
   MAX_WRITE_APPROVAL_ARG_CHARS,
   pendingCapMessage,
   readWriteApprovals,
@@ -565,11 +567,11 @@ test('a run only sees its access list, and write tools are refused', async () =>
       ['docs__search', 'notes__read'],
     );
     const publish = await post(stack.port, verified.key, rpc('tools/call', { name: 'docs__publish', arguments: {} }));
-    assert.match(toolText(publish), /requires human approval, not available yet/);
+    assert.match(toolText(publish), /does not allow write tools/);
     const edit = await post(stack.port, verified.key, rpc('tools/call', { name: 'docs__edit', arguments: {} }));
-    assert.match(toolText(edit), /requires human approval, not available yet/);
+    assert.match(toolText(edit), /does not allow write tools/);
     const wipe = await post(stack.port, verified.key, rpc('tools/call', { name: 'docs__wipe', arguments: {} }));
-    assert.match(toolText(wipe), /requires human approval, not available yet/);
+    assert.match(toolText(wipe), /does not allow write tools/);
     assert.equal(callsOf(docs.hits, 'tools/call').length, 0);
     const blocked = (await stack.stores.mcpCalls.listByRun('run-verified')).filter(row => row.outcome === 'blocked');
     assert.deepEqual(
@@ -1125,7 +1127,7 @@ async function assertPerCallWriteApprovals(stores: OrchestratorStores, prefix: s
     assert.equal((await approvalsOf(stores, runId)).filter(item => item.status === 'pending').length, 2);
 
     const hidden = await post(stack.port, key, rpc('tools/call', { name: 'notes__drop', arguments: {} }));
-    assert.match(toolText(hidden), /requires human approval, not available yet/);
+    assert.match(toolText(hidden), /does not allow write tools/);
     assert.equal(callsOf(notes.hits, 'tools/call').length, 0);
 
     const read = await post(stack.port, key, rpc('tools/call', { name: 'docs__search', arguments: { q: 'ok' } }));
@@ -1233,6 +1235,133 @@ test(
     }
   },
 );
+
+async function approveMatching(stores: OrchestratorStores, runId: string, match: (item: WriteApprovalRecord) => boolean) {
+  await markApproval(stores, runId, item => item.status === 'pending' && match(item), 'approved');
+}
+
+async function assertRedactedSpanNeedsOwnApproval(stores: OrchestratorStores, prefix: string) {
+  const docs = await startUpstream({
+    tools: [{ name: 'publish', inputSchema: { type: 'object' } }],
+  });
+  const stack = await startStack({
+    stores,
+    access: { default: ['docs'], unverified: [] },
+    upstreams: [up('docs', docs.url, ['search'], { writeTools: ['publish'], writeApproval: 'per-call' })],
+  });
+  const runId = prefix + '-span';
+  try {
+    const key = (await issue(stack.acts, runId, true, 'alice')).key;
+    const skeleton = { entityRef: 'component:default/skeleton-service' };
+    const sky = { entityRef: 'component:default/sky-payments-prod' };
+    const first = await post(stack.port, key, rpc('tools/call', { name: 'docs__publish', arguments: skeleton }));
+    assert.equal(toolText(first), approvalRequestedMessage('docs__publish'));
+    const stored = await approvalsOf(stores, runId);
+    assert.equal(stored.length, 1);
+    assert.equal(stored[0].argsHash, argumentsHash(skeleton));
+    assert.notEqual(argumentsHash(skeleton), argumentsHash(sky));
+    assert.deepEqual(stored[0].arguments, { entityRef: 'component:default/[redacted]' });
+
+    await approveMatching(stores, runId, item => item.argsHash === argumentsHash(skeleton));
+    const other = await post(stack.port, key, rpc('tools/call', { name: 'docs__publish', arguments: sky }));
+    assert.equal(toolText(other), approvalRequestedMessage('docs__publish'));
+    assert.equal(callsOf(docs.hits, 'tools/call', 'publish').length, 0, 'a different redacted span needs its own approval');
+    const after = await approvalsOf(stores, runId);
+    assert.equal(after.filter(item => item.status === 'approved').length, 1);
+    assert.equal(after.some(item => item.status === 'pending' && item.argsHash === argumentsHash(sky)), true);
+
+    const same = await post(stack.port, key, rpc('tools/call', { name: 'docs__publish', arguments: { entityRef: 'component:default/skeleton-service' } }));
+    assert.equal(same.json?.result?.isError, false);
+    assert.equal(callsOf(docs.hits, 'tools/call', 'publish').length, 1);
+  } finally {
+    await stack.close();
+    await docs.close();
+  }
+}
+
+test('approvals match the original arguments, not the redacted form (memory)', async () => {
+  const stores = createMemoryOrchestratorStores();
+  try {
+    await assertRedactedSpanNeedsOwnApproval(stores, 'mem-span');
+  } finally {
+    await stores.close();
+  }
+});
+
+test(
+  'approvals match the original arguments, not the redacted form (Postgres)',
+  { skip: !DATABASE_URL && process.env.REQUIRE_POSTGRES_TESTS !== 'true' },
+  async () => {
+    assert.ok(DATABASE_URL, 'DATABASE_URL must be set when REQUIRE_POSTGRES_TESTS=true');
+    const stores = await createPostgresOrchestratorStores({ databaseUrl: DATABASE_URL, sweepIntervalMs: 0 });
+    try {
+      await assertRedactedSpanNeedsOwnApproval(stores, 'pg-span-' + Date.now());
+    } finally {
+      await stores.close();
+    }
+  },
+);
+
+test('a call refused by the call limit keeps its approval', async () => {
+  const stores = createMemoryOrchestratorStores();
+  const docs = await startUpstream({ tools: [{ name: 'search' }, { name: 'publish' }] });
+  const stack = await startStack({
+    stores,
+    access: { default: ['docs'], unverified: [] },
+    upstreams: [
+      up('docs', docs.url, ['search'], { writeTools: ['publish'], writeApproval: 'per-call', limits: { maxCallsPerRun: 1 } }),
+    ],
+  });
+  try {
+    const runId = 'limit-keeps-approval';
+    const key = (await issue(stack.acts, runId, true, 'alice')).key;
+    const read = await post(stack.port, key, rpc('tools/call', { name: 'docs__search', arguments: {} }));
+    assert.equal(read.json?.result?.isError, false);
+    const args = { title: 'notes' };
+    await post(stack.port, key, rpc('tools/call', { name: 'docs__publish', arguments: args }));
+    await approveMatching(stores, runId, item => item.tool === 'publish');
+    const limited = await post(stack.port, key, rpc('tools/call', { name: 'docs__publish', arguments: args }));
+    assert.match(toolText(limited), /Call limit of 1 per run reached/);
+    assert.equal(callsOf(docs.hits, 'tools/call', 'publish').length, 0);
+    assert.equal((await approvalsOf(stores, runId)).find(item => item.tool === 'publish')?.status, 'approved');
+  } finally {
+    await stack.close();
+    await docs.close();
+    await stores.close();
+  }
+});
+
+test('extra.writeApprovals keeps only the last settled entries', async () => {
+  const stores = createMemoryOrchestratorStores();
+  const docs = await startUpstream({ tools: [{ name: 'publish' }] });
+  const stack = await startStack({
+    stores,
+    access: { default: ['docs'], unverified: [] },
+    upstreams: [up('docs', docs.url, ['search'], { writeTools: ['publish'], writeApproval: 'per-call' })],
+  });
+  try {
+    const runId = 'settled-prune';
+    const key = (await issue(stack.acts, runId, true, 'alice')).key;
+    const total = MAX_SETTLED_WRITE_APPROVALS + 3;
+    for (let i = 0; i < total; i++) {
+      await post(stack.port, key, rpc('tools/call', { name: 'docs__publish', arguments: { n: i } }));
+      await approveMatching(stores, runId, item => canonicalJson(item.arguments) === canonicalJson({ n: i }));
+      const done = await post(stack.port, key, rpc('tools/call', { name: 'docs__publish', arguments: { n: i } }));
+      assert.equal(done.json?.result?.isError, false, 'forward ' + i);
+    }
+    await post(stack.port, key, rpc('tools/call', { name: 'docs__publish', arguments: { n: 'pending' } }));
+    const list = await approvalsOf(stores, runId);
+    const used = list.filter(item => item.status === 'used');
+    assert.equal(used.length, MAX_SETTLED_WRITE_APPROVALS);
+    assert.equal(used.some(item => canonicalJson(item.arguments) === canonicalJson({ n: 0 })), false);
+    assert.equal(used.some(item => canonicalJson(item.arguments) === canonicalJson({ n: total - 1 })), true);
+    assert.equal(list.filter(item => item.status === 'pending').length, 1);
+  } finally {
+    await stack.close();
+    await docs.close();
+    await stores.close();
+  }
+});
 
 function jwtExp(exp: number): string {
   const header = Buffer.from(JSON.stringify({ alg: 'none', typ: 'JWT' })).toString('base64url');

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { RunStore } from '../store/types';
 import { redactText } from './redact';
 
@@ -7,6 +8,9 @@ export const MAX_PENDING_WRITE_APPROVALS = 16;
 /** Redacted canonical arguments above this size are refused, not truncated. */
 export const MAX_WRITE_APPROVAL_ARG_CHARS = 4_000;
 
+/** Used and rejected entries kept per run. Pending and approved entries are always kept. */
+export const MAX_SETTLED_WRITE_APPROVALS = 20;
+
 export type WriteApprovalStatus = 'pending' | 'approved' | 'rejected' | 'used';
 
 export type WriteApprovalRecord = {
@@ -14,7 +18,10 @@ export type WriteApprovalRecord = {
   upstream: string;
   tool: string;
   /** Redacted the same way call-log params are. Never a plaintext token. */
+  /** Redacted. For display only; matching uses argsHash. */
   arguments: unknown;
+  /** SHA-256 hex of the canonical JSON of the original arguments. */
+  argsHash: string;
   requestedAt: string;
   status: WriteApprovalStatus;
   answeredBy?: string;
@@ -28,6 +35,28 @@ export type WriteApprovalView = {
   arguments: unknown;
   requestedAt: string;
 };
+
+/** Hash used to match a later call with the approval. Computed on the original arguments. */
+export function argumentsHash(value: unknown): string {
+  return createHash('sha256').update(canonicalJson(value ?? {})).digest('hex');
+}
+
+/** Drop the oldest used or rejected entries beyond the cap. Order is kept. */
+export function pruneSettledWriteApprovals(
+  records: readonly WriteApprovalRecord[],
+  max = MAX_SETTLED_WRITE_APPROVALS,
+): WriteApprovalRecord[] {
+  const settled = records.filter(item => item.status === 'used' || item.status === 'rejected');
+  let drop = settled.length - max;
+  if (drop <= 0) return [...records];
+  return records.filter(item => {
+    if (drop > 0 && (item.status === 'used' || item.status === 'rejected')) {
+      drop -= 1;
+      return false;
+    }
+    return true;
+  });
+}
 
 export function approvalRequestedMessage(prefixedName: string): string {
   return `Approval requested for "${prefixedName}". End this round now; the call will run after a person approves it.`;
@@ -87,6 +116,7 @@ export function readWriteApprovals(extra: Record<string, unknown> | undefined): 
     const rec = item as Record<string, unknown>;
     if (typeof rec.id !== 'string' || typeof rec.upstream !== 'string' || typeof rec.tool !== 'string') continue;
     if (typeof rec.requestedAt !== 'string') continue;
+    if (typeof rec.argsHash !== 'string' || !rec.argsHash) continue;
     if (rec.status !== 'pending' && rec.status !== 'approved' && rec.status !== 'rejected' && rec.status !== 'used') {
       continue;
     }
@@ -95,6 +125,7 @@ export function readWriteApprovals(extra: Record<string, unknown> | undefined): 
       upstream: rec.upstream,
       tool: rec.tool,
       arguments: rec.arguments === undefined ? {} : rec.arguments,
+      argsHash: rec.argsHash,
       requestedAt: rec.requestedAt,
       status: rec.status,
       ...(typeof rec.answeredBy === 'string' && rec.answeredBy.trim() ? { answeredBy: rec.answeredBy } : {}),
@@ -137,6 +168,7 @@ export function applyWriteDecision(
         upstream: record.upstream,
         tool: record.tool,
         arguments: record.arguments,
+        argsHash: record.argsHash,
         requestedAt: record.requestedAt,
         status: 'approved' as const,
         ...(answeredBy ? { answeredBy } : {}),
@@ -148,21 +180,104 @@ export function applyWriteDecision(
       upstream: record.upstream,
       tool: record.tool,
       arguments: record.arguments,
+      argsHash: record.argsHash,
       requestedAt: record.requestedAt,
       status: 'rejected' as const,
       ...(answeredBy ? { answeredBy } : {}),
       ...(reason ? { reason } : {}),
     };
   });
-  return { records: next, updated };
+  return { records: pruneSettledWriteApprovals(next), updated };
 }
 
 export type RecordWriteResult =
+  | { kind: 'approved' }
   | { kind: 'forward' }
   | { kind: 'pending' }
   | { kind: 'capped' }
   | { kind: 'too_large' }
   | { kind: 'missing' };
+
+type WriteCallInput = {
+  runId: string;
+  upstream: string;
+  tool: string;
+  arguments: unknown;
+  secrets: readonly string[];
+  now: number;
+  id: string;
+};
+
+function sameCall(input: { upstream: string; tool: string }, hash: string) {
+  return (item: WriteApprovalRecord) =>
+    item.upstream === input.upstream && item.tool === input.tool && item.argsHash === hash;
+}
+
+/**
+ * Under the run lock: report an unused identical approval without consuming
+ * it, or record a pending request. A pending duplicate is not stored again.
+ * The caller reserves budget, then consumes the approval with
+ * {@link consumeWriteApproval}.
+ */
+export async function findOrRecordWriteApproval(
+  runs: RunStore,
+  input: WriteCallInput,
+): Promise<RecordWriteResult> {
+  const redacted = redactArguments(input.arguments, input.secrets);
+  if (!redacted.ok) return { kind: 'too_large' };
+  const hash = argumentsHash(input.arguments);
+  return runs.lockRun<RecordWriteResult>(input.runId, async record => {
+    if (!record) return { result: { kind: 'missing' } };
+    const list = readWriteApprovals(record.extra);
+    const same = sameCall(input, hash);
+    if (list.some(item => item.status === 'approved' && same(item))) {
+      return { result: { kind: 'approved' as const } };
+    }
+    if (list.some(item => item.status === 'pending' && same(item))) {
+      return { result: { kind: 'pending' as const } };
+    }
+    if (list.filter(item => item.status === 'pending').length >= MAX_PENDING_WRITE_APPROVALS) {
+      return { result: { kind: 'capped' as const } };
+    }
+    const requestedAt = new Date(input.now).toISOString();
+    list.push({
+      id: input.id,
+      upstream: input.upstream,
+      tool: input.tool,
+      arguments: redacted.arguments,
+      argsHash: hash,
+      requestedAt,
+      status: 'pending',
+    });
+    return {
+      result: { kind: 'pending' as const },
+      update: { extra: { ...record.extra, writeApprovals: pruneSettledWriteApprovals(list) } },
+    };
+  });
+}
+
+/**
+ * Under the run lock: consume one unused identical approval. Returns false
+ * when none is left, for example because a concurrent call used it.
+ */
+export async function consumeWriteApproval(
+  runs: RunStore,
+  input: { runId: string; upstream: string; tool: string; arguments: unknown },
+): Promise<boolean> {
+  const hash = argumentsHash(input.arguments);
+  return runs.lockRun<boolean>(input.runId, async record => {
+    if (!record) return { result: false };
+    const list = readWriteApprovals(record.extra);
+    const same = sameCall(input, hash);
+    const approved = list.find(item => item.status === 'approved' && same(item));
+    if (!approved) return { result: false };
+    const next = list.map(item => (item === approved ? { ...item, status: 'used' as const } : item));
+    return {
+      result: true,
+      update: { extra: { ...record.extra, writeApprovals: pruneSettledWriteApprovals(next) } },
+    };
+  });
+}
 
 /**
  * Under the run lock: consume one unused identical approval, or record a
@@ -185,14 +300,13 @@ export async function recordOrConsumeWriteApproval(
   return runs.lockRun<RecordWriteResult>(input.runId, async record => {
     if (!record) return { result: { kind: 'missing' } };
     const list = readWriteApprovals(record.extra);
-    const same = (item: WriteApprovalRecord) =>
-      item.upstream === input.upstream && item.tool === input.tool && canonicalJson(item.arguments) === redacted.key;
+    const same = sameCall(input, argumentsHash(input.arguments));
     const approved = list.find(item => item.status === 'approved' && same(item));
     if (approved) {
       const next = list.map(item => (item === approved ? { ...item, status: 'used' as const } : item));
       return {
         result: { kind: 'forward' as const },
-        update: { extra: { ...record.extra, writeApprovals: next } },
+        update: { extra: { ...record.extra, writeApprovals: pruneSettledWriteApprovals(next) } },
       };
     }
     if (list.some(item => item.status === 'pending' && same(item))) {
@@ -207,12 +321,13 @@ export async function recordOrConsumeWriteApproval(
       upstream: input.upstream,
       tool: input.tool,
       arguments: redacted.arguments,
+      argsHash: argumentsHash(input.arguments),
       requestedAt,
       status: 'pending',
     });
     return {
       result: { kind: 'pending' as const },
-      update: { extra: { ...record.extra, writeApprovals: list } },
+      update: { extra: { ...record.extra, writeApprovals: pruneSettledWriteApprovals(list) } },
     };
   });
 }

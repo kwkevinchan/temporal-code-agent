@@ -14,7 +14,8 @@ import {
   approvalRequestedMessage,
   argumentCapMessage,
   pendingCapMessage,
-  recordOrConsumeWriteApproval,
+  consumeWriteApproval,
+  findOrRecordWriteApproval,
 } from './writeApproval';
 import { renderToolContent, UNTRUSTED_NOTICE } from './wrap';
 
@@ -250,6 +251,7 @@ export class McpGateway {
     }
 
     let approvedWrite = false;
+    let approvedCall: { upstream: string; tool: string; arguments: unknown } | undefined;
     let sharedClient: McpUpstreamClient | undefined;
     let prefetched: UpstreamTool[] | undefined;
     let prefetchError: unknown;
@@ -275,8 +277,11 @@ export class McpGateway {
           secrets,
           started,
         });
-        if (gate !== 'forward') return gate;
-        approvedWrite = true;
+        if (gate === 'approved') {
+          approvedCall = { upstream: upstream.name, tool: split.tool, arguments: args };
+        } else if (gate !== 'forward') {
+          return gate;
+        }
       }
     }
 
@@ -288,11 +293,24 @@ export class McpGateway {
       runMaxBytes: this.options.config.limits.maxRunBytes,
     });
     if (!reserved.ok) {
+      // The approval was not consumed yet, so a call over the limit keeps it.
       const message =
         reserved.reason === 'calls'
           ? `Call limit of ${reserved.scope === 'run' ? this.options.config.limits.maxCallsPerRun : upstream.limits.maxCallsPerRun} per run reached.`
           : `Byte limit of ${reserved.scope === 'run' ? this.options.config.limits.maxRunBytes : upstream.limits.maxRunBytes} per run reached.`;
       return toolError(message);
+    }
+
+    if (approvedCall) {
+      const runs = this.options.runStore;
+      const consumed = runs ? await consumeWriteApproval(runs, { ...approvedCall, runId: base.runId }) : false;
+      if (!consumed) {
+        // Another call used the approval first. Release the reservation and ask again.
+        await this.finish(reserved.id, 'blocked', 0, 0, started);
+        const again = await this.gateWrite({ upstream, tool: split.tool, name, args, base, secrets, started });
+        return again === 'approved' || again === 'forward' ? toolError(approvalRequestedMessage(name)) : again;
+      }
+      approvedWrite = true;
     }
 
     const client = sharedClient ?? this.client(upstream, auth.headers);
@@ -305,7 +323,7 @@ export class McpGateway {
       }
       if (classifyTool(meta.name, meta.annotations, upstream.writeTools, approvedWrite) === 'blocked') {
         await this.finish(reserved.id, 'blocked', 0, 0, started);
-        return toolError(`Tool "${name}" requires human approval, not available yet.`);
+        return toolError(writeOffMessage(name));
       }
       const result = await client.callTool(split.tool, args);
       const rendered = renderToolContent(prefixToolName(upstream.name, split.tool), result.content, text =>
@@ -362,7 +380,7 @@ export class McpGateway {
     base: { runId: string; initiator: string | null; upstream: string | null; tool: string; params: unknown };
     secrets: string[];
     started: number;
-  }): Promise<'forward' | ReturnType<typeof toolError>> {
+  }): Promise<'approved' | 'forward' | ReturnType<typeof toolError>> {
     const runs = this.options.runStore;
     if (!runs) {
       return this.blocked(
@@ -372,7 +390,7 @@ export class McpGateway {
         'Write approval cannot be recorded because the run store is not configured.',
       );
     }
-    const outcome = await recordOrConsumeWriteApproval(runs, {
+    const outcome = await findOrRecordWriteApproval(runs, {
       runId: input.base.runId,
       upstream: input.upstream.name,
       tool: input.tool,
@@ -381,6 +399,7 @@ export class McpGateway {
       now: this.options.now?.() ?? Date.now(),
       id: randomUUID(),
     });
+    if (outcome.kind === 'approved') return 'approved';
     if (outcome.kind === 'forward') return 'forward';
     const message =
       outcome.kind === 'capped'
@@ -397,7 +416,7 @@ export class McpGateway {
     base: { runId: string; initiator: string | null; upstream: string | null; tool: string; params: unknown },
     name: string,
     started: number,
-    message = `Tool "${name}" requires human approval, not available yet.`,
+    message = writeOffMessage(name),
   ) {
     await this.options.calls.append({
       ...base,
@@ -500,6 +519,10 @@ function elapsed(started: number): number {
 
 function throwPrefetch(error: unknown): never {
   throw error;
+}
+
+function writeOffMessage(name: string): string {
+  return `Tool "${name}" is a write tool, and this upstream does not allow write tools.`;
 }
 
 function toolError(text: string) {

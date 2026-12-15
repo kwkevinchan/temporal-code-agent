@@ -211,25 +211,35 @@ function formatWriteQuestion(pending: readonly WriteCallView[]): string {
     'These write calls need approval before they run:',
     ...writeCallLines(pending),
     '',
-    'Reply to approve all of them. To reject them and continue the run, start the reply with "reject" or "拒絕"; the rest of the reply is the reason.',
-    'The approval drawer reject button sends stop, which ends the run. A rejection of these calls is a reply that starts with reject.',
+    'To approve all of them, start the reply with "approve", "approved", "yes", or "ok", or with 「核准」 or 「同意」.',
+    'Any other reply rejects them and continues the run; the reply is the reason.',
+    'The approval drawer reject button sends stop, which ends the run.',
   ].join('\n');
 }
 
 /**
- * A reply approves every pending call unless the trimmed text starts with
- * `reject` (any case) or `拒絕`. The rest of the text is the reason.
+ * Approval words. An English word must stand alone or be followed by
+ * whitespace or punctuation, so "okay" or "yesterday" do not approve.
+ */
+const WRITE_APPROVAL_WORDS = ['approve', 'approved', 'yes', 'ok'] as const;
+const WRITE_APPROVAL_WORDS_ZH = ['核准', '同意'] as const;
+
+/**
+ * A reply approves every pending call only when the trimmed text starts with
+ * an approval word. Everything else rejects them, and the trimmed reply is
+ * the reason.
  */
 function writeReplyDecision(answer: string): { decision: 'approve' } | { decision: 'reject'; reason: string } {
   const trimmed = answer.trim();
   const lower = trimmed.toLowerCase();
-  if (lower.startsWith('reject')) {
-    return { decision: 'reject', reason: trimmed.slice('reject'.length).trim() };
-  }
-  if (trimmed.startsWith('拒絕')) {
-    return { decision: 'reject', reason: trimmed.slice('拒絕'.length).trim() };
-  }
-  return { decision: 'approve' };
+  const english = WRITE_APPROVAL_WORDS.some(word => {
+    if (!lower.startsWith(word)) return false;
+    const next = trimmed.slice(word.length);
+    return next === '' || /^[\s\p{P}]/u.test(next);
+  });
+  const chinese = WRITE_APPROVAL_WORDS_ZH.some(word => trimmed.startsWith(word));
+  if (english || chinese) return { decision: 'approve' };
+  return { decision: 'reject', reason: trimmed };
 }
 
 function appendWriteNote(
