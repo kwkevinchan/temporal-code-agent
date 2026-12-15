@@ -129,11 +129,15 @@ export function bundleDenial(record: RunRecord | undefined, repo: string, branch
 }
 
 export function addedRepoMessage(repo: string): string {
-  return `Added ${repo}. It will be available read-only under the reference directory at the start of the next round.`;
+  return `Added ${repo}. End this round now; it will be available read-only under the reference directory in the next round.`;
 }
 
 export function needsApprovalMessage(repo: string): string {
   return `Access to ${repo} needs approval. The request was recorded. End this round now.`;
+}
+
+export function unsupportedRunMessage(): string {
+  return 'Repository access is not supported for this run.';
 }
 
 export function alreadyAddedMessage(repo: string): string {
@@ -151,7 +155,7 @@ export function pendingRepoCapMessage(): string {
 export const REQUEST_REPO_ACCESS_TOOL = {
   name: REPO_ACCESS_TOOL,
   description:
-    'Request read-only access to another repository. Write access cannot be granted. A repository on the readable allowlist is added for the next round. Anything else is recorded for a person to approve; end the round after that request.',
+    'Request read-only access to another repository. Write access cannot be granted. A repository on the readable allowlist is added, and the next round can read it; end the round after that. Anything else is recorded for a person to approve; end the round after that request.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -178,6 +182,11 @@ export function truncateReason(raw: string, secrets: readonly string[]): string 
 
 function copyRepos(list: readonly GrantedRepo[] | undefined): GrantedRepo[] {
   return (list ?? []).map(item => ({ repo: item.repo, branch: item.branch }));
+}
+
+/** Repositories the tool added from the allowlist since the workflow last checked. */
+export function readAddedRepos(extra: Record<string, unknown> | undefined): GrantedRepo[] {
+  return readRepoList({ repos: extra?.reposAdded }) ?? [];
 }
 
 /** Add grants, updating the branch when the same repository is already listed. */
@@ -295,6 +304,13 @@ export async function requestRepoAccess(
     if (!record) {
       return { result: { text: 'This run has no run row.', isError: true, outcome: 'denied' as const } };
     }
+    // A run without a list was created before repository access applied to it.
+    // Writing a list now would drop its target repository.
+    if (!readRepoList(record.extra)) {
+      return {
+        result: { text: unsupportedRunMessage(), isError: true, outcome: 'denied' as const },
+      };
+    }
     const repoRows = readRepoAccessRecords(record.extra);
     const rejected = repoRows.find(item => item.repo === repo && item.status === 'rejected');
     if (rejected) {
@@ -324,7 +340,14 @@ export async function requestRepoAccess(
       });
       return {
         result: { text: addedRepoMessage(repo), isError: false, outcome: 'success' as const },
-        update: { extra: { ...record.extra, repos: [...copyRepos(list), { repo, branch }] } },
+        update: {
+          extra: {
+            ...record.extra,
+            repos: [...copyRepos(list), { repo, branch }],
+            // Read and cleared by the workflow after the round, which then runs one more round.
+            reposAdded: upsertGrantedRepos(readAddedRepos(record.extra), [{ repo, branch }]),
+          },
+        },
       };
     }
     const pending = repoRows.filter(item => item.status === 'pending');

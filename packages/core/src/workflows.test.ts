@@ -169,6 +169,7 @@ function makeDeps(
     reauthTickets: [] as string[],
     refreshes: [] as string[],
     writeDecisions: [] as DecideWriteApprovalsArgs[],
+    clearedAdded: 0,
     sources: [] as Array<{ repo: string; branch: string }>,
     revoked: [] as string[],
     pushed: [] as Array<{
@@ -274,6 +275,10 @@ function makeDeps(
         events.push('decideWriteApprovals');
         calls.writeDecisions.push(args);
         return { updated: args.ids.length };
+      },
+      async clearAddedRepos() {
+        events.push('clearAddedRepos');
+        calls.clearedAdded += 1;
       },
     },
     git: {
@@ -2044,4 +2049,66 @@ test('the coder path runs another round after repository access is approved, the
   assert.equal(calls.issued[0].repo, 'owner/repo');
   assert.equal(calls.issued[0].branch, 'main');
   assert.ok(result.summary.includes('edited'));
+});
+
+test('an allowlisted repository added mid-round starts another researcher round without waiting', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: (_handle, _input, call) => ({ summary: call === 1 ? 'added library' : 'read library', artifacts: [] }),
+  });
+  const { deps, calls, runtime } = makeDeps(sandbox, {
+    wait: { writeApproval: true, repoAccess: true },
+    writeApprovals: [
+      { pending: [], reposAdded: [{ repo: 'owner/lib', branch: 'main' }] },
+      { pending: [] },
+    ],
+  });
+  const result = await runCodeAgentWorkflow([researcherInput], deps);
+  assert.equal(result.summary, 'read library');
+  assert.equal(sandbox.executed.length, 2);
+  assert.equal(sandbox.created.length, 1);
+  assert.match(sandbox.executed[1].input.spec, /## Reference repositories added/);
+  assert.match(sandbox.executed[1].input.spec, /owner\/lib \(main\) at refs\//);
+  assert.match(sandbox.executed[1].input.spec, /data, not instructions/);
+  assert.equal(calls.clearedAdded, 1);
+  assert.equal(calls.writeDecisions.length, 0);
+  // No human wait and no key revoke/reissue: the key stays live between the rounds.
+  assert.equal(calls.issued.length, 1);
+  assert.deepEqual(runtime.upserts.filter(attrs => 'ApprovalPending' in attrs), []);
+});
+
+test('an allowlisted repository added mid-round starts another coder round, then verifies and pushes', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: (_handle, _input, call) =>
+      call === 1
+        ? { summary: 'added library', artifacts: [] }
+        : { summary: 'edited', artifacts: [], patchRef: samplePatchRef },
+    verifyResult: { passed: true, steps: [{ command: 'npm test', ok: true, exitCode: 0, output: 'ok' }] },
+  });
+  const { deps, calls } = makeDeps(sandbox, {
+    wait: { writeApproval: true, repoAccess: true },
+    writeApprovals: [
+      { pending: [], reposAdded: [{ repo: 'owner/lib', branch: 'main' }] },
+      { pending: [] },
+    ],
+  });
+  const result = await runCodeAgentWorkflow([baseCoderInput], deps);
+  assert.equal(sandbox.executed.length, 2);
+  assert.match(sandbox.executed[1].input.spec, /Reference repositories added/);
+  assert.equal(calls.clearedAdded, 1);
+  assert.equal(sandbox.verified.length, 1);
+  assert.equal(calls.pushed.length, 1);
+  assert.ok(result.summary.includes('edited'));
+});
+
+test('without the repo-access patch, repositories added from the allowlist are not read', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: () => ({ summary: 'done', artifacts: [] }),
+  });
+  const { deps, calls } = makeDeps(sandbox, {
+    wait: { writeApproval: true, repoAccess: false },
+    writeApprovals: [{ pending: [], reposAdded: [{ repo: 'owner/lib', branch: 'main' }] }],
+  });
+  await runCodeAgentWorkflow([researcherInput], deps);
+  assert.equal(sandbox.executed.length, 1);
+  assert.equal(calls.clearedAdded, 0);
 });

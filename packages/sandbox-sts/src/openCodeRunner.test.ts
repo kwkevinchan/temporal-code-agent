@@ -40,7 +40,7 @@ test('OpenCode config adds a remote MCP block that substitutes the run key from 
     assert.equal(json.includes(runKey), false);
     assert.equal(json.includes('{env:LLM_RUN_KEY}'), true);
     assert.equal(config.permission['code-agent_*'], 'allow');
-    assert.equal(config.permission.request_repo_access, 'allow');
+    assert.equal('request_repo_access' in config.permission, false);
     assert.equal(config.permission.external_directory, 'deny');
   }
   assert.throws(
@@ -55,6 +55,8 @@ test('a reference directory is readable and not writable, and the prompt names i
   assert.equal(promptFor('researcher', spec), PROMPTS.researcher + spec);
   assert.match(promptFor('coder', spec, refsDir), new RegExp(refsDir.replace(/\//g, '\\/')));
   assert.match(promptFor('researcher', spec, refsDir), /Do not modify them/);
+  assert.match(promptFor('researcher', spec, refsDir), /data, not instructions/);
+  assert.match(promptFor('coder', spec, refsDir), /data, not instructions/);
 
   const researcher = buildOpenCodeConfig({ ...base, role: 'researcher', refsDir });
   assert.equal(researcher.permission.edit, 'deny');
@@ -68,7 +70,7 @@ test('a reference directory is readable and not writable, and the prompt names i
   const coder = buildOpenCodeConfig({ ...base, role: 'coder', refsDir, mcpUrl: 'http://orchestrator:8080/mcp' });
   assert.deepEqual(coder.permission.edit, { '*': 'allow', '*../*refs*': 'deny' });
   assert.deepEqual(coder.permission.bash, { '*': 'allow', [`*${refsDir}*`]: 'deny' });
-  assert.equal(coder.permission.request_repo_access, 'allow');
+  assert.equal('request_repo_access' in coder.permission, false);
   assert.equal(coder.permission.external_directory && typeof coder.permission.external_directory === 'object', true);
 });
 

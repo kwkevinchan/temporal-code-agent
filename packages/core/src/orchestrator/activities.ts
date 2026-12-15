@@ -27,6 +27,7 @@ import { branchLinksFor, countAgentRevisions as countAgentCommits, pushPatch } f
 import {
   ensureRunRepoList,
   isReadable,
+  readAddedRepos,
   readRepoList,
   repoAccessEnabled,
   upsertGrantedRepos,
@@ -92,6 +93,11 @@ export type PendingWriteApprovals = {
   pending: WriteApprovalView[];
   /** Omitted when this round has no pending repository requests. */
   repoAccess?: RepoAccessView[];
+  /**
+   * Repositories the tool added from the allowlist during the round. Omitted
+   * when there are none. Present only when asked for.
+   */
+  reposAdded?: Array<{ repo: string; branch: string }>;
 };
 
 export type DecideWriteApprovalsArgs = {
@@ -383,12 +389,31 @@ export function orchestratorActivities(
      * Pending write-tool requests recorded by the gateway. Empty when the run
      * has none. Arguments are already redacted. No token is returned.
      */
-    async pendingWriteApprovals(args: { runId: string }): Promise<PendingWriteApprovals> {
+    async pendingWriteApprovals(args: {
+      runId: string;
+      /** Also report repositories added from the allowlist during the round. */
+      includeAddedRepos?: boolean;
+    }): Promise<PendingWriteApprovals> {
       const record = await runStore?.find(args.runId, { includeExpired: true });
       if (!record) return { pending: [] };
       const pending = pendingWriteViews(record.extra);
       const repoAccess = pendingRepoAccessViews(record.extra);
-      return repoAccess.length === 0 ? { pending } : { pending, repoAccess };
+      const added = args.includeAddedRepos === true ? readAddedRepos(record.extra) : [];
+      return {
+        pending,
+        ...(repoAccess.length === 0 ? {} : { repoAccess }),
+        ...(added.length === 0 ? {} : { reposAdded: added }),
+      };
+    },
+    /** Forget the allowlisted repositories reported for the round that just ended. */
+    async clearAddedRepos(args: { runId: string }): Promise<void> {
+      if (!runStore) return;
+      await runStore.lockRun(args.runId, async record => {
+        if (!record || record.extra.reposAdded === undefined) return { result: undefined };
+        const extra = { ...record.extra };
+        delete extra.reposAdded;
+        return { result: undefined, update: { extra } };
+      });
     },
     /**
      * Approve or reject the pending requests from this wait. Already-decided

@@ -16,6 +16,7 @@ import { LlmProxy } from './proxy';
 import {
   addedRepoMessage,
   alreadyAddedMessage,
+  unsupportedRunMessage,
   bundleDenial,
   isReadable,
   isWritable,
@@ -313,6 +314,7 @@ test('request_repo_access grants a readable repo, records the others, and approv
         maxTokens: 100,
         ttlMs: 60_000,
       });
+      await stores.runs.lockRun('run/tool', async record => ({ result: true, update: { extra: { ...(record?.extra ?? {}), repos: [] } } }));
       const readable = await requestRepoAccess(stores.runs, stores.repoGrants, {
         runId: 'run/tool',
         arguments: { repo: 'owner/lib', reason: 'need the helper' },
@@ -331,6 +333,7 @@ test('request_repo_access grants a readable repo, records the others, and approv
       assert.equal(again.text, alreadyAddedMessage('owner/lib'));
       const row = await stores.runs.find('run/tool');
       assert.deepEqual(row?.extra.repos, [{ repo: 'owner/lib', branch: 'main' }]);
+      assert.deepEqual(row?.extra.reposAdded, [{ repo: 'owner/lib', branch: 'main' }]);
       const grants = await stores.repoGrants.listRepoGrantsByRun('run/tool');
       assert.equal(grants.length, 1);
       assert.equal(grants[0].requester, 'agent');
@@ -416,6 +419,43 @@ test('request_repo_access grants a readable repo, records the others, and approv
   );
 });
 
+test('a run without a repository list cannot use request_repo_access and keeps no list', async () => {
+  await withEnv(
+    { GIT_ALLOWED_REPOS: 'owner/app', GIT_READABLE_REPOS: 'owner/lib', REPO_ACCESS_ENABLED: 'true', GIT_HOST: undefined },
+    async () => {
+      const stores = createMemoryOrchestratorStores();
+      try {
+        await stores.runs.register({
+          runId: 'run/legacy',
+          trigger: 'automatic',
+          initiator: null,
+          verified: false,
+          upstreams: [],
+          maxTokens: 10,
+          ttlMs: 60_000,
+        });
+        for (const repo of ['owner/lib', 'owner/other']) {
+          const result = await requestRepoAccess(stores.runs, stores.repoGrants, {
+            runId: 'run/legacy',
+            arguments: { repo },
+            secrets: [],
+            now: 0,
+          });
+          assert.equal(result.outcome, 'denied');
+          assert.equal(result.text, unsupportedRunMessage());
+        }
+        const row = await stores.runs.find('run/legacy');
+        assert.equal(row?.extra.repos, undefined);
+        assert.equal(row?.extra.reposAdded, undefined);
+        assert.equal(row?.extra.writeApprovals, undefined);
+        assert.equal((await stores.repoGrants.listRepoGrantsByRun('run/legacy')).length, 0);
+      } finally {
+        await stores.close();
+      }
+    },
+  );
+});
+
 test('a rejected repository is not requested again and cannot be downloaded', async () => {
   await withEnv(
     { GIT_ALLOWED_REPOS: 'owner/app', GIT_READABLE_REPOS: undefined, REPO_ACCESS_ENABLED: 'true', GIT_HOST: undefined },
@@ -442,6 +482,7 @@ test('a rejected repository is not requested again and cannot be downloaded', as
         maxTokens: 10,
         ttlMs: 60_000,
       });
+      await stores.runs.lockRun('run/no', async record => ({ result: true, update: { extra: { ...(record?.extra ?? {}), repos: [] } } }));
       await requestRepoAccess(stores.runs, stores.repoGrants, {
         runId: 'run/no',
         arguments: { repo: 'owner/secret' },
@@ -499,6 +540,7 @@ test('pending repository requests are capped and a write update keeps them', asy
       maxTokens: 10,
       ttlMs: 60_000,
     });
+      await stores.runs.lockRun('run/cap', async record => ({ result: true, update: { extra: { ...(record?.extra ?? {}), repos: [] } } }));
     for (let i = 0; i < 8; i += 1) {
       const result = await requestRepoAccess(stores.runs, stores.repoGrants, {
         runId: 'run/cap',
