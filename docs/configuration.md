@@ -8,7 +8,7 @@ Scope and conventions:
 
 - Only variables defined by `temporal-code-agent` are listed. System passthrough variables (`PATH`, `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`) are omitted.
 - Static MCP upstream bearer tokens use user-chosen variable names (`upstreams[].auth.tokenEnv`) and are shown as `<MCP_STATIC_TOKEN_ENV>`.
-- Compile-time limits such as `MAX_SPEC_CHARS` (`32000`) are code constants rather than environment variables; see [Workflow input and human wait](./revise-and-human-wait.md).
+- Compile-time limits such as `MAX_SPEC_CHARS` (`32000`) are code constants rather than environment variables; see [Revise mode and human wait](./revise-and-human-wait.md).
 - The **Helm chart** column uses one of three forms:
   - A value path in [`values.yaml`](../charts/temporal-code-agent/values.yaml) (for example `tokenExchange.enabled`)
   - `Set by chart (do not override)` — computed automatically by the chart templates from release metadata, volume mounts, or pod fields
@@ -30,7 +30,7 @@ Scope and conventions:
 | `DATABASE_URL` | `orchestrator` | Required when `ORCHESTRATOR_STORE=postgres` | `store.postgres.existingSecret`, `store.postgres.key` | PostgreSQL connection string used when `ORCHESTRATOR_STORE=postgres`. | `v0.0.1` |
 | `MAX_PATCH_BYTES` | `orchestrator`, `sandbox` | `20971520` (20 MiB) | Not set by chart | Maximum git patch size in bytes accepted when creating and uploading a patch to `POST /patches` (set identically on both components if overridden). | `v0.0.1` |
 | `GIT_HOST` | `orchestrator` | `""` (SSH fallback) | `git.host` | Git provider integration (`github`, `gitlab`, or unset/empty for SSH push without automatic PR/MR creation). | `v0.0.1` |
-| `GIT_ALLOWED_REPOS` | `orchestrator` | `""` (empty list) | `git.allowedRepos` | Comma-separated writable repository allowlist (`owner/name`, or nested `group/subgroup/project` on GitLab); unioned with `GIT_WRITABLE_REPOS`. | `v0.0.1` |
+| `GIT_ALLOWED_REPOS` | `orchestrator` | `""` (empty list) | `git.allowedRepos` | Comma-separated writable repository allowlist (`owner/name`); unioned with `GIT_WRITABLE_REPOS`. | `v0.0.1` |
 | `GIT_WRITABLE_REPOS` | `orchestrator` | `""` (empty list) | `git.writableRepos` | Additional comma-separated repositories that the orchestrator may both read and push (`GIT_ALLOWED_REPOS` remains an alias unioned into this list). | `v0.1.0` |
 | `GIT_READABLE_REPOS` | `orchestrator` | `""` (empty list) | `git.readableRepos` | Additional comma-separated repositories that the orchestrator may read and bundle without allowing pushes; unioned with the writable list. | `v0.1.0` |
 | `GIT_BLOCKED_PATHS` | `orchestrator` | `""` (built-in CI globs apply) | `git.blockedPaths` | Comma-separated extra path globs blocked from modification in agent commits on top of the built-in CI workflow paths. | `v0.0.1` |

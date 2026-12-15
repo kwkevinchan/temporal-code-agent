@@ -49,13 +49,13 @@ Token exchange is controlled by `TOKEN_EXCHANGE_ENABLED` (default `false`; Helm:
 Backstage's built-in `externalAccess` (`jwks`) authenticates an externally exchanged JWT as a service principal rather than an individual user, which bypasses per-user Backstage Catalog and TechDocs read permissions. Calling a Backstage MCP server (such as `@kwkevinchan/backstage-plugin-ai-chat-backend-module-knowledge`) **as the initiating user** requires two-stage exchange:
 
 1. **Upstream configuration (`twoStageExchange` and `backstageAuthUrl`)**:
-   - Set `"twoStageExchange": true` on the `token-exchange` upstream, with `"audience"` set to the Keycloak exchange client ID.
-   - Stage 1 exchanges/refreshes the user's Keycloak access token for `audience`. Stage 2 sends that Keycloak access token as `Authorization: Bearer` to `GET <backstageAuthUrl>` to obtain a short-lived Backstage user token, which is cached per run in memory until 60 seconds before expiry, redacted from all logs/outputs, and dropped when the run finishes.
+   - Set `"twoStageExchange": true` on the `token-exchange` upstream, with `"audience"` set to the Keycloak exchange client ID (`audience` is required by the gateway config schema, though the orchestrator does not run an RFC 8693 exchange for it in two-stage mode).
+   - Stage 1 refreshes the user's Keycloak access token from the ticket when needed—no RFC 8693 exchange runs on the orchestrator because Backstage AI Chat already exchanged the token for the exchange client (`aud`) before sealing the ticket. Stage 2 sends that Keycloak access token directly as `Authorization: Bearer` to `GET <backstageAuthUrl>` to obtain a short-lived Backstage user token, which is cached per run in memory until 60 seconds before expiry, redacted from all logs/outputs, and dropped when the run finishes.
    - `backstageAuthUrl` is optional and defaults to `<upstream url origin>/api/auth/keycloak-bearer/refresh`.
 2. **Backstage `auth.providers.keycloak-bearer` configuration**:
    - Set `audience` strictly to the dedicated Keycloak exchange client ID (for example `orchestrator`).
    - Set **`authorizedParties` (required)** to a list containing only that exchange client ID so Backstage verifies the JWT `azp` claim and rejects tokens minted for other clients.
-   - Remember the exchange client's **self audience mapper** in Keycloak (Step 1 above); without it, Stage 1 fails with `Requested audience not available` before Stage 2 is reached.
+   - Remember the exchange client's **self audience mapper** in Keycloak (Step 1 above); without it, Backstage AI Chat's exchange at dispatch time fails with `400 invalid_request` (`Requested audience not available`), so no ticket is issued and the orchestrator never reaches Stage 2.
 3. **In-cluster routing and blocking `/api/auth/keycloak-bearer/refresh` externally**:
    - Point the upstream `url` (or `backstageAuthUrl`) at Backstage's **in-cluster Kubernetes Service address** (for example `http://backstage.backstage.svc:7007/api/mcp-actions/v1/code-agent-knowledge`), and block `/api/auth/keycloak-bearer/refresh` on your external Ingress or API Gateway so external callers cannot hit the bearer-exchange endpoint.
    - Because `backstageAuthUrl` defaults to `<upstream origin>/api/auth/keycloak-bearer/refresh`, configuring `url` with Backstage's public external URL without overriding `backstageAuthUrl` routes the orchestrator's Stage 2 request through external Ingress and gets it blocked by your own path rule.
@@ -65,9 +65,9 @@ See [`examples/backstage/mcp-gateway.md`](../examples/backstage/mcp-gateway.md) 
 
 ## Re-login wait and `ReauthPending`
 
-When a refresh token is rejected by the identity provider (`invalid_grant`), the tool call does not block or crash the run:
+When a refresh token is rejected by the identity provider (HTTP `400` or `401` with OAuth error `invalid_grant` or `invalid_token`), the tool call does not block or crash the run:
 
-1. The gateway marks `orchestrator_runs.extra.reauthRequired = true` and returns the tool message `Authorization expired; the initiator must sign in again to continue.` (Transient network errors, 10-second request timeouts, or HTTP `5xx` responses from the token endpoint are **not** treated as expired authorization; they return a temporary-unavailable tool error without marking `reauthRequired`.)
+1. The gateway sets `orchestrator_runs.extra.reauthRequired = { upstream, at }` and returns the tool message `Authorization expired; the initiator must sign in again to continue.` (Transient network errors, 10-second request timeouts, HTTP `5xx` responses, or other token endpoint errors are **not** treated as expired authorization; they return a temporary-unavailable tool error without setting `reauthRequired`.)
 2. After the current `researcher` or `coder` round finishes, a `user` or `model` run enters the **re-login wait**:
    - Search attribute `ReauthPending` (`Bool`) is upserted to `true` on enter and `false` on leave (distinct from `ApprovalPending`; governed by `UPSERT_SEARCH_ATTRIBUTES`).
    - Query `pendingReauth` returns `{ upstream, at }` while waiting (`undefined` otherwise).
@@ -75,7 +75,7 @@ When a refresh token is rejected by the identity provider (`invalid_grant`), the
    - Timeout uses `humanAnswerTimeoutHours` (default 12 hours). On timeout, the mark and stored ticket are cleared and the run continues without user authorization (subsequent `token-exchange` calls return the no-authorization tool error). Sending `stopRun` ends the run without pushing.
    - If a re-login wait and write/repository approvals are both pending after the same round, the re-login wait runs **first**, followed by the approval wait.
 3. **Background refresh during waits**:
-   - Whenever a run with an active ticket sits in a human wait, write/repository approval wait, or re-login wait, the wait loop wakes every `TOKEN_EXCHANGE_REFRESH_INTERVAL` (default 10 minutes) to refresh the ticket (`invalid_grant` marks the run for re-login; transient errors are logged without failing the run).
+   - Whenever a run with an active ticket sits in a human wait, write/repository approval wait, or re-login wait, the wait loop wakes every `TOKEN_EXCHANGE_REFRESH_INTERVAL` (default 10 minutes) to refresh the ticket (`invalid_grant` or `invalid_token` on HTTP `400`/`401` marks the run for re-login; transient errors are logged without failing the run).
    - Known limitation: background refresh runs only between rounds while waiting, so your Keycloak SSO session idle timeout must be longer than a single agent execution round. When the run finishes, all cached upstream tokens, redaction secrets, and stored tickets are cleared.
 4. **Backstage re-login button**:
    - `temporal-code-agent` exposes re-login state through the `ReauthPending` search attribute and `pendingReauth` query; it does not build the chat UI payload directly.

@@ -112,7 +112,7 @@ mcp:
 
 ### 3. `token-exchange` (initiating user's identity)
 
-Exchanges the initiating user's Keycloak token for the upstream `audience` (RFC 8693, optional `scope`), and optionally performs a second exchange for a Backstage user token (`twoStageExchange: true`, optional `backstageAuthUrl`).
+In single-stage mode, refreshes the initiating user's Keycloak token from the ticket when needed and exchanges it for the upstream `audience` (RFC 8693, optional `scope`). With `twoStageExchange: true` (optional `backstageAuthUrl`), refreshes the user's Keycloak token when needed and sends it directly to Backstage's `keycloak-bearer` refresh endpoint for a Backstage user token (`audience` is still required by the schema).
 
 Requires `tokenExchange.enabled: true` (`TOKEN_EXCHANGE_ENABLED=true`); leaving `tokenExchange.enabled: false` fails both Helm chart rendering and orchestrator startup. Because `token-exchange` acts as a user, it cannot be listed in `access.unverified`. See [Token exchange](./token-exchange.md) for the Keycloak, Secret, and Backstage setup steps.
 
@@ -154,8 +154,8 @@ Which upstreams a run may call is determined by orchestrator configuration (not 
    - If `access` is omitted entirely, verified runs receive `"all"` and unverified runs receive `[]`. Referencing an unknown upstream name fails startup.
 2. **Run trigger (`user`, `model`, or `automatic`)**:
    - `user` and `model` come exclusively from a validated encrypted user ticket's protected JWE header; any run without an accepted ticket has trigger `automatic`.
-   - Calling a `token-exchange` upstream from an `automatic` run returns `This run was triggered automatically and has no user identity, so upstream "<name>" cannot be used.` and logs outcome `denied`.
-   - Calling a `token-exchange` upstream from a `user` or `model` run whose ticket is missing or expired past timeout returns `This run has no user authorization, so upstream "<name>" cannot be used.`
+   - Calling a `token-exchange` upstream from a run without a verified grant (no `initiator`) returns `This run was triggered automatically and has no user identity, so upstream "<name>" cannot be used.` and logs outcome `denied`.
+   - Calling a `token-exchange` upstream from a verified run that has no accepted ticket (`trigger: "automatic"`, for example when token exchange is off on the chat side), or from a `user` or `model` run whose ticket was cleared after a re-login timeout, returns `This run has no user authorization, so upstream "<name>" cannot be used.`
 
 Run-level MCP context (`trigger`, `initiator`, `verified`, `upstreams`, `extra.ticket`, `extra.reauthRequired`, `extra.writeApprovals`) is stored insert-once (`ON CONFLICT DO NOTHING`) in `orchestrator_runs` when `issueRunKey` runs, never on the run key itself. Reissuing a key after a wait extends the row's expiry without altering identity, upstream permissions, ticket state, or approval state (`orchestrator_mcp_runs` is read only as a legacy fallback).
 
@@ -179,7 +179,7 @@ Run-level MCP context (`trigger`, `initiator`, `verified`, `upstreams`, `extra.t
 Every `tools/call` attempt writes one row to `orchestrator_mcp_calls` and is retained for **30 days**:
 
 - **What is stored**: `run_id`, `initiator`, `upstream`, `tool`, redacted and truncated `params` (up to `4000` characters), `result_count` (upstream content items, or `0` for gateway-generated errors), response `bytes`, `duration_ms`, and `outcome` (`success | blocked | over_limit | timeout | error | denied`).
-- **What is never stored**: the sandbox run key, `static` upstream tokens, user access or refresh tokens, exchanged Keycloak or Backstage tokens, PEM private keys, basic-auth URL credentials, or raw JWTs / known secret token prefixes (`sk-`, `rk-`, `ghp_`, `gho_`, `github_pat_`, `xox*`, `AKIA*`). Secrets are scrubbed before writing to the call log, approval records, or error messages returned to the sandbox.
+- **What is never stored**: `redactText` scrubs exact known secrets (the sandbox run key, `static` upstream tokens, and tokens tracked by `TokenExchangeService`—user access/refresh tokens and exchanged Keycloak or Backstage tokens), JWTs (`eyJ...`), `Bearer <token>` values, and strings matching known secret token prefixes (`sk`, `rk`, `ghp`, `gho`, `github_pat`, `xox[baprs]`, `AKIA`) before writing to the call log, approval records, or error messages returned to the sandbox.
 
 ## Untrusted results and write tools
 
@@ -209,5 +209,5 @@ In all cases, a tool must still appear in `tools` or `writeTools` to be listed o
 3. **Approving, rejecting, or stopping**:
    - **Approve via `humanAnswer`**: send `humanAnswer` whose trimmed `answer` starts with `approve`, `approved`, `yes`, or `ok` (case-insensitive, standing alone or followed by whitespace or punctuation—`okay` and `yesterday` do not approve), or starts with `核准` or `同意`. Every pending request captured for that wait moves to `approved`.
    - **Reject via `humanAnswer` (run continues)**: send `humanAnswer` with any other non-empty text (for example `no` or `reject: target staging instead`). Every pending request captured for that wait moves to `rejected` with the trimmed reply as `reason` (along with optional self-reported `answeredBy`), a new run key is issued, and the agent runs another round informed that the calls were rejected and why. Waiting past `humanAnswerTimeoutHours` (default 12 hours) similarly rejects the pending requests with `timed out waiting for approval` and continues the run.
-   - **Abort via `stopRun` (run ends)**: sending `stopRun`—including clicking the **Reject / Stop** button in the Backstage Temporal Approval Drawer—terminates the entire workflow run immediately without pushing and **does not** mark pending write-approval rows approved or rejected. To reject a write call from the Approval Drawer while keeping the run alive, enter a non-approval reply in the drawer and click **Send reply** (`humanAnswer`).
+   - **Stop via `stopRun` (run ends)**: sending `stopRun`—including clicking the **Stop** button (the reject action in [`examples/backstage/entities.yaml`](../examples/backstage/entities.yaml)) in the Backstage Temporal Approval Drawer—ends the workflow run immediately without pushing and **does not** mark pending write-approval rows approved or rejected. To reject a write call from the Approval Drawer while keeping the run alive, enter a non-approval reply in the drawer and click **Send reply** (`humanAnswer`).
 4. **Executing the approved call**: on the next round (using the same sandbox), the prompt names the approved calls and instructs the agent to invoke them again with the exact same arguments. The gateway reserves the call quota first, consumes the single `approved` entry (`status: "used"`), and forwards the call once (still wrapping the response as untrusted content). If a call is rejected by `maxCallsPerRun` or `maxRunBytes`, its approval remains unused. Calling the same tool again later—even with identical arguments—requires a new approval. `extra.writeApprovals` retains all `pending` and `approved` entries plus the most recent `20` settled (`used` or `rejected`) entries.
