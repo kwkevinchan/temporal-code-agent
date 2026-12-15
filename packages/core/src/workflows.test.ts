@@ -40,6 +40,7 @@ function createTestRuntime(
     tokenExchange?: boolean;
     writeApproval?: boolean;
     repoAccess?: boolean;
+    repoMemory?: boolean;
     actions?: WaitAction[];
     clock?: { now: number };
   } = {},
@@ -95,6 +96,7 @@ function createTestRuntime(
       if (id === 'token-exchange-ticket') return options.tokenExchange === true;
       if (id === 'mcp-write-approval') return options.writeApproval === true;
       if (id === 'repo-access') return options.repoAccess === true;
+      if (id === 'repo-memory') return options.repoMemory === true;
       return true;
     },
     ...(options.clock ? { now: () => options.clock!.now } : {}),
@@ -154,9 +156,12 @@ function makeDeps(
       tokenExchange?: boolean;
       writeApproval?: boolean;
       repoAccess?: boolean;
+      repoMemory?: boolean;
       actions?: WaitAction[];
       clock?: { now: number };
     };
+    memoryResult?: { status: 'disabled' | 'skipped' | 'committed' | 'error'; reason?: string; sha?: string; changeUrl?: string; branchUrl?: string };
+    memoryError?: Error;
     writeApprovals?: PendingWriteApprovals[];
     onVerifyGrant?: (runtime: WaitRuntime & TestWaitHandle) => void;
   } = {},
@@ -181,6 +186,15 @@ function makeDeps(
       revise?: boolean;
     }>,
     revisions: [] as Array<{ repo: string; baseBranch: string; targetBranch: string }>,
+    proposeMemory: [] as Array<{
+      repo: string;
+      baseBranch: string;
+      branch: string;
+      spec: string;
+      summary: string;
+      files: string[];
+      memoryCandidates?: string;
+    }>,
   };
 
   const trackedProvider: CodeAgentWorkflowDeps['sandboxProvider'] = {
@@ -298,6 +312,12 @@ function makeDeps(
         events.push('countAgentRevisions');
         calls.revisions.push(args);
         return options.revisionCount ?? 0;
+      },
+      async proposeRepoMemory(args) {
+        events.push('proposeRepoMemory');
+        calls.proposeMemory.push(args);
+        if (options.memoryError) throw options.memoryError;
+        return options.memoryResult ?? { status: 'skipped' as const };
       },
     },
     sandboxProvider: trackedProvider,
@@ -2111,4 +2131,162 @@ test('without the repo-access patch, repositories added from the allowlist are n
   await runCodeAgentWorkflow([researcherInput], deps);
   assert.equal(sandbox.executed.length, 1);
   assert.equal(calls.clearedAdded, 0);
+});
+
+test('old histories skip proposeRepoMemory after a successful coder push', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: { summary: 'updated math.ts', artifacts: [], patchRef: samplePatchRef },
+    verifyResult: { passed: true, steps: [{ command: 'npm test', ok: true, exitCode: 0, output: 'ok' }] },
+  });
+  const { deps, calls, events } = makeDeps(sandbox, { wait: { patched: false } });
+  const result = await runCodeAgentWorkflow([baseCoderInput], deps);
+  assert.equal(calls.pushed.length, 1);
+  assert.equal(calls.proposeMemory.length, 0);
+  assert.equal(events.includes('proposeRepoMemory'), false);
+  assert.equal(result.artifacts.some(a => a.name === 'repo-memory'), false);
+});
+
+test('proposeRepoMemory is scheduled only after a successful coder push when the marker is on', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: {
+      summary: 'updated math.ts',
+      artifacts: [],
+      patchRef: samplePatchRef,
+      memoryCandidates: '- use the core logger',
+    },
+    verifyResult: { passed: true, steps: [{ command: 'npm test', ok: true, exitCode: 0, output: 'ok' }] },
+  });
+  const { deps, calls, events } = makeDeps(sandbox, { wait: { repoMemory: true } });
+  await runCodeAgentWorkflow([baseCoderInput], deps);
+  assert.ok(events.indexOf('pushAndOpenPR') < events.indexOf('proposeRepoMemory'));
+  assert.equal(calls.proposeMemory.length, 1);
+  assert.equal(calls.proposeMemory[0].branch, 'code-agent/billing-abcdef123456');
+  assert.equal(calls.proposeMemory[0].memoryCandidates, '- use the core logger');
+  assert.deepEqual(calls.proposeMemory[0].files, ['src/hello.ts']);
+});
+
+test('proposeRepoMemory is not scheduled for researcher runs', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: { summary: 'Found implementation in src/foo.ts', artifacts: [] },
+  });
+  const { deps, calls } = makeDeps(sandbox, { wait: { repoMemory: true } });
+  await runCodeAgentWorkflow(
+    [
+      {
+        subagentType: 'researcher',
+        workspaceKey: 'billing',
+        repo: 'owner/repo',
+        baseBranch: 'main',
+        spec: 'Where is foo implemented?',
+      },
+    ],
+    deps,
+  );
+  assert.equal(calls.pushed.length, 0);
+  assert.equal(calls.proposeMemory.length, 0);
+});
+
+test('proposeRepoMemory is not scheduled when the coder made no changes', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: { summary: 'Nothing needed changing', artifacts: [] },
+  });
+  const { deps, calls } = makeDeps(sandbox, { wait: { repoMemory: true } });
+  await runCodeAgentWorkflow([baseCoderInput], deps);
+  assert.equal(calls.pushed.length, 0);
+  assert.equal(calls.proposeMemory.length, 0);
+});
+
+test('proposeRepoMemory is not scheduled when verify fails and the run does not push', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: { summary: 'attempt', artifacts: [], patchRef: samplePatchRef },
+    verifyResult: {
+      passed: false,
+      steps: [{ command: 'npm test', ok: false, exitCode: 1, output: 'fail' }],
+      failedCommand: 'npm test',
+      errorOutput: 'fail',
+    },
+  });
+  const { deps, calls } = makeDeps(sandbox, { wait: { repoMemory: true } });
+  const result = await runCodeAgentWorkflow([baseCoderInput], deps);
+  assert.equal(calls.pushed.length, 0);
+  assert.equal(calls.proposeMemory.length, 0);
+  assert.equal(result.reason, 'human_answer_timeout');
+});
+
+test('a committed memory proposal adds a summary line and artifact with the PR link', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: { summary: 'updated math.ts', artifacts: [], patchRef: samplePatchRef, memoryCandidates: '- note' },
+    verifyResult: { passed: true, steps: [{ command: 'npm test', ok: true, exitCode: 0, output: 'ok' }] },
+  });
+  const prUrl = 'https://github.com/owner/repo/pull/9';
+  const { deps, calls } = makeDeps(sandbox, {
+    wait: { repoMemory: true },
+    changeUrl: prUrl,
+    memoryResult: { status: 'committed', sha: 'memsha', changeUrl: prUrl },
+  });
+  const result = await runCodeAgentWorkflow([baseCoderInput], deps);
+  assert.equal(calls.proposeMemory.length, 1);
+  assert.match(result.summary, /記憶：https:\/\/github.com\/owner\/repo\/pull\/9/);
+  assert.ok(result.artifacts.some(a => a.name === 'repo-memory' && a.description === prUrl));
+});
+
+test('a throwing proposeRepoMemory does not fail the run', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: { summary: 'updated math.ts', artifacts: [], patchRef: samplePatchRef, memoryCandidates: '- note' },
+    verifyResult: { passed: true, steps: [{ command: 'npm test', ok: true, exitCode: 0, output: 'ok' }] },
+  });
+  const { deps, calls } = makeDeps(sandbox, {
+    wait: { repoMemory: true },
+    memoryError: new Error('llm down'),
+  });
+  const result = await runCodeAgentWorkflow([baseCoderInput], deps);
+  assert.equal(calls.proposeMemory.length, 1);
+  assert.equal(calls.pushed.length, 1);
+  assert.equal(result.reason, undefined);
+  assert.ok(result.summary.includes('updated math.ts'));
+  assert.equal(result.artifacts.some(a => a.name === 'repo-memory'), false);
+});
+
+test('revise mode passes targetBranch to proposeRepoMemory', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: { summary: 'revised', artifacts: [], patchRef: samplePatchRef, memoryCandidates: '- note' },
+    verifyResult: { passed: true, steps: [{ command: 'npm test', ok: true, exitCode: 0, output: 'ok' }] },
+  });
+  const targetBranch = 'code-agent/billing-prev';
+  const { deps, calls } = makeDeps(sandbox, { wait: { repoMemory: true } });
+  await runCodeAgentWorkflow([{ ...baseCoderInput, targetBranch }], deps);
+  assert.equal(calls.proposeMemory.length, 1);
+  assert.equal(calls.proposeMemory[0].branch, targetBranch);
+});
+
+test('candidate learnings from every round are passed to proposeRepoMemory', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: (_handle, _input, call) => ({
+      summary: 'attempt ' + call,
+      artifacts: [],
+      patchRef: samplePatchRef,
+      memoryCandidates: call === 1 ? '- first learning' : '- second learning',
+    }),
+    verifyResult: (_handle, _input, call) =>
+      call === 1
+        ? { passed: false, steps: [{ command: 'npm test', ok: false, exitCode: 1, output: 'fail' }], failedCommand: 'npm test', errorOutput: 'fail' }
+        : { passed: true, steps: [{ command: 'npm test', ok: true, exitCode: 0, output: 'ok' }] },
+  });
+  const { deps, calls } = makeDeps(sandbox, { wait: { repoMemory: true } });
+  await runCodeAgentWorkflow([baseCoderInput], deps);
+  assert.equal(sandbox.executed.length, 2);
+  assert.equal(calls.proposeMemory.length, 1);
+  assert.equal(calls.proposeMemory[0].memoryCandidates, '- first learning\n\n- second learning');
+});
+
+test('proposeRepoMemory is not scheduled when the coder wrote no candidate learnings', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: { summary: 'updated math.ts', artifacts: [], patchRef: samplePatchRef },
+    verifyResult: { passed: true, steps: [{ command: 'npm test', ok: true, exitCode: 0, output: 'ok' }] },
+  });
+  const { deps, calls, events } = makeDeps(sandbox, { wait: { repoMemory: true } });
+  await runCodeAgentWorkflow([baseCoderInput], deps);
+  assert.equal(calls.pushed.length, 1);
+  assert.equal(calls.proposeMemory.length, 0);
+  assert.equal(events.includes('proposeRepoMemory'), false);
 });

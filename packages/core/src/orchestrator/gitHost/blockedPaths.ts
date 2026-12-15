@@ -11,8 +11,12 @@ function normalizePath(p: string): string {
 /**
  * Converts a POSIX-style glob (`**`, `*`, `?`) into a RegExp matching the full
  * normalized repository-relative path.
+ *
+ * `**` crosses directories, `*` does not cross `/`, `?` is one character,
+ * a trailing `/` means `/**`, and a pattern without `/` matches only at the
+ * repository root. `**` alone matches every path.
  */
-function globToRegExp(pattern: string): RegExp {
+export function globToRegExp(pattern: string): RegExp {
   let norm = normalizePath(pattern.trim());
   if (norm.endsWith('/')) {
     norm = `${norm}**`;

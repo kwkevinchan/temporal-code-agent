@@ -111,6 +111,13 @@ admissionPolicy:
 repoAccess:
   enabled: false
 
+# Repository memory. Off by default: no REPO_MEMORY_ENABLED on either
+# component, and prompts stay unchanged. On, a successful coder push may
+# append one memory commit on the same code-agent branch (never the default
+# branch). The files take effect only after a human merges that PR/MR.
+repoMemory:
+  enabled: false
+
 # MCP gateway on the orchestrator proxy. Off by default: no ConfigMap and no
 # extra env, so a stock render is unchanged. The chart puts no egress policy on
 # the orchestrator, so it can reach upstreams; sandboxes only reach /mcp on it.

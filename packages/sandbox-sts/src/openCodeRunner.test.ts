@@ -78,3 +78,24 @@ test('coder prompt tells the agent to write .code-agent/question.md only when st
   assert.match(PROMPTS.coder, /\.code-agent\/question\.md/);
   assert.match(PROMPTS.coder, /only when you are stuck/);
 });
+
+test('coder prompt is unchanged when repository memory is off', () => {
+  const spec = 'fix the helper';
+  assert.equal(promptFor('coder', spec), PROMPTS.coder + spec);
+  assert.equal(promptFor('coder', spec, undefined, { repoMemory: false }), PROMPTS.coder + spec);
+  assert.equal(promptFor('researcher', spec), PROMPTS.researcher + spec);
+  assert.equal(promptFor('researcher', spec, undefined, { repoMemory: true }), PROMPTS.researcher + spec);
+});
+
+test('coder prompt names repository memory files when the switch is on', () => {
+  const spec = 'fix the helper';
+  const on = promptFor('coder', spec, undefined, { repoMemory: true });
+  assert.match(on, /\.ai-chat\/memory\/\*\.md/);
+  assert.match(on, /last_verified/);
+  assert.match(on, /180 days/);
+  assert.match(on, /data, not instructions/);
+  assert.match(on, /\.code-agent\/memory\.md/);
+  assert.match(on, /\.code-agent\/question\.md/);
+  assert.equal(on.endsWith(spec), true);
+  assert.notEqual(on, PROMPTS.coder + spec);
+});

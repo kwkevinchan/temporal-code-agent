@@ -1,7 +1,7 @@
 import { strict as assert } from 'node:assert';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync } from 'node:fs';
-import { access, constants, mkdir, rm, writeFile } from 'node:fs/promises';
+import { access, constants, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -192,6 +192,90 @@ test('runAgent reads .code-agent/question.md, returns it, and deletes the file',
     assert.equal(result.question, 'use v2 client?');
     await assert.rejects(access(join(workdir, '.code-agent', 'question.md')));
   } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('runAgent reads .code-agent/memory.md, returns it, and deletes the file when memory is on', async () => {
+  const prev = process.env.REPO_MEMORY_ENABLED;
+  process.env.REPO_MEMORY_ENABLED = 'true';
+  const root = mkdtempSync(join(tmpdir(), 'agent-memory-'));
+  try {
+    const workdir = initTempGitRepo(root, 'ws-m', 't1');
+    await mkdir(join(root, 'locks'), { recursive: true });
+    const fakeRunner: AgentRunner = {
+      name: 'fake',
+      async run(input) {
+        await mkdir(join(input.workdir, '.code-agent'), { recursive: true });
+        await writeFile(join(input.workdir, '.code-agent', 'memory.md'), '- use the core logger\n');
+        return { summary: 'edited', bashLog: [] };
+      },
+    };
+    const acts = createSandboxActivities({
+      runner: fakeRunner,
+      heartbeatMs: 500,
+      lockFilePath: key => join(root, 'locks', `${key}.lock`),
+      getContext: () => ({
+        heartbeat: () => {},
+        cancellationSignal: new AbortController().signal,
+      }),
+    });
+    const result = await acts.runAgent({
+      workspaceKey: 'ws-m',
+      subagentType: 'coder',
+      path: workdir,
+      spec: 'change',
+      llmBaseUrl: 'http://orchestrator:8080/v1',
+      runKey: 'rk-1',
+      maxSeconds: 60,
+    });
+    assert.equal(result.memoryCandidates, '- use the core logger');
+    await assert.rejects(access(join(workdir, '.code-agent', 'memory.md')));
+  } finally {
+    if (prev === undefined) delete process.env.REPO_MEMORY_ENABLED;
+    else process.env.REPO_MEMORY_ENABLED = prev;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('runAgent does not return memoryCandidates when the switch is off', async () => {
+  const prev = process.env.REPO_MEMORY_ENABLED;
+  delete process.env.REPO_MEMORY_ENABLED;
+  const root = mkdtempSync(join(tmpdir(), 'agent-memory-off-'));
+  try {
+    const workdir = initTempGitRepo(root, 'ws-moff', 't1');
+    await mkdir(join(root, 'locks'), { recursive: true });
+    const fakeRunner: AgentRunner = {
+      name: 'fake',
+      async run(input) {
+        await mkdir(join(input.workdir, '.code-agent'), { recursive: true });
+        await writeFile(join(input.workdir, '.code-agent', 'memory.md'), '- should stay\n');
+        return { summary: 'edited', bashLog: [] };
+      },
+    };
+    const acts = createSandboxActivities({
+      runner: fakeRunner,
+      heartbeatMs: 500,
+      lockFilePath: key => join(root, 'locks', `${key}.lock`),
+      getContext: () => ({
+        heartbeat: () => {},
+        cancellationSignal: new AbortController().signal,
+      }),
+    });
+    const result = await acts.runAgent({
+      workspaceKey: 'ws-moff',
+      subagentType: 'coder',
+      path: workdir,
+      spec: 'change',
+      llmBaseUrl: 'http://orchestrator:8080/v1',
+      runKey: 'rk-1',
+      maxSeconds: 60,
+    });
+    assert.equal('memoryCandidates' in result, false);
+    assert.equal(await readFile(join(workdir, '.code-agent', 'memory.md'), 'utf8'), '- should stay\n');
+  } finally {
+    if (prev === undefined) delete process.env.REPO_MEMORY_ENABLED;
+    else process.env.REPO_MEMORY_ENABLED = prev;
     await rm(root, { recursive: true, force: true });
   }
 });

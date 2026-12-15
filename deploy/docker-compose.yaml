@@ -27,6 +27,9 @@ services:
       GIT_ALLOWED_REPOS: ${GIT_ALLOWED_REPOS:-}
       # Empty leaves repository access off and keeps a single allowlist.
       REPO_ACCESS_ENABLED: ${REPO_ACCESS_ENABLED:-}
+      # Empty leaves repository memory off. Optional REPO_MEMORY_MODEL overrides LLM_MODEL for extraction.
+      REPO_MEMORY_ENABLED: ${REPO_MEMORY_ENABLED:-}
+      REPO_MEMORY_MODEL: ${REPO_MEMORY_MODEL:-}
       GIT_WRITABLE_REPOS: ${GIT_WRITABLE_REPOS:-}
       GIT_READABLE_REPOS: ${GIT_READABLE_REPOS:-}
       GIT_SSH_KEY_FILE: /run/secrets/git_ssh
@@ -43,6 +46,7 @@ services:
     environment:
       HEARTBEAT_MS: ${HEARTBEAT_MS:-30000}
       TEMPORAL_ADDRESS: temporal:7233
+      REPO_MEMORY_ENABLED: ${REPO_MEMORY_ENABLED:-}
     volumes: ['workspace:/workspace']
     depends_on: [temporal, orchestrator]
     restart: on-failure

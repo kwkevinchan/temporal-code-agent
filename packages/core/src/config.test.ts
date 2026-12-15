@@ -2,9 +2,11 @@ import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import {
   isAgentBranch,
+  isMemoryBranch,
   parseLlmConfig,
   parseSandboxShard,
   parseUpsertSearchAttributes,
+  repoMemoryEnabled,
   sandboxQueue,
 } from './config';
 
@@ -125,4 +127,22 @@ test('isAgentBranch accepts code-agent/* names and rejects traversal or other pr
   assert.equal(isAgentBranch('main'), false);
   assert.equal(isAgentBranch('code-agent/../x'), false);
   assert.equal(isAgentBranch('code-agent/'), false);
+});
+
+test('isMemoryBranch matches reserved memory branches only', () => {
+  assert.equal(isMemoryBranch('code-agent/memory'), true);
+  assert.equal(isMemoryBranch('code-agent/memory-foo'), true);
+  assert.equal(isMemoryBranch('code-agent/memory/foo'), true);
+  assert.equal(isMemoryBranch('code-agent/billing-1'), false);
+  assert.equal(isMemoryBranch('main'), false);
+});
+
+test('repoMemoryEnabled is off unless true/1/on/yes', () => {
+  assert.equal(repoMemoryEnabled({}), false);
+  assert.equal(repoMemoryEnabled({ REPO_MEMORY_ENABLED: '' }), false);
+  assert.equal(repoMemoryEnabled({ REPO_MEMORY_ENABLED: 'false' }), false);
+  assert.equal(repoMemoryEnabled({ REPO_MEMORY_ENABLED: 'true' }), true);
+  assert.equal(repoMemoryEnabled({ REPO_MEMORY_ENABLED: '1' }), true);
+  assert.equal(repoMemoryEnabled({ REPO_MEMORY_ENABLED: 'ON' }), true);
+  assert.equal(repoMemoryEnabled({ REPO_MEMORY_ENABLED: ' yes ' }), true);
 });
