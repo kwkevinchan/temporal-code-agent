@@ -3,6 +3,8 @@ import { createServer } from 'node:http';
 import { test } from 'node:test';
 import { LlmProxy } from '../proxy';
 import { runContextFromStore } from '../mcp/runContext';
+import { orchestratorActivities } from '../activities';
+import type { OrchestratorStores } from './types';
 import {
   createMemoryOrchestratorStores,
   createOrchestratorStoresFromEnv,
@@ -423,6 +425,66 @@ test(
       await upstream.close();
       await storeA.close();
       await storeB.close();
+    }
+  },
+);
+
+async function checkSweptKeyRevoke(stores: OrchestratorStores, runId: string) {
+  const proxy = new LlmProxy({
+    upstreamBaseUrl: 'http://127.0.0.1:1/v1',
+    upstreamKey: 'REAL',
+    model: 'test-model',
+    runKeyStore: stores.runKeys,
+  });
+  const acts = orchestratorActivities(
+    proxy,
+    'http://orchestrator:8080/v1',
+    undefined,
+    undefined,
+    undefined,
+    {},
+    undefined,
+    stores.runs,
+  );
+  try {
+    await acts.issueRunKey({ runId, ttlSeconds: 60, maxTokens: 10_000, mcp: { verified: true, requestedBy: 'alice' } });
+    await stores.runKeys.addUsage(runId, 700);
+    // Revoke before the wait: usage moves to the run table.
+    assert.equal((await acts.revokeRunKey({ runId, waiting: { waiting: true, reason: 'verify_failed' } })).usedTokens, 700);
+    // Sweep as if the key TTL had passed while the run was waiting.
+    await stores.runKeys.sweepExpired?.(Date.now() + 120_000);
+    assert.equal(await proxy.revoke(runId), undefined, 'the key row has been swept');
+    // Final revoke after the wait: the key row is gone, the run total is still reported.
+    assert.equal((await acts.revokeRunKey({ runId, waiting: null })).usedTokens, 700);
+    const row = await stores.runs.find(runId, { includeExpired: true });
+    assert.equal(row?.usedTokens, 700);
+    assert.equal(row?.waiting, false, 'the final revoke clears the waiting flag');
+    // A run that never had a key or a run row still reports 0.
+    assert.equal((await acts.revokeRunKey({ runId: `${runId}-none` })).usedTokens, 0);
+  } finally {
+    await proxy.close();
+  }
+}
+
+test('revoke after the key row is swept returns the accumulated run usage (memory)', async () => {
+  const stores = createMemoryOrchestratorStores();
+  try {
+    await checkSweptKeyRevoke(stores, 'wf/swept-memory');
+  } finally {
+    await stores.close();
+  }
+});
+
+test(
+  'revoke after the key row is swept returns the accumulated run usage (Postgres)',
+  { skip: !DATABASE_URL && !REQUIRE_PG },
+  async () => {
+    assert.ok(DATABASE_URL, 'DATABASE_URL must be set when REQUIRE_POSTGRES_TESTS=true');
+    const stores = await createPostgresOrchestratorStores({ databaseUrl: DATABASE_URL, sweepIntervalMs: 0 });
+    try {
+      await checkSweptKeyRevoke(stores, `wf/swept-pg-${Date.now()}`);
+    } finally {
+      await stores.close();
     }
   },
 );

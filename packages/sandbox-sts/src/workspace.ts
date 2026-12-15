@@ -108,13 +108,14 @@ export type WrittenPatch = {
   sha256: string;
 };
 
+/** Question file the coder writes when it needs a human; kept out of the patch. */
+const QUESTION_PATH = '.code-agent/question.md';
+
 /**
  * Stages everything changed since the base commit and streams a binary-safe
  * patch to `patchPath`, computing its byte length and SHA-256 on the fly.
  * Returns `undefined` when nothing changed.
  */
-const QUESTION_PATH = '.code-agent/question.md';
-
 export async function writePatchFile(
   worktreePath: string,
   patchPath: string,

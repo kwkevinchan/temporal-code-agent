@@ -10,7 +10,7 @@ import {
 import { resolveRunUpstreams, servableUpstreams, type McpGatewayConfig } from './mcp/config';
 import { resolveTrigger } from './mcp/runContext';
 import type { LlmProxy } from './proxy';
-import { countAgentRevisions as countAgentCommits, isAllowed, pushPatch } from './git';
+import { branchLinksFor, countAgentRevisions as countAgentCommits, isAllowed, pushPatch } from './git';
 import { PatchStore } from './patchStore';
 import type { PatchStoreBackend, RunStore } from './store';
 
@@ -144,6 +144,17 @@ export function orchestratorActivities(
       await patchStore.remove(args.patchRef.id).catch(() => {});
       return pushed;
     },
+    /**
+     * Links to an existing branch and its open PR/MR, for display while waiting.
+     * Read-only and best effort: a failed lookup returns whatever links are known.
+     */
+    async branchLinks(args: {
+      repo: string;
+      baseBranch: string;
+      branch: string;
+    }): Promise<{ branchUrl?: string; changeUrl?: string }> {
+      return branchLinksFor(args);
+    },
     /** Counts code-agent commits on `targetBranch` that are not on `baseBranch`. */
     async countAgentRevisions(args: {
       repo: string;
@@ -154,12 +165,16 @@ export function orchestratorActivities(
     },
     async revokeRunKey(args: RevokeRunKeyArgs): Promise<{ usedTokens: number }> {
       const revoked = await proxy?.revoke(args.runId);
-      const used = revoked?.used ?? 0;
-      if (!runStore) return { usedTokens: used };
-      let usedTokens = used;
+      if (!runStore) return { usedTokens: revoked?.used ?? 0 };
+      let usedTokens: number;
       if (revoked?.key) {
-        const acc = await runStore.accumulateUsage(args.runId, revoked.key, used);
-        if (acc) usedTokens = acc.usedTokens;
+        const acc = await runStore.accumulateUsage(args.runId, revoked.key, revoked.used);
+        usedTokens = acc ? acc.usedTokens : revoked.used;
+      } else {
+        // The key row is gone (swept after its TTL, which can happen during a long
+        // wait). Its usage was already added to the run total when it was revoked
+        // before the wait, so report the run's accumulated total instead of 0.
+        usedTokens = (await runStore.find(args.runId, { includeExpired: true }))?.usedTokens ?? 0;
       }
       if (args.extendTtlSeconds && args.extendTtlSeconds > 0) {
         await runStore.extendExpiry(args.runId, args.extendTtlSeconds * 1000);

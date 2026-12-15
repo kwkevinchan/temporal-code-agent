@@ -1144,3 +1144,100 @@ test('stopRun during a passing round ends with a stopped conclusion that does no
   assert.match(result.summary, /user:erin/);
   assert.doesNotMatch(result.summary, /驗證失敗/);
 });
+
+test('unpatched histories ignore a returned question and do not wait', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: { summary: 'asked but old history', artifacts: [], patchRef: samplePatchRef, question: 'which?' },
+    verifyResult: { passed: true, steps: [{ command: 'npm test', ok: true, exitCode: 0, output: 'ok' }] },
+  });
+  const { deps, calls, runtime } = makeDeps(sandbox, { wait: { patched: false } });
+  const result = await runCodeAgentWorkflow([baseCoderInput], deps);
+  assert.equal(sandbox.executed.length, 1);
+  assert.equal(calls.pushed.length, 1, 'old behaviour: the run continues and pushes');
+  assert.equal(result.reason, undefined);
+  assert.deepEqual(runtime.upserts, []);
+});
+
+test('pendingQuestion carries the branch and change links of the revised branch', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: { summary: 'should not run', artifacts: [], patchRef: samplePatchRef },
+  });
+  let pending: PendingQuestion | undefined;
+  const { deps } = makeDeps(sandbox, {
+    revisionCount: 3,
+    wait: {
+      actions: [
+        {
+          type: 'inspect',
+          onWait: api => {
+            pending = api.pending();
+          },
+          then: { type: 'timeout' },
+        },
+      ],
+    },
+  });
+  const lookups: Array<{ repo: string; baseBranch: string; branch: string }> = [];
+  deps.git.branchLinks = async args => {
+    lookups.push(args);
+    return {
+      branchUrl: `https://github.com/${args.repo}/tree/${args.branch}`,
+      changeUrl: `https://github.com/${args.repo}/pull/7`,
+    };
+  };
+  await runCodeAgentWorkflow([{ ...baseCoderInput, targetBranch: 'code-agent/billing-prev' }], deps);
+  assert.deepEqual(lookups, [{ repo: 'owner/repo', baseBranch: 'main', branch: 'code-agent/billing-prev' }]);
+  assert.equal(pending?.branchUrl, 'https://github.com/owner/repo/tree/code-agent/billing-prev');
+  assert.equal(pending?.changeUrl, 'https://github.com/owner/repo/pull/7');
+});
+
+test('a failed link lookup does not stop the wait, and runs without targetBranch do not look up links', async () => {
+  const capSandbox = new FakeSandboxProvider({ execResult: { summary: 'x', artifacts: [] } });
+  let pending: PendingQuestion | undefined;
+  const cap = makeDeps(capSandbox, {
+    revisionCount: 3,
+    wait: {
+      actions: [
+        {
+          type: 'inspect',
+          onWait: api => {
+            pending = api.pending();
+          },
+          then: { type: 'timeout' },
+        },
+      ],
+    },
+  });
+  cap.deps.git.branchLinks = async () => {
+    throw new Error('host unavailable');
+  };
+  const capResult = await runCodeAgentWorkflow(
+    [{ ...baseCoderInput, targetBranch: 'code-agent/billing-prev' }],
+    cap.deps,
+  );
+  assert.equal(capResult.reason, 'human_answer_timeout');
+  assert.equal(pending?.reason, 'revision_limit');
+  assert.equal(pending?.branchUrl, undefined);
+
+  const qSandbox = new FakeSandboxProvider({
+    execResult: { summary: 'stuck', artifacts: [], question: 'which?' },
+  });
+  const q = makeDeps(qSandbox, { wait: { actions: [{ type: 'timeout' }] } });
+  let looked = 0;
+  q.deps.git.branchLinks = async () => {
+    looked += 1;
+    return {};
+  };
+  await runCodeAgentWorkflow([baseCoderInput], q.deps);
+  assert.equal(looked, 0);
+});
+
+test('leaving the wait clears ApprovalGroups when approvers were set', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: { summary: 'stuck', artifacts: [], question: 'pick one' },
+  });
+  const { deps, runtime } = makeDeps(sandbox, { wait: { actions: [{ type: 'timeout' }] } });
+  await runCodeAgentWorkflow([{ ...baseCoderInput, approvers: ['group:platform'] }], deps);
+  assert.deepEqual(runtime.upserts[0], { ApprovalPending: [true], ApprovalGroups: ['group:platform'] });
+  assert.deepEqual(runtime.upserts[1], { ApprovalPending: [false], ApprovalGroups: [] });
+});

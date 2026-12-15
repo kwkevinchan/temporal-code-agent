@@ -184,10 +184,11 @@ export function createAskHumanSession(): AskHumanSession {
 export function askHumanKind(approvers?: string[]): WaitKind {
   const enter: SearchAttributes = { ApprovalPending: [true] };
   if (approvers && approvers.length > 0) enter.ApprovalGroups = approvers;
-  return {
-    enter,
-    leave: { ApprovalPending: [false] },
-  };
+  const leave: SearchAttributes = { ApprovalPending: [false] };
+  // An empty list removes the attribute, so the run no longer shows up as
+  // awaiting approval from these groups. Only touched when it was set on enter.
+  if (approvers && approvers.length > 0) leave.ApprovalGroups = [];
+  return { enter, leave };
 }
 
 /** Register ask_human query/signal plus the shared stopRun handler. */

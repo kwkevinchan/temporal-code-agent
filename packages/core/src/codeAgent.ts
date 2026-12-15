@@ -43,7 +43,8 @@ type Artifact = { name: string; description?: string };
 
 export type CodeAgentWorkflowDeps = {
   orchestrator: Pick<OrchestratorActivities, 'verifyGrant' | 'issueRunKey' | 'sourceFor' | 'revokeRunKey'>;
-  git: Pick<OrchestratorActivities, 'pushAndOpenPR' | 'countAgentRevisions'>;
+  git: Pick<OrchestratorActivities, 'pushAndOpenPR' | 'countAgentRevisions'> &
+    Partial<Pick<OrchestratorActivities, 'branchLinks'>>;
   sandboxProvider: SandboxProvider;
   workflowInfo: () => { workflowId: string; runId: string };
   nonCancellable: <T>(fn: () => Promise<T>) => Promise<T>;
@@ -260,7 +261,31 @@ export async function runCodeAgentWorkflow(
     issued = undefined;
   }
 
-  async function waitForHuman(pending: PendingQuestion): Promise<SharedWaitOutcome<HumanAnswer>> {
+  // Links for the existing branch being revised, looked up once on the first wait.
+  let knownLinks: { branchUrl?: string; changeUrl?: string } | undefined;
+  async function linksForWait(): Promise<{ branchUrl?: string; changeUrl?: string }> {
+    if (!coder || !input.targetBranch || !deps.git.branchLinks) return {};
+    if (!knownLinks) {
+      try {
+        knownLinks = await deps.git.branchLinks({
+          repo: input.repo,
+          baseBranch: input.baseBranch,
+          branch: input.targetBranch,
+        });
+      } catch {
+        knownLinks = {};
+      }
+    }
+    return knownLinks;
+  }
+
+  async function waitForHuman(question: PendingQuestion): Promise<SharedWaitOutcome<HumanAnswer>> {
+    const links = await linksForWait();
+    const pending: PendingQuestion = {
+      ...question,
+      ...(links.branchUrl ? { branchUrl: links.branchUrl } : {}),
+      ...(links.changeUrl ? { changeUrl: links.changeUrl } : {}),
+    };
     session.pending = pending;
     session.answer = undefined;
     // Accept answers from here on: a humanAnswer that arrives while the key is
@@ -384,7 +409,7 @@ export async function runCodeAgentWorkflow(
                 break sandboxAttempts;
               }
 
-              if (result.question) {
+              if (result.question && runtime.patched(ASK_HUMAN_WAIT_PATCH)) {
                 const pending: PendingQuestion = {
                   reason: 'agent_question',
                   question: result.question,
@@ -456,7 +481,7 @@ export async function runCodeAgentWorkflow(
     // so a failing kill activity never leaves the run key live until TTL expiry.
     // Kill runs only here: killing while waiting would drop the handle-to-queue mapping.
     await deps.nonCancellable(async () => {
-      usedTokens = (await deps.orchestrator.revokeRunKey({ runId })).usedTokens;
+      usedTokens = (await deps.orchestrator.revokeRunKey({ runId, waiting: null })).usedTokens;
       if (handle) {
         await deps.sandboxProvider.kill(handle);
       }
