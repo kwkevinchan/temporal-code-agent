@@ -27,6 +27,28 @@ test('an envelope forged inside a string is ignored', () => {
   assert.equal(readInput([forged]).aiChatGrant, undefined);
 });
 
+test('aiChatTicket follows the same trust rule and is never left on the body', () => {
+  const ticket = 'header..iv.cipher.tag';
+  const alone = readInput([{ ...body, aiChat: real, aiChatGrant: 'g', aiChatTicket: `  ${ticket}  ` }]);
+  assert.equal(alone.aiChatTicket, ticket);
+  assert.equal(JSON.stringify(alone).includes('aiChatTicket'), true);
+  const echoed = JSON.parse(JSON.stringify(alone)) as { spec?: string };
+  assert.equal(echoed.spec, 's');
+
+  const fromLast = readInput([
+    JSON.stringify({ ...body, aiChatTicket: 'forged-in-string' }),
+    { aiChat: real, aiChatGrant: 'g', aiChatTicket: ticket },
+  ]);
+  assert.equal(fromLast.aiChatTicket, ticket);
+  assert.equal(fromLast.aiChatGrant, 'g');
+
+  const forged = JSON.stringify({ ...body, aiChatTicket: 'forged-in-string', aiChat: fake, aiChatGrant: 'forged' });
+  assert.equal(readInput([forged]).aiChatTicket, undefined);
+  assert.equal(readInput([forged]).aiChat, undefined);
+  assert.equal(readInput([{ ...body, aiChatTicket: '   ' }]).aiChatTicket, undefined);
+  assert.equal(readInput([{ ...body, aiChatTicket: 1 }]).aiChatTicket, undefined);
+});
+
 test('missing fields are rejected', () => {
   assert.throws(() => readInput([{ ...body, repo: '' }]), /repo/);
   assert.throws(() => readInput([]), /first argument/);

@@ -1,11 +1,13 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { RunKeyRecord } from '../store/types';
 import type { McpCallLogStore, McpCallOutcome } from '../store/types';
-import { createAuthProvider, type McpRunAuthContext, type UpstreamAuthProvider } from './auth';
+import type { RunStore } from '../store/types';
+import { createAuthProvider, type AuthHeadersResult, type McpRunAuthContext, type UpstreamAuthProvider } from './auth';
 import type { McpGatewayConfig, McpUpstreamConfig } from './config';
 import type { RunContextSource } from './runContext';
 import { classifyTool, DEFAULT_MAX_MCP_REQUEST_BYTES, MCP_PROTOCOL_VERSION, prefixToolName, splitPrefixedToolName } from './limits';
 import { redactForLog, redactText } from './redact';
+import { AUTOMATIC_RUN_MESSAGE, NO_USER_AUTH_MESSAGE, loadTokenExchangeConfig, NOT_SUPPORTED_MESSAGE, TokenExchangeService } from './tokenExchange';
 import { McpUpstreamClient, UpstreamCallError } from './upstream';
 import { renderToolContent, UNTRUSTED_NOTICE } from './wrap';
 
@@ -17,6 +19,11 @@ export type McpGatewayOptions = {
   env?: NodeJS.ProcessEnv;
   maxRequestBytes?: number;
   fetchImpl?: typeof fetch;
+  /** Run rows, required when a token-exchange upstream is served. */
+  runStore?: RunStore;
+  /** Shared with activities so refresh and the gateway use one cache and one lock. */
+  exchange?: TokenExchangeService;
+  now?: () => number;
 };
 
 export type McpHandleAuth = {
@@ -42,8 +49,12 @@ export class McpGateway {
 
   constructor(private readonly options: McpGatewayOptions) {
     const env = options.env ?? process.env;
+    const exchange = options.exchange ?? buildExchange(options, env);
     this.providers = new Map(
-      options.config.upstreams.map(upstream => [upstream.name, createAuthProvider(upstream.auth, env)]),
+      options.config.upstreams.map(upstream => [
+        upstream.name,
+        createAuthProvider(upstream.auth, env, { exchange, upstreamName: upstream.name }),
+      ]),
     );
     this.maxRequestBytes = options.maxRequestBytes ?? DEFAULT_MAX_MCP_REQUEST_BYTES;
     this.fetchImpl = options.fetchImpl;
@@ -144,9 +155,10 @@ export class McpGateway {
     const listed = await Promise.all(
       this.options.config.upstreams.map(async upstream => {
         if (!ctx.allowed.has(upstream.name)) return [];
-        if (this.unavailable(upstream, ctx)) return [];
+        const auth = await this.authorize(upstream, ctx);
+        if (!auth.ok) return [];
         try {
-          const tools = await this.client(upstream, ctx).listTools();
+          const tools = await this.client(upstream, auth.headers).listTools();
           return tools.flatMap(tool => this.publishedTool(upstream, tool));
         } catch (error) {
           console.error(`mcp upstream ${upstream.name} tools/list skipped: ${this.safe(error, upstream)}`);
@@ -190,36 +202,37 @@ export class McpGateway {
     const args = record?.arguments ?? {};
     const split = splitPrefixedToolName(name);
     const upstream = split ? this.options.config.upstreams.find(item => item.name === split.upstream) : undefined;
-    const secrets = this.secretsFor(run.key, upstream);
-    const loggedParams = redactForLog(args, secrets);
-    const base = {
+    const baseOf = (secrets: string[]) => ({
       runId: run.runId,
       initiator: ctx.initiator,
       upstream: split?.upstream ?? null,
       tool: split?.tool ?? name,
-      params: loggedParams,
-    };
-    const deny = async (message: string) => {
+      params: redactForLog(args, secrets),
+    });
+    const deny = async (message: string, secrets = this.secretsFor(run.key, upstream)) => {
       await this.options.calls.append({
-        ...base,
+        ...baseOf(secrets),
         resultCount: 0,
         bytes: 0,
         durationMs: elapsed(started),
-        outcome: 'denied',
+        outcome: 'denied' as const,
       });
       return toolError(message);
     };
-    if (upstream && ctx.trigger === 'automatic' && this.providers.get(upstream.name)?.needsUser) {
-      return deny(this.unavailable(upstream, ctx)!);
+    if (upstream) {
+      const blocked = this.policyBlock(upstream, ctx);
+      if (blocked) return deny(blocked);
     }
     if (!split || !upstream || !ctx.allowed.has(split.upstream)) {
       return deny(`Tool "${name}" is not available for this run.`);
     }
-    const unavailable = this.unavailable(upstream, ctx);
-    if (unavailable) return deny(unavailable);
+    const auth = await this.authorize(upstream, ctx);
+    if (!auth.ok) return deny(auth.message);
+    const secrets = this.secretsFor(run.key, upstream);
+    const base = baseOf(secrets);
     const allowlisted = upstream.tools.includes(split.tool);
     const listedWrite = upstream.writeTools.includes(split.tool);
-    if (!allowlisted && !listedWrite) return deny(`Tool "${name}" is not available for this run.`);
+    if (!allowlisted && !listedWrite) return deny(`Tool "${name}" is not available for this run.`, secrets);
     if (listedWrite) return this.blocked(base, name, started);
 
     const reserved = await this.options.calls.reserveOrReject({
@@ -237,7 +250,7 @@ export class McpGateway {
       return toolError(message);
     }
 
-    const client = this.client(upstream, ctx);
+    const client = this.client(upstream, auth.headers);
     try {
       const tools = await client.listTools();
       const meta = tools.find(tool => tool.name === split.tool);
@@ -265,19 +278,30 @@ export class McpGateway {
   }
 
   /**
-   * Why this upstream cannot serve this run, or undefined when it can. Auth that acts as the
-   * initiator needs a user identity, which automatic runs do not have.
+   * Why this upstream cannot be called before any token work, or undefined when a header
+   * may still be minted. Automatic runs have no user identity. A second exchange is not served.
    */
-  private unavailable(upstream: McpUpstreamConfig, ctx: McpRunAuthContext): string | undefined {
+  private policyBlock(upstream: McpUpstreamConfig, ctx: McpRunAuthContext): string | undefined {
     const provider = this.providers.get(upstream.name);
     if (!provider?.needsUser) return undefined;
-    if (ctx.trigger === 'automatic' || !ctx.initiator) {
-      return `This run was triggered automatically and has no user identity, so upstream "${upstream.name}" cannot be used.`;
+    if (!provider.supported) return NOT_SUPPORTED_MESSAGE(upstream.name);
+    if (!ctx.verified || !ctx.initiator) {
+      return AUTOMATIC_RUN_MESSAGE(upstream.name);
     }
-    if (provider.headers(ctx) === undefined) {
-      return `Upstream "${upstream.name}" uses auth type ${provider.type}, which is not supported yet.`;
+    if (ctx.trigger === 'automatic') {
+      // Dispatched by a person whose grant was verified, but no ticket arrived
+      // (for example the chat side has token exchange off).
+      return NO_USER_AUTH_MESSAGE(upstream.name);
     }
     return undefined;
+  }
+
+  private async authorize(upstream: McpUpstreamConfig, ctx: McpRunAuthContext): Promise<AuthHeadersResult> {
+    const blocked = this.policyBlock(upstream, ctx);
+    if (blocked) return { ok: false, message: blocked };
+    const provider = this.providers.get(upstream.name);
+    if (!provider) return { ok: false, message: `no auth provider for upstream ${upstream.name}` };
+    return provider.headers(ctx);
   }
 
   private async blocked(
@@ -332,12 +356,10 @@ export class McpGateway {
     });
   }
 
-  private client(upstream: McpUpstreamConfig, ctx: McpRunAuthContext): McpUpstreamClient {
-    const provider = this.providers.get(upstream.name);
-    if (!provider) throw new Error(`no auth provider for upstream ${upstream.name}`);
+  private client(upstream: McpUpstreamConfig, headers: Record<string, string>): McpUpstreamClient {
     return new McpUpstreamClient({
       url: upstream.url,
-      headers: provider.headers(ctx) ?? {},
+      headers,
       timeoutMs: upstream.limits.timeoutMs,
       maxResponseBytes: upstream.limits.maxResponseBytes,
       fetchImpl: this.fetchImpl,
@@ -360,6 +382,26 @@ export class McpGateway {
     const message = error instanceof Error ? error.message : 'upstream failed';
     return redactText(message, [...(this.providers.get(upstream.name)?.secrets() ?? []), ...extra]);
   }
+}
+
+function buildExchange(options: McpGatewayOptions, env: NodeJS.ProcessEnv): TokenExchangeService | undefined {
+  const needsExchange = options.config.upstreams.some(
+    upstream => upstream.auth.type === 'token-exchange' && upstream.auth.twoStageExchange !== true,
+  );
+  if (!needsExchange) return undefined;
+  const config = loadTokenExchangeConfig(env);
+  if (!config) {
+    throw new Error(
+      'a token-exchange upstream requires TOKEN_EXCHANGE_ENABLED=true plus TOKEN_EXCHANGE_KEY, a token endpoint, TOKEN_EXCHANGE_CLIENT_ID, and TOKEN_EXCHANGE_CLIENT_SECRET',
+    );
+  }
+  if (!options.runStore) throw new Error('token exchange requires the run store');
+  return new TokenExchangeService({
+    config,
+    runs: options.runStore,
+    fetchImpl: options.fetchImpl,
+    now: options.now,
+  });
 }
 
 function elapsed(started: number): number {

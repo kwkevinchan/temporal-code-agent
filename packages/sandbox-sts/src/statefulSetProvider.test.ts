@@ -87,6 +87,19 @@ function makeDeps(sandboxProvider: CodeAgentWorkflowDeps['sandboxProvider']) {
         calls.revoked.push(args.runId);
         return { usedTokens: 4321 };
       },
+      async acceptTicket() {
+        return { accepted: false };
+      },
+      async refreshUserTicket() {
+        return { ok: true };
+      },
+      async reauthStatus() {
+        return { trigger: 'automatic' as const };
+      },
+      async acceptReauthTicket() {
+        return { accepted: false };
+      },
+      async clearReauth() {},
     },
     git: {
       async pushAndOpenPR(args) {

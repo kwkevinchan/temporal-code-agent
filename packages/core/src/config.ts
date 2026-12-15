@@ -162,8 +162,9 @@ export const MAX_APPROVERS = 20;
 
 /**
  * Worker env `UPSERT_SEARCH_ATTRIBUTES` (default on). When the Temporal
- * namespace has not registered `ApprovalPending` / `ApprovalGroups`, an upsert
- * fails the workflow task and retries forever, so operators can turn this off.
+ * namespace has not registered `ApprovalPending` / `ApprovalGroups` /
+ * `ReauthPending`, an upsert fails the workflow task and retries forever, so
+ * operators can turn this off.
  */
 export function parseUpsertSearchAttributes(raw: string | undefined): boolean {
   if (raw === undefined || raw.trim() === '') return true;

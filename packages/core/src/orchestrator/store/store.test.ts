@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import { LlmProxy } from '../proxy';
 import { runContextFromStore } from '../mcp/runContext';
 import { orchestratorActivities } from '../activities';
-import type { OrchestratorStores } from './types';
+import type { McpCallLogStore, OrchestratorStores, RunStore } from './types';
 import {
   createMemoryOrchestratorStores,
   createOrchestratorStoresFromEnv,
@@ -204,6 +204,16 @@ test('memory run table is insert-once, accumulates usage per key, and survives a
   clock = 1_000_000;
   assert.equal((await source.get('wf/legacy'))?.initiator, 'old');
   await stores.close();
+});
+
+test('memory lockRun serializes ticket updates and a reissue keeps trigger and ticket', async () => {
+  const stores = createMemoryOrchestratorStores();
+  try {
+    await assertTicketLock(stores.runs);
+    await assertRunScopeLimits(stores.mcpCalls, 'mem-limits');
+  } finally {
+    await stores.close();
+  }
 });
 
 test('createOrchestratorStoresFromEnv validates ORCHESTRATOR_STORE and DATABASE_URL', async () => {
@@ -419,6 +429,9 @@ test(
       assert.ok(retained >= 2, `expected the mcp call rows to age out, got ${retained}`);
       assert.equal(await storeB.runKeys.findByKey(key1), undefined);
       await assert.rejects(storeB.patches.readVerified(ref), (err: NodeJS.ErrnoException) => err.code === 'ENOENT');
+
+      await assertTicketLock(storeA.runs, `pg-lock-${Date.now()}`);
+      await assertRunScopeLimits(storeA.mcpCalls, `pg-limits-${Date.now()}`);
     } finally {
       await proxyA.close();
       await proxyB.close();
@@ -488,3 +501,121 @@ test(
     }
   },
 );
+
+async function assertTicketLock(runs: RunStore, runId = 'wf/lock') {
+  await runs.register({
+    runId,
+    trigger: 'automatic',
+    initiator: 'alice',
+    verified: true,
+    upstreams: ['docs'],
+    maxTokens: 100,
+    ttlMs: 60_000,
+  });
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => {
+    release = resolve;
+  });
+  let holding = false;
+  const first = runs.lockRun(runId, async () => {
+    holding = true;
+    await gate;
+    return { result: 'first', update: { extra: { ticket: 'cipher-1' }, trigger: 'user' as const } };
+  });
+  const started = Date.now();
+  while (!holding) {
+    if (Date.now() - started > 2_000) throw new Error('first lock did not start');
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  let secondStarted = false;
+  const second = runs.lockRun(runId, async record => {
+    secondStarted = true;
+    return { result: record?.extra.ticket };
+  });
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(secondStarted, false, 'the second lock waits until the first commits');
+  release();
+  assert.equal(await first, 'first');
+  assert.equal(await second, 'cipher-1');
+  const reissued = await runs.register({
+    runId,
+    trigger: 'automatic',
+    initiator: 'mallory',
+    verified: false,
+    upstreams: ['notes'],
+    maxTokens: 1,
+    ttlMs: 1_000,
+  });
+  assert.equal(reissued.trigger, 'user');
+  assert.equal(reissued.initiator, 'alice');
+  assert.equal(reissued.extra.ticket, 'cipher-1');
+}
+
+async function assertRunScopeLimits(calls: McpCallLogStore, runId: string) {
+  const first = await calls.reserveOrReject({
+    runId,
+    initiator: 'alice',
+    upstream: 'docs',
+    tool: 'search',
+    params: {},
+    maxCalls: 5,
+    maxBytes: 1_000,
+    runMaxCalls: 10,
+    runMaxBytes: 1_000,
+  });
+  assert.equal(first.ok, true);
+  if (!first.ok) return;
+  await calls.finalize(first.id, { outcome: 'success', bytes: 40, durationMs: 1, resultCount: 1 });
+  const other = await calls.reserveOrReject({
+    runId,
+    initiator: 'alice',
+    upstream: 'notes',
+    tool: 'read',
+    params: {},
+    maxCalls: 1,
+    maxBytes: 10,
+    runMaxCalls: 10,
+    runMaxBytes: 1_000,
+  });
+  assert.equal(other.ok, true, 'docs usage does not count against the notes upstream limits');
+  if (!other.ok) return;
+  await calls.finalize(other.id, { outcome: 'success', bytes: 5, durationMs: 1, resultCount: 1 });
+  const overBytes = await calls.reserveOrReject({
+    runId,
+    initiator: 'alice',
+    upstream: 'notes',
+    tool: 'read',
+    params: {},
+    maxCalls: 10,
+    maxBytes: 1_000,
+    runMaxCalls: 10,
+    runMaxBytes: 45,
+  });
+  assert.deepEqual(overBytes, { ok: false, reason: 'bytes', scope: 'run' });
+  const overCalls = await calls.reserveOrReject({
+    runId: `${runId}-calls`,
+    initiator: 'alice',
+    upstream: 'docs',
+    tool: 'search',
+    params: {},
+    maxCalls: 10,
+    maxBytes: 1_000,
+    runMaxCalls: 1,
+    runMaxBytes: 1_000,
+  });
+  assert.equal(overCalls.ok, true);
+  if (!overCalls.ok) return;
+  await calls.finalize(overCalls.id, { outcome: 'success', bytes: 1, durationMs: 1, resultCount: 1 });
+  const blocked = await calls.reserveOrReject({
+    runId: `${runId}-calls`,
+    initiator: 'alice',
+    upstream: 'notes',
+    tool: 'read',
+    params: {},
+    maxCalls: 10,
+    maxBytes: 1_000,
+    runMaxCalls: 1,
+    runMaxBytes: 1_000,
+  });
+  assert.deepEqual(blocked, { ok: false, reason: 'calls', scope: 'run' });
+}

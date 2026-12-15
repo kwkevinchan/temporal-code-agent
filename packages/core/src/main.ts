@@ -7,9 +7,9 @@ import {
   type GrantVerifierFromEnvOptions,
 } from './orchestrator/grant';
 import { deriveMcpPublicUrl, loadMcpGatewayConfig } from './orchestrator/mcp/config';
-import { tokenExchangeEnabled } from './orchestrator/mcp/auth';
 import { McpGateway } from './orchestrator/mcp/gateway';
 import { runContextFromStore } from './orchestrator/mcp/runContext';
+import { loadTokenExchangeConfig, TokenExchangeService } from './orchestrator/mcp/tokenExchange';
 import { LlmProxy } from './orchestrator/proxy';
 import { createOrchestratorStoresFromEnv } from './orchestrator/store';
 
@@ -31,6 +31,9 @@ export async function startOrchestrator(options: StartOrchestratorOptions = {}):
     throw new Error('Missing workflowsPath: pass options.workflowsPath or set WORKFLOWS_PATH');
   }
 
+  // Fail before opening connections when the switch is on and a setting is missing or invalid.
+  const tokenExchangeConfig = loadTokenExchangeConfig(env);
+
   const connection = await NativeConnection.connect({
     address: env.TEMPORAL_ADDRESS ?? 'localhost:7233',
   });
@@ -39,10 +42,11 @@ export async function startOrchestrator(options: StartOrchestratorOptions = {}):
   // The only process that sees the LLM key and the grant secret.
   const stores = await createOrchestratorStoresFromEnv(env);
   console.log(`Orchestrator store: ${stores.kind}`);
+  const exchange = tokenExchangeConfig
+    ? new TokenExchangeService({ config: tokenExchangeConfig, runs: stores.runs })
+    : undefined;
   const llmPublicUrl = env.LLM_PUBLIC_URL ?? 'http://orchestrator:8080/v1';
   const loadedMcp = loadMcpGatewayConfig(env);
-  // Also checked when no upstream config is set, so a bad value fails startup either way.
-  if (!loadedMcp) tokenExchangeEnabled(env);
   let mcpGateway: McpGateway | undefined;
   let mcpRuntime: McpRuntime | undefined;
   if (loadedMcp) {
@@ -53,6 +57,8 @@ export async function startOrchestrator(options: StartOrchestratorOptions = {}):
       runs: runContextFromStore(stores.runs, stores.mcpRuns),
       calls: stores.mcpCalls,
       env,
+      runStore: stores.runs,
+      exchange,
     });
     mcpRuntime = { config: loadedMcp.config, publicUrl: publicMcpUrl };
     const names = loadedMcp.config.upstreams.map(upstream => upstream.name);
@@ -92,6 +98,7 @@ export async function startOrchestrator(options: StartOrchestratorOptions = {}):
       },
       mcpRuntime,
       stores.runs,
+      exchange,
     ),
   });
   try {

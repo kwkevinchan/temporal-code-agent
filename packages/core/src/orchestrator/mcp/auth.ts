@@ -1,4 +1,11 @@
 import type { RunTrigger } from './runContext';
+import {
+  NOT_SUPPORTED_MESSAGE,
+  tokenExchangeEnabled,
+  type TokenExchangeService,
+} from './tokenExchange';
+
+export { tokenExchangeEnabled };
 
 /**
  * One upstream's caller identity. `headers` receives the run context so the
@@ -12,20 +19,29 @@ export type McpRunAuthContext = {
   trigger: RunTrigger;
 };
 
+export type AuthHeadersResult =
+  | { ok: true; headers: Record<string, string> }
+  | { ok: false; message: string };
+
 export interface UpstreamAuthProvider {
   readonly type: McpAuthConfig['type'];
   /** Auth types that act as the run's initiator cannot serve runs without a user identity. */
   readonly needsUser: boolean;
-  /** Undefined when this auth type cannot be used yet. */
-  headers(ctx: McpRunAuthContext): Record<string, string> | undefined;
+  /**
+   * False when this upstream cannot be called yet (the second token exchange).
+   * Callers return the not-supported error and do not ask for headers.
+   */
+  readonly supported: boolean;
+  headers(ctx: McpRunAuthContext): Promise<AuthHeadersResult>;
   secrets(): readonly string[];
 }
 
 export type StaticAuthConfig = { type: 'static'; tokenEnv: string };
 export type NoneAuthConfig = { type: 'none' };
 /**
- * Parsed so access rules and errors can name it. The provider is not
- * implemented yet: calls return "not supported yet".
+ * Exchange the run's user access token for this upstream's audience (RFC 8693).
+ * `twoStageExchange` is parsed only: that second exchange is not implemented,
+ * and calls to such an upstream return the not-supported error.
  */
 export type TokenExchangeAuthConfig = {
   type: 'token-exchange';
@@ -45,24 +61,42 @@ export function authNeedsUser(auth: McpAuthConfig): boolean {
   return auth.type === 'token-exchange';
 }
 
-/**
- * Master switch for token exchange (`TOKEN_EXCHANGE_ENABLED`), off by default.
- * Only "true" and "false" are accepted.
- */
-export function tokenExchangeEnabled(env: NodeJS.ProcessEnv): boolean {
-  const raw = env.TOKEN_EXCHANGE_ENABLED?.trim();
-  if (!raw || raw === 'false') return false;
-  if (raw === 'true') return true;
-  throw new Error(`TOKEN_EXCHANGE_ENABLED must be "true" or "false" (got ${JSON.stringify(raw)})`);
-}
-
-export function createAuthProvider(auth: McpAuthConfig, env: NodeJS.ProcessEnv): UpstreamAuthProvider {
+export function createAuthProvider(
+  auth: McpAuthConfig,
+  env: NodeJS.ProcessEnv,
+  options: { exchange?: TokenExchangeService; upstreamName?: string } = {},
+): UpstreamAuthProvider {
+  const exchange = options.exchange;
   if (auth.type === 'none') {
-    return { type: 'none', needsUser: false, headers: () => ({}), secrets: () => [] };
+    return { type: 'none', needsUser: false, supported: true, headers: async () => ({ ok: true, headers: {} }), secrets: () => [] };
   }
   if (auth.type === 'token-exchange') {
-    // Extension point: the exchange provider plugs in here and uses ctx.runId / ctx.initiator.
-    return { type: 'token-exchange', needsUser: true, headers: () => undefined, secrets: () => [] };
+    if (auth.twoStageExchange) {
+      return {
+        type: 'token-exchange',
+        needsUser: true,
+        supported: false,
+        headers: async () => ({ ok: false, message: NOT_SUPPORTED_MESSAGE('upstream') }),
+        secrets: () => exchange?.secrets() ?? [],
+      };
+    }
+    if (!exchange) {
+      throw new Error(
+        'auth type token-exchange requires TOKEN_EXCHANGE_KEY, a token endpoint, TOKEN_EXCHANGE_CLIENT_ID, and TOKEN_EXCHANGE_CLIENT_SECRET when TOKEN_EXCHANGE_ENABLED=true',
+      );
+    }
+    return {
+      type: 'token-exchange',
+      needsUser: true,
+      supported: true,
+      headers: ctx =>
+        exchange.authorizationHeader(ctx.runId, {
+          name: options.upstreamName ?? 'upstream',
+          audience: auth.audience,
+          ...(auth.scope ? { scope: auth.scope } : {}),
+        }),
+      secrets: () => exchange.secrets(),
+    };
   }
   const token = env[auth.tokenEnv] ?? '';
   if (!token.trim()) {
@@ -71,7 +105,8 @@ export function createAuthProvider(auth: McpAuthConfig, env: NodeJS.ProcessEnv):
   return {
     type: 'static',
     needsUser: false,
-    headers: () => ({ Authorization: `Bearer ${token}` }),
+    supported: true,
+    headers: async () => ({ ok: true, headers: { Authorization: `Bearer ${token}` } }),
     secrets: () => [token],
   };
 }

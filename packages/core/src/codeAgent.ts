@@ -21,7 +21,10 @@ import {
   appendHumanAnswer,
   askHumanKind,
   createAskHumanSession,
+  createReauthSession,
+  reauthKind,
   registerAskHumanHandlers,
+  registerReauthHandlers,
   waitWithKind,
   type AskHumanSession,
   type HumanAnswer,
@@ -32,6 +35,14 @@ import {
 
 /** Replay marker: old histories complete immediately instead of waiting. */
 export const ASK_HUMAN_WAIT_PATCH = 'ask-human-wait';
+/**
+ * Replay marker for the user-ticket activity, the re-login wait, and token
+ * refresh while waiting. Histories recorded before this marker skip all of it.
+ */
+export const TOKEN_EXCHANGE_PATCH = 'token-exchange-ticket';
+
+const RENEWED_SPEC_NOTE =
+  '## Authorization renewed\nThe initiator signed in again. User authorization is available for this run.';
 
 export const MAX_SANDBOX_RETRIES = 2;
 const ATTEMPT_TTL_SECONDS = 45 * 60;
@@ -42,7 +53,18 @@ const MAX_BASH_LIST_CHARS = 500;
 type Artifact = { name: string; description?: string };
 
 export type CodeAgentWorkflowDeps = {
-  orchestrator: Pick<OrchestratorActivities, 'verifyGrant' | 'issueRunKey' | 'sourceFor' | 'revokeRunKey'>;
+  orchestrator: Pick<
+    OrchestratorActivities,
+    | 'verifyGrant'
+    | 'issueRunKey'
+    | 'sourceFor'
+    | 'revokeRunKey'
+    | 'acceptTicket'
+    | 'refreshUserTicket'
+    | 'reauthStatus'
+    | 'acceptReauthTicket'
+    | 'clearReauth'
+  >;
   git: Pick<OrchestratorActivities, 'pushAndOpenPR' | 'countAgentRevisions'> &
     Partial<Pick<OrchestratorActivities, 'branchLinks'>>;
   sandboxProvider: SandboxProvider;
@@ -191,6 +213,10 @@ export async function runCodeAgentWorkflow(
   const runtime = deps.runtime ?? defaultRuntime();
   const session = createAskHumanSession();
   registerAskHumanHandlers(runtime, session);
+  // Registered for the whole run so a reauth signal is not dropped between waits.
+  // The handler ignores it until the re-login session is armed or waiting.
+  const reauthSession = createReauthSession(session.stop);
+  registerReauthHandlers(runtime, reauthSession);
 
   const info = deps.workflowInfo();
   const verifiedGrant = await deps.orchestrator.verifyGrant({
@@ -230,6 +256,8 @@ export async function runCodeAgentWorkflow(
   let completedRounds = 0;
   let resumedFromWait = false;
   let outcome: CodeAgentResult | undefined;
+  let ticketAccepted = false;
+  let refreshIntervalMs: number | undefined;
 
   const execAgent = (agentHandle: SandboxHandle, roundSpec: string) =>
     deps.sandboxProvider.exec(agentHandle, {
@@ -294,12 +322,99 @@ export async function runCodeAgentWorkflow(
     if (issued) {
       await revokeKey({ waiting: true, reason: pending.reason });
     }
+    const tick = waitTick();
     return waitWithKind(runtime, {
       kind: askHumanKind(input.approvers),
       upsert: upsertSearchAttributes,
       state: session,
       timeoutMs,
+      ...(tick ?? {}),
     });
+  }
+
+  async function refreshTick(): Promise<void> {
+    // A failed refresh must not fail the run: the gateway reports it on the next call.
+    try {
+      await deps.orchestrator.refreshUserTicket({ runId });
+    } catch (error) {
+      runtime.log.warn('token refresh while waiting failed', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  function waitTick(): { tick: () => Promise<void>; tickIntervalMs?: number } | undefined {
+    if (!ticketAccepted) return undefined;
+    return {
+      tick: refreshTick,
+      ...(refreshIntervalMs !== undefined ? { tickIntervalMs: refreshIntervalMs } : {}),
+    };
+  }
+
+  /**
+   * After the current round, wait for a new ticket when this user or model run
+   * has been marked as needing a sign-in. Automatic runs never reach here:
+   * they have no accepted ticket. The sandbox handle is kept, same as ask_human.
+   */
+  async function maybeWaitForReauth(): Promise<'continue' | 'stopped' | 'renewed'> {
+    if (!ticketAccepted) return 'continue';
+    const status = await deps.orchestrator.reauthStatus({ runId });
+    if (!status.pending || (status.trigger !== 'user' && status.trigger !== 'model')) return 'continue';
+    reauthSession.pending = status.pending;
+    reauthSession.answer = undefined;
+    reauthSession.armed = true;
+    let revoked = false;
+    if (issued) {
+      await revokeKey({ waiting: true, reason: 'reauth' });
+      revoked = true;
+    }
+    if (handle) resumedFromWait = true;
+    let resultKind: 'continue' | 'stopped' | 'renewed' | undefined;
+    // No try/finally around this loop: `continue` would run a finally and drop
+    // a ticket that arrived while the previous one was being validated.
+    while (resultKind === undefined) {
+      const wait = await waitWithKind(runtime, {
+        kind: reauthKind(),
+        upsert: upsertSearchAttributes,
+        state: reauthSession,
+        timeoutMs,
+        ...(waitTick() ?? {}),
+      });
+      if (wait.status === 'stopped') {
+        resultKind = 'stopped';
+        break;
+      }
+      if (wait.status !== 'answered') {
+        await deps.orchestrator.clearReauth({ runId });
+        ticketAccepted = false;
+        if (revoked) await issueKey(Math.max(0, originalMaxTokens - usedTokens));
+        resultKind = 'continue';
+        break;
+      }
+      const ticket = wait.answer.ticket;
+      // Clear before the activity so a newer signal during validation is kept.
+      reauthSession.answer = undefined;
+      const accepted = await deps.orchestrator.acceptReauthTicket({
+        runId,
+        workflowId: info.workflowId,
+        requestedBy,
+        ticket,
+      });
+      if (!accepted.accepted) {
+        const again = await deps.orchestrator.reauthStatus({ runId });
+        if (again.pending) reauthSession.pending = again.pending;
+        continue;
+      }
+      spec = truncateHeadTail(`${spec}\n\n${RENEWED_SPEC_NOTE}`, MAX_SPEC_CHARS);
+      if (revoked) await issueKey(Math.max(0, originalMaxTokens - usedTokens));
+      verifyPassed = false;
+      lastVerify = undefined;
+      completedRounds = 0;
+      resultKind = 'renewed';
+    }
+    reauthSession.armed = false;
+    reauthSession.answer = undefined;
+    return resultKind ?? 'continue';
   }
 
   async function afterAnswer(answer: HumanAnswer) {
@@ -309,6 +424,22 @@ export async function runCodeAgentWorkflow(
     verifyPassed = false;
     lastVerify = undefined;
     completedRounds = 0;
+  }
+
+  // One patched() call per run. Old histories have no marker and take neither branch.
+  // The activity sees only ciphertext. With the switch off it does not decrypt.
+  if (runtime.patched(TOKEN_EXCHANGE_PATCH) && input.aiChatTicket) {
+    const accepted = await deps.orchestrator.acceptTicket({
+      runId,
+      workflowId: info.workflowId,
+      verified: verifiedGrant.verified,
+      requestedBy,
+      ticket: input.aiChatTicket,
+      maxTokens: originalMaxTokens,
+      ttlSeconds: Math.max(ttlSeconds, timeoutSeconds),
+    });
+    ticketAccepted = accepted.accepted === true;
+    if (accepted.refreshIntervalMs !== undefined) refreshIntervalMs = accepted.refreshIntervalMs;
   }
 
   if (coder && input.targetBranch) {
@@ -340,9 +471,9 @@ export async function runCodeAgentWorkflow(
     // Size TTL across failover attempts (which reset coder verify rounds from 1: up to
     // (MAX_SANDBOX_RETRIES + 1) * maxAttempts * 60m for coder, (MAX_SANDBOX_RETRIES + 1) * 45m
     // for researcher). Token budget stays shared across failover attempts; finally revokes immediately.
-    // MCP run context rides on the existing issueRunKey call: a new activity would change the
-    // command sequence and fail replay, extra activity arguments do not. The initiator comes only
-    // from a verified grant; input.aiChat on its own is caller-supplied and never trusted.
+    // MCP run context rides on issueRunKey. acceptTicket is behind TOKEN_EXCHANGE_PATCH,
+    // so a history recorded before that marker keeps this command sequence.
+    // The initiator comes only from a verified grant; input.aiChat on its own is never trusted.
     await issueKey(originalMaxTokens);
       const source = await deps.orchestrator.sourceFor({ repo: input.repo, branch: checkoutBranch });
 
@@ -367,13 +498,35 @@ export async function runCodeAgentWorkflow(
           }
 
           if (!coder) {
-            result = await execAgent(handle, spec);
+            while (!outcome) {
+              const before = await maybeWaitForReauth();
+              if (before === 'stopped') {
+                outcome = stoppedDuringRun(session, [...collectedArtifacts]);
+                break sandboxAttempts;
+              }
+              result = await execAgent(handle, spec);
+              if (session.stop.requested) {
+                outcome = stoppedDuringRun(session, [...collectedArtifacts]);
+                break sandboxAttempts;
+              }
+              const after = await maybeWaitForReauth();
+              if (after === 'stopped') {
+                outcome = stoppedDuringRun(session, [...collectedArtifacts]);
+                break sandboxAttempts;
+              }
+              if (after !== 'renewed') break;
+            }
             break;
           }
 
           coderWork: while (!outcome) {
             for (let round = 1; round <= maxAttempts; round++) {
               if (session.stop.requested) {
+                outcome = stoppedDuringRun(session, [...collectedArtifacts]);
+                break sandboxAttempts;
+              }
+              const before = await maybeWaitForReauth();
+              if (before === 'stopped') {
                 outcome = stoppedDuringRun(session, [...collectedArtifacts]);
                 break sandboxAttempts;
               }
@@ -408,6 +561,13 @@ export async function runCodeAgentWorkflow(
                 outcome = stoppedDuringRun(session, [...collectedArtifacts]);
                 break sandboxAttempts;
               }
+
+              const after = await maybeWaitForReauth();
+              if (after === 'stopped') {
+                outcome = stoppedDuringRun(session, [...collectedArtifacts]);
+                break sandboxAttempts;
+              }
+              if (after === 'renewed') continue coderWork;
 
               if (result.question && runtime.patched(ASK_HUMAN_WAIT_PATCH)) {
                 const pending: PendingQuestion = {

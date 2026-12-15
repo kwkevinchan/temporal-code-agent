@@ -9,6 +9,8 @@ import {
 } from './grant';
 import { resolveRunUpstreams, servableUpstreams, type McpGatewayConfig } from './mcp/config';
 import { resolveTrigger } from './mcp/runContext';
+import { decryptTicket, TicketError, type TicketHeader, type TicketPayload, type TicketTrigger } from './mcp/ticket';
+import { isReauthMark, type TokenExchangeService } from './mcp/tokenExchange';
 import type { LlmProxy } from './proxy';
 import { branchLinksFor, countAgentRevisions as countAgentCommits, isAllowed, pushPatch } from './git';
 import { PatchStore } from './patchStore';
@@ -31,6 +33,36 @@ export type McpRuntime = {
   publicUrl: string;
 };
 
+/** Ciphertext only. Plaintext tokens must not appear in activity arguments or results. */
+export type AcceptTicketArgs = {
+  runId: string;
+  workflowId: string;
+  verified: boolean;
+  requestedBy: string | null;
+  ticket?: string;
+  maxTokens: number;
+  ttlSeconds: number;
+};
+
+export type AcceptTicketResult = {
+  accepted: boolean;
+  trigger?: TicketTrigger;
+  refreshIntervalMs?: number;
+};
+
+export type ReauthStatus = {
+  trigger: 'user' | 'model' | 'automatic';
+  pending?: { upstream: string; at: string };
+};
+
+export type AcceptReauthArgs = {
+  runId: string;
+  workflowId: string;
+  requestedBy: string | null;
+  /** Ciphertext from the `reauth` signal. */
+  ticket: string;
+};
+
 export type RevokeRunKeyArgs = {
   runId: string;
   /** Extend the run row so it outlives this wait (never shortens). */
@@ -51,6 +83,7 @@ export function orchestratorActivities(
   discoveryOptions: SandboxDiscoveryOptions = {},
   mcp?: McpRuntime,
   runStore?: RunStore,
+  exchange?: TokenExchangeService,
 ) {
   return {
     async verifyGrant(args: VerifyGrantInput): Promise<VerifiedGrant & { upsertSearchAttributes?: boolean }> {
@@ -163,6 +196,143 @@ export function orchestratorActivities(
     }): Promise<number> {
       return countAgentCommits(args);
     },
+    /**
+     * Validate the user ticket and, when it is usable, store the ciphertext and
+     * the header trigger on the run row. The switch off skips decryption.
+     * The result never includes a token.
+     */
+    async acceptTicket(args: AcceptTicketArgs): Promise<AcceptTicketResult> {
+      const ticket = typeof args.ticket === 'string' && args.ticket.trim() ? args.ticket.trim() : undefined;
+      if (!exchange) {
+        if (ticket) console.warn('token exchange is disabled; ignoring the user ticket');
+        return { accepted: false };
+      }
+      const refreshIntervalMs = exchange.config.refreshIntervalMs;
+      if (!ticket) return { accepted: false, refreshIntervalMs };
+      const opened = openTicket(exchange, ticket);
+      if (!opened.ok) {
+        console.warn(`ignoring user ticket: ${opened.reason}`);
+        return { accepted: false, refreshIntervalMs };
+      }
+      if (!args.verified || !args.requestedBy) {
+        console.warn('ignoring user ticket: grant was not verified');
+        return { accepted: false, refreshIntervalMs };
+      }
+      if (opened.header.workflowId !== args.workflowId) {
+        console.warn('ignoring user ticket: workflow id does not match');
+        return { accepted: false, refreshIntervalMs };
+      }
+      if (opened.header.requestedBy !== args.requestedBy) {
+        console.warn('ignoring user ticket: requestedBy does not match');
+        return { accepted: false, refreshIntervalMs };
+      }
+      // exp is an intake deadline: checked once, here, when the ticket is accepted.
+      if (opened.header.exp * 1000 <= Date.now()) {
+        console.warn('ignoring user ticket: past its intake deadline');
+        return { accepted: false, refreshIntervalMs };
+      }
+      if (!opened.payload.refreshToken) {
+        console.warn('ignoring user ticket: no refresh token');
+        return { accepted: false, refreshIntervalMs };
+      }
+      if (!runStore) return { accepted: false, refreshIntervalMs };
+      const trigger = resolveTrigger({ ticketTrigger: opened.header.trigger });
+      await runStore.register({
+        runId: args.runId,
+        trigger,
+        initiator: args.requestedBy,
+        verified: true,
+        upstreams: mcp ? resolveRunUpstreams(mcp.config, true) : [],
+        maxTokens: args.maxTokens,
+        ttlMs: args.ttlSeconds * 1000,
+      });
+      await runStore.lockRun(args.runId, async record => {
+        if (!record) return { result: false };
+        if (typeof record.extra.ticket === 'string' && record.extra.ticket.length > 0) {
+          return { result: false };
+        }
+        return {
+          result: true,
+          update: { extra: { ...record.extra, ticket }, trigger: opened.header.trigger },
+        };
+      });
+      return { accepted: true, trigger: opened.header.trigger, refreshIntervalMs };
+    },
+    /** Refresh the stored user token while a run is waiting. No token in the result. */
+    async refreshUserTicket(args: { runId: string }): Promise<{ ok: boolean }> {
+      if (!exchange) return { ok: true };
+      const refreshed = await exchange.userAccessToken(args.runId, undefined, { force: true });
+      return { ok: refreshed.ok };
+    },
+    /** Whether the run is waiting for the initiator to sign in again. No token in the result. */
+    async reauthStatus(args: { runId: string }): Promise<ReauthStatus> {
+      const record = await runStore?.find(args.runId, { includeExpired: true });
+      if (!record) return { trigger: 'automatic' };
+      const pending = isReauthMark(record.extra.reauthRequired)
+        ? { upstream: record.extra.reauthRequired.upstream, at: record.extra.reauthRequired.at }
+        : undefined;
+      return { trigger: record.trigger, ...(pending ? { pending } : {}) };
+    },
+    /**
+     * Replace the stored ciphertext when a re-login ticket matches this run.
+     * An invalid ticket is ignored. The result is only `{ accepted }`.
+     */
+    async acceptReauthTicket(args: AcceptReauthArgs): Promise<{ accepted: boolean }> {
+      if (!exchange || !runStore) {
+        console.warn('ignoring reauth ticket: token exchange is disabled');
+        return { accepted: false };
+      }
+      const ticket = args.ticket.trim();
+      const opened = openTicket(exchange, ticket);
+      if (!opened.ok) {
+        console.warn(`ignoring reauth ticket: ${opened.reason}`);
+        return { accepted: false };
+      }
+      if (opened.header.workflowId !== args.workflowId) {
+        console.warn('ignoring reauth ticket: workflow id does not match');
+        return { accepted: false };
+      }
+      if (!args.requestedBy || opened.header.requestedBy !== args.requestedBy) {
+        console.warn('ignoring reauth ticket: requestedBy does not match');
+        return { accepted: false };
+      }
+      if (opened.header.trigger !== 'user' && opened.header.trigger !== 'model') {
+        console.warn('ignoring reauth ticket: trigger is not user or model');
+        return { accepted: false };
+      }
+      const record = await runStore.find(args.runId, { includeExpired: true });
+      if (!record || (record.trigger !== 'user' && record.trigger !== 'model')) {
+        console.warn('ignoring reauth ticket: run has no user trigger');
+        return { accepted: false };
+      }
+      // exp is an intake deadline: checked once, here, when the re-login ticket is accepted.
+      if (opened.header.exp * 1000 <= Date.now()) {
+        console.warn('ignoring reauth ticket: past its intake deadline');
+        return { accepted: false };
+      }
+      if (!opened.payload.refreshToken) {
+        console.warn('ignoring reauth ticket: no refresh token');
+        return { accepted: false };
+      }
+      await runStore.lockRun(args.runId, async current => {
+        if (!current) return { result: false };
+        const extra: Record<string, unknown> = { ...current.extra, ticket };
+        delete extra.reauthRequired;
+        return { result: true, update: { extra, trigger: opened.header.trigger } };
+      });
+      return { accepted: true };
+    },
+    /** Drop the re-login mark and the stored ticket so the run continues without user authorization. */
+    async clearReauth(args: { runId: string }): Promise<void> {
+      if (!runStore) return;
+      await runStore.lockRun(args.runId, async record => {
+        if (!record) return { result: undefined };
+        const extra = { ...record.extra };
+        delete extra.reauthRequired;
+        delete extra.ticket;
+        return { result: undefined, update: { extra } };
+      });
+    },
     async revokeRunKey(args: RevokeRunKeyArgs): Promise<{ usedTokens: number }> {
       const revoked = await proxy?.revoke(args.runId);
       if (!runStore) return { usedTokens: revoked?.used ?? 0 };
@@ -182,7 +352,26 @@ export function orchestratorActivities(
       if (args.waiting !== undefined) {
         await runStore.setWaiting(args.runId, args.waiting);
       }
+      if (args.waiting === null) {
+        // Final revoke: the run ended. Drop its in-memory tokens and stored ticket.
+        await exchange?.forgetRun(args.runId);
+      }
       return { usedTokens };
     },
   };
+}
+
+function openTicket(
+  exchange: TokenExchangeService,
+  ticket: string,
+): { ok: true; header: TicketHeader; payload: TicketPayload } | { ok: false; reason: string } {
+  try {
+    const opened = decryptTicket(exchange.config.key, ticket);
+    return { ok: true, header: opened.header, payload: opened.payload };
+  } catch (error) {
+    if (error instanceof TicketError && error.code === 'unsupported') {
+      return { ok: false, reason: 'unsupported alg or enc' };
+    }
+    return { ok: false, reason: 'could not decrypt' };
+  }
 }

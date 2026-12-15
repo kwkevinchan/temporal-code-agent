@@ -4,26 +4,32 @@ import { ActivityFailure, ApplicationFailure, TimeoutFailure, type SearchAttribu
 import { MAX_SANDBOX_RETRIES, runCodeAgentWorkflow, type CodeAgentWorkflowDeps } from './codeAgent';
 import type { PatchRef } from './config';
 import { readInput } from './input';
-import type { IssueRunKeyArgs } from './orchestrator/activities';
+import type { AcceptTicketArgs, AcceptTicketResult, IssueRunKeyArgs, ReauthStatus } from './orchestrator/activities';
 import type { VerifiedGrant, VerifyGrantInput } from './orchestrator/grant';
 import { FakeSandboxProvider } from './sandbox/fakeProvider';
-import type { PendingQuestion, WaitRuntime } from './wait';
+import type { PendingQuestion, PendingReauth, WaitRuntime } from './wait';
 
 type WaitAction =
   | { type: 'timeout' }
+  | { type: 'tick' }
   | { type: 'answer'; answer: string; answeredBy?: string }
   | { type: 'stop'; reason?: string; stoppedBy?: string }
+  | { type: 'reauth'; ticket: string }
   | { type: 'inspect'; onWait: (api: TestWaitHandle) => void; then: WaitAction };
 
 type TestWaitHandle = {
   pending: () => PendingQuestion | undefined;
+  pendingReauth: () => PendingReauth | undefined;
   fireAnswer: (payload: unknown) => void;
   fireStop: (payload: unknown) => void;
+  fireReauth: (payload: unknown) => void;
   upserts: SearchAttributes[];
   logs: string[];
 };
 
-function createTestRuntime(options: { patched?: boolean; actions?: WaitAction[] } = {}): WaitRuntime & TestWaitHandle {
+function createTestRuntime(
+  options: { patched?: boolean; tokenExchange?: boolean; actions?: WaitAction[]; clock?: { now: number } } = {},
+): WaitRuntime & TestWaitHandle {
   const handlers = new Map<string, (...args: unknown[]) => unknown>();
   const upserts: SearchAttributes[] = [];
   const logs: string[] = [];
@@ -32,11 +38,15 @@ function createTestRuntime(options: { patched?: boolean; actions?: WaitAction[] 
     upserts,
     logs,
     pending: () => handlers.get('pendingQuestion')?.() as PendingQuestion | undefined,
+    pendingReauth: () => handlers.get('pendingReauth')?.() as PendingReauth | undefined,
     fireAnswer: payload => {
       handlers.get('humanAnswer')?.(payload);
     },
     fireStop: payload => {
       handlers.get('stopRun')?.(payload);
+    },
+    fireReauth: payload => {
+      handlers.get('reauth')?.(payload);
     },
   };
 
@@ -49,16 +59,29 @@ function createTestRuntime(options: { patched?: boolean; actions?: WaitAction[] 
       handle.fireAnswer({ answer: action.answer, answeredBy: action.answeredBy });
       return true;
     }
+    if (action.type === 'reauth') {
+      handle.fireReauth({ ticket: action.ticket });
+      return true;
+    }
     if (action.type === 'stop') {
       handle.fireStop({ reason: action.reason, stoppedBy: action.stoppedBy });
       return true;
+    }
+    if (action.type === 'timeout' && options.clock) {
+      // Jump past any human-answer timeout so a wait that also ticks can end.
+      options.clock.now += 48 * 60 * 60 * 1000;
     }
     return false;
   }
 
   const runtime: WaitRuntime & TestWaitHandle = {
     ...handle,
-    patched: () => options.patched !== false,
+    patched: (id: string) => {
+      if (options.patched === false) return false;
+      if (id === 'token-exchange-ticket') return options.tokenExchange === true;
+      return true;
+    },
+    ...(options.clock ? { now: () => options.clock!.now } : {}),
     upsertSearchAttributes: attrs => {
       upserts.push(attrs);
     },
@@ -110,7 +133,7 @@ function makeDeps(
     changeNumber?: number;
     revisionCount?: number;
     revokeUsedTokens?: number[];
-    wait?: { patched?: boolean; actions?: WaitAction[] };
+    wait?: { patched?: boolean; tokenExchange?: boolean; actions?: WaitAction[]; clock?: { now: number } };
     onVerifyGrant?: (runtime: WaitRuntime & TestWaitHandle) => void;
   } = {},
 ) {
@@ -118,6 +141,9 @@ function makeDeps(
   const calls = {
     verified: [] as VerifyGrantInput[],
     issued: [] as IssueRunKeyArgs[],
+    tickets: [] as AcceptTicketArgs[],
+    reauthTickets: [] as string[],
+    refreshes: [] as string[],
     sources: [] as Array<{ repo: string; branch: string }>,
     revoked: [] as string[],
     pushed: [] as Array<{
@@ -189,6 +215,28 @@ function makeDeps(
         const usedTokens = sequence[Math.min(revokeIndex, sequence.length - 1)];
         revokeIndex += 1;
         return { usedTokens };
+      },
+      async acceptTicket(args) {
+        events.push('acceptTicket');
+        calls.tickets.push(args);
+        return { accepted: false };
+      },
+      async refreshUserTicket(args) {
+        events.push('refreshUserTicket');
+        calls.refreshes.push(args.runId);
+        return { ok: true };
+      },
+      async reauthStatus() {
+        events.push('reauthStatus');
+        return { trigger: 'automatic' };
+      },
+      async acceptReauthTicket(args) {
+        events.push('acceptReauthTicket');
+        calls.reauthTickets.push(args.ticket);
+        return { accepted: false };
+      },
+      async clearReauth() {
+        events.push('clearReauth');
       },
     },
     git: {
@@ -1240,4 +1288,243 @@ test('leaving the wait clears ApprovalGroups when approvers were set', async () 
   await runCodeAgentWorkflow([{ ...baseCoderInput, approvers: ['group:platform'] }], deps);
   assert.deepEqual(runtime.upserts[0], { ApprovalPending: [true], ApprovalGroups: ['group:platform'] });
   assert.deepEqual(runtime.upserts[1], { ApprovalPending: [false], ApprovalGroups: [] });
+});
+
+const researcherInput = {
+  subagentType: 'researcher',
+  workspaceKey: 'billing',
+  repo: 'owner/repo',
+  baseBranch: 'main',
+  spec: 'Where is foo implemented?',
+};
+
+const USER_TOKEN = 'user-access-token-value';
+const REFRESH_TOKEN = 'user-refresh-token-value';
+
+function installAcceptedTicket(
+  deps: CodeAgentWorkflowDeps,
+  events: string[],
+  calls: { tickets: AcceptTicketArgs[]; reauthTickets: string[] },
+  statuses: ReauthStatus[],
+  accept: (ticket: string) => boolean,
+) {
+  let statusIndex = 0;
+  deps.orchestrator.acceptTicket = async args => {
+    events.push('acceptTicket');
+    calls.tickets.push(args);
+    const result: AcceptTicketResult = { accepted: true, trigger: 'user', refreshIntervalMs: 60_000 };
+    return result;
+  };
+  deps.orchestrator.reauthStatus = async () => {
+    events.push('reauthStatus');
+    const status = statuses[Math.min(statusIndex, statuses.length - 1)] ?? { trigger: 'user' as const };
+    statusIndex += 1;
+    return status;
+  };
+  deps.orchestrator.acceptReauthTicket = async args => {
+    events.push('acceptReauthTicket');
+    calls.reauthTickets.push(args.ticket);
+    return { accepted: accept(args.ticket) };
+  };
+}
+
+const idle: ReauthStatus = { trigger: 'user' };
+const pendingReauth: ReauthStatus = {
+  trigger: 'user',
+  pending: { upstream: 'people', at: '2026-12-15T00:00:00.000Z' },
+};
+
+test('a patched run with no ticket does not accept one and never enters the re-login wait', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: { summary: 'Found implementation in src/foo.ts', artifacts: [] },
+  });
+  const { deps, calls, events, runtime } = makeDeps(sandbox, { wait: { tokenExchange: true } });
+  const result = await runCodeAgentWorkflow([researcherInput], deps);
+  assert.equal(result.summary, 'Found implementation in src/foo.ts');
+  assert.deepEqual(events, ['verifyGrant', 'issueRunKey', 'create', 'exec', 'revokeRunKey', 'kill']);
+  assert.equal(calls.tickets.length, 0);
+  assert.equal(calls.refreshes.length, 0);
+  assert.equal(runtime.upserts.some(attrs => 'ReauthPending' in attrs), false);
+});
+
+test('ticket ciphertext is passed to acceptTicket and a rejected ticket does not change the run', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: { summary: 'still automatic', artifacts: [] },
+  });
+  const cipher = 'header..iv.cipher.tag';
+  const { deps, calls, events } = makeDeps(sandbox, { wait: { tokenExchange: true } });
+  const result = await runCodeAgentWorkflow([{ ...researcherInput, aiChatTicket: cipher }], deps);
+  assert.equal(result.summary, 'still automatic');
+  assert.equal(calls.tickets.length, 1);
+  assert.equal(calls.tickets[0].ticket, cipher);
+  assert.equal(calls.tickets[0].workflowId, 'wf-demo-1');
+  assert.equal(JSON.stringify(calls.tickets).includes(USER_TOKEN), false);
+  assert.deepEqual(events, ['verifyGrant', 'acceptTicket', 'issueRunKey', 'create', 'exec', 'revokeRunKey', 'kill']);
+});
+
+test('an unpatched history ignores a ticket and does not call acceptTicket', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: { summary: 'old history', artifacts: [] },
+  });
+  const { deps, calls, events } = makeDeps(sandbox, {
+    wait: { patched: false, tokenExchange: true },
+  });
+  await runCodeAgentWorkflow([{ ...researcherInput, aiChatTicket: 'cipher' }], deps);
+  assert.equal(calls.tickets.length, 0);
+  assert.deepEqual(events, ['verifyGrant', 'issueRunKey', 'create', 'exec', 'revokeRunKey', 'kill']);
+});
+
+test('reauth signal with a valid ticket starts another round and keeps the sandbox', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: (_handle, input, call) => ({
+      summary: call === 1 ? 'first' : `second:${input.spec.includes('Authorization renewed')}`,
+      artifacts: [],
+    }),
+  });
+  const { deps, calls, events, runtime } = makeDeps(sandbox, {
+    wait: { tokenExchange: true, actions: [{ type: 'reauth', ticket: 'cipher-renewed' }] },
+  });
+  installAcceptedTicket(deps, events, calls, [idle, pendingReauth, idle, idle], () => true);
+  const result = await runCodeAgentWorkflow([{ ...researcherInput, aiChatTicket: 'cipher-start' }], deps);
+  assert.match(result.summary, /second:true/);
+  assert.equal(sandbox.executed.length, 2);
+  assert.match(sandbox.executed[1].input.spec, /## Authorization renewed/);
+  assert.match(sandbox.executed[1].input.spec, /signed in again/);
+  assert.deepEqual(calls.reauthTickets, ['cipher-renewed']);
+  assert.equal(events.filter(event => event === 'kill').length, 1);
+  assert.ok(events.indexOf('kill') > events.lastIndexOf('exec'));
+  assert.equal(events.filter(event => event === 'create').length, 1);
+  assert.deepEqual(
+    runtime.upserts.filter(attrs => 'ReauthPending' in attrs),
+    [{ ReauthPending: [true] }, { ReauthPending: [false] }],
+  );
+  assert.equal(JSON.stringify(calls.reauthTickets).includes(USER_TOKEN), false);
+  assert.equal(JSON.stringify(result).includes(REFRESH_TOKEN), false);
+});
+
+test('an invalid reauth ticket is ignored and a later valid ticket resumes', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: { summary: 'after', artifacts: [] },
+  });
+  let seen: PendingReauth | undefined;
+  const { deps, calls, events } = makeDeps(sandbox, {
+    wait: {
+      tokenExchange: true,
+      actions: [
+        {
+          type: 'inspect',
+          onWait: api => {
+            seen = api.pendingReauth();
+          },
+          then: { type: 'reauth', ticket: 'bad-cipher' },
+        },
+        { type: 'reauth', ticket: 'good-cipher' },
+      ],
+    },
+  });
+  installAcceptedTicket(
+    deps,
+    events,
+    calls,
+    [idle, pendingReauth, pendingReauth, idle, idle],
+    ticket => ticket === 'good-cipher',
+  );
+  await runCodeAgentWorkflow([{ ...researcherInput, aiChatTicket: 'cipher-start' }], deps);
+  assert.deepEqual(seen, pendingReauth.pending);
+  assert.deepEqual(calls.reauthTickets, ['bad-cipher', 'good-cipher']);
+  assert.equal(sandbox.executed.length, 2);
+  assert.match(sandbox.executed[1].input.spec, /Authorization renewed/);
+});
+
+test('a malformed reauth signal does not resume, and timeout continues without authorization', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: { summary: 'kept going', artifacts: [] },
+  });
+  const clock = { now: 5_000_000 };
+  const { deps, calls, events } = makeDeps(sandbox, {
+    wait: {
+      tokenExchange: true,
+      clock,
+      actions: [
+        {
+          type: 'inspect',
+          onWait: api => api.fireReauth({ ticket: '  ' }),
+          then: { type: 'timeout' },
+        },
+      ],
+    },
+  });
+  installAcceptedTicket(deps, events, calls, [idle, pendingReauth], () => true);
+  const result = await runCodeAgentWorkflow([{ ...researcherInput, aiChatTicket: 'cipher-start' }], deps);
+  assert.equal(result.summary, 'kept going');
+  assert.equal(sandbox.executed.length, 1);
+  assert.equal(calls.reauthTickets.length, 0);
+  assert.ok(events.includes('clearReauth'));
+  assert.equal(events.filter(event => event === 'reauthStatus').length, 2);
+  assert.equal(runtimeHasReauthLeft(events), true);
+});
+
+function runtimeHasReauthLeft(events: string[]): boolean {
+  const clear = events.indexOf('clearReauth');
+  const lastStatus = events.lastIndexOf('reauthStatus');
+  return clear !== -1 && lastStatus < clear;
+}
+
+test('stopRun ends the re-login wait without clearing the ticket and without killing the sandbox early', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: { summary: 'round', artifacts: [] },
+  });
+  const { deps, calls, events } = makeDeps(sandbox, {
+    wait: { tokenExchange: true, actions: [{ type: 'stop', stoppedBy: 'user:erin', reason: 'enough' }] },
+  });
+  installAcceptedTicket(deps, events, calls, [idle, pendingReauth], () => true);
+  const result = await runCodeAgentWorkflow([{ ...researcherInput, aiChatTicket: 'cipher-start' }], deps);
+  assert.equal(result.reason, 'stopped');
+  assert.match(result.summary, /user:erin/);
+  assert.equal(events.includes('clearReauth'), false);
+  assert.equal(events.filter(event => event === 'kill').length, 1);
+  assert.equal(events.filter(event => event === 'create').length, 1);
+  assert.ok(events.indexOf('kill') > events.indexOf('revokeRunKey'));
+});
+
+test('waiting refreshes the ticket on each tick, then a failed refresh is picked up as a re-login wait', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: (_handle, _input, call) =>
+      call === 1
+        ? { summary: 'stuck', artifacts: [], question: 'which?' }
+        : { summary: 'done', artifacts: [], patchRef: samplePatchRef },
+    verifyResult: { passed: true, steps: [{ command: 'npm test', ok: true, exitCode: 0, output: 'ok' }] },
+  });
+  const { deps, calls, events, runtime } = makeDeps(sandbox, {
+    wait: {
+      tokenExchange: true,
+      actions: [
+        { type: 'tick' },
+        { type: 'answer', answer: 'use v2', answeredBy: 'user:alice' },
+        { type: 'tick' },
+        { type: 'reauth', ticket: 'cipher-renewed' },
+      ],
+    },
+  });
+  installAcceptedTicket(
+    deps,
+    events,
+    calls,
+    [idle, idle, pendingReauth, idle, idle],
+    () => true,
+  );
+  const result = await runCodeAgentWorkflow([{ ...baseCoderInput, aiChatTicket: 'cipher-start' }], deps);
+  assert.equal(calls.refreshes.length, 2);
+  assert.ok(result.summary.includes('done'));
+  assert.match(sandbox.executed[1].input.spec, /Human answer/);
+  assert.match(sandbox.executed[1].input.spec, /Authorization renewed/);
+  assert.equal(events.filter(event => event === 'refreshUserTicket').length, 2);
+  assert.deepEqual(
+    runtime.upserts.filter(attrs => 'ReauthPending' in attrs),
+    [{ ReauthPending: [true] }, { ReauthPending: [false] }],
+  );
+  assert.equal(
+    runtime.upserts.some(attrs => 'ApprovalPending' in attrs && attrs.ReauthPending),
+    false,
+  );
 });

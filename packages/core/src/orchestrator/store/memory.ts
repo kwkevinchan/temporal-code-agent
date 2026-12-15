@@ -14,6 +14,7 @@ import type {
   OrchestratorStores,
   RunKeyRecord,
   RunKeyStore,
+  RunLockUpdate,
   RunRecord,
   RunRegister,
   RunStore,
@@ -144,6 +145,7 @@ export class MemoryMcpRunStore implements McpRunStore {
 
 export class MemoryRunStore implements RunStore {
   private readonly runs = new Map<string, RunRecord>();
+  private readonly chains = new Map<string, Promise<unknown>>();
 
   constructor(private readonly now: () => number = Date.now) {}
 
@@ -202,9 +204,43 @@ export class MemoryRunStore implements RunStore {
     record.waitReason = waiting.reason;
   }
 
+  async lockRun<T>(
+    runId: string,
+    fn: (record: RunRecord | undefined) => Promise<{ result: T; update?: RunLockUpdate }>,
+  ): Promise<T> {
+    return this.lock(runId, async () => {
+      // Re-read after the mutex is ours so a refresh that just committed is visible.
+      const record = await this.find(runId, { includeExpired: true });
+      const out = await fn(record);
+      const live = this.runs.get(runId);
+      if (live && out.update) applyRunUpdate(live, out.update);
+      return out.result;
+    });
+  }
+
   async sweepExpired(nowMs = this.now()): Promise<number> {
     return dropExpired(this.runs, record => record.expiresAt, nowMs);
   }
+
+  private lock<T>(runId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.chains.get(runId) ?? Promise.resolve();
+    const run = prev.then(fn, fn);
+    const tail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.chains.set(runId, tail);
+    // Drop the entry once this is still the last link, so ended runs do not pile up.
+    void tail.then(() => {
+      if (this.chains.get(runId) === tail) this.chains.delete(runId);
+    });
+    return run;
+  }
+}
+
+function applyRunUpdate(record: RunRecord, update: RunLockUpdate) {
+  if (update.extra) record.extra = { ...update.extra };
+  if (update.trigger) record.trigger = update.trigger;
 }
 
 export class MemoryMcpCallLogStore implements McpCallLogStore {
@@ -316,13 +352,15 @@ export class MemoryMcpCallLogStore implements McpCallLogStore {
   private lock<T>(runId: string, fn: () => Promise<T>): Promise<T> {
     const prev = this.chains.get(runId) ?? Promise.resolve();
     const run = prev.then(fn, fn);
-    this.chains.set(
-      runId,
-      run.then(
-        () => undefined,
-        () => undefined,
-      ),
+    const tail = run.then(
+      () => undefined,
+      () => undefined,
     );
+    this.chains.set(runId, tail);
+    // Drop the entry once this is still the last link, so ended runs do not pile up.
+    void tail.then(() => {
+      if (this.chains.get(runId) === tail) this.chains.delete(runId);
+    });
     return run;
   }
 }

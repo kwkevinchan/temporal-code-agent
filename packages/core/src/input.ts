@@ -8,10 +8,16 @@ import {
 import { truncateHeadTail } from './truncate';
 
 export type Envelope = {
-  /** Written by ai-chat, never by the model. */
+  /** Written by the chat service, never by the model. */
   aiChat?: { requestedBy: string; approvedBy: string };
-  /** Short-lived HMAC grant written by ai-chat; verified by orchestrator.verifyGrant. */
+  /** Short-lived HMAC grant written by the chat service; verified by orchestrator.verifyGrant. */
   aiChatGrant?: string;
+  /**
+   * Encrypted user-authorization ticket (JWE ciphertext). Same trust rule as
+   * `aiChat` and `aiChatGrant`: only the last trusted argument counts.
+   * Stripped from the body so it never becomes part of the agent spec.
+   */
+  aiChatTicket?: string;
 };
 
 export type CodeAgentInput = Envelope & {
@@ -51,9 +57,10 @@ function optional<T>(value: unknown, parse: (value: unknown) => T): T | undefine
 /**
  * Turns the workflow arguments into one input.
  *
- * Models often send `args` as a JSON string. ai-chat then appends its envelope
- * and grant as one more argument, and it cannot clean fields inside the string.
- * So with more than one argument only the last one is trusted for them.
+ * Models often send `args` as a JSON string. The chat service then appends its
+ * envelope, grant, and ticket as one more argument, and it cannot clean fields
+ * inside the string. So with more than one argument only the last one is trusted
+ * for them. A lone JSON string is untrusted.
  */
 export function readInput(args: unknown[]): CodeAgentInput {
   const first = typeof args[0] === 'string' ? JSON.parse(args[0]) : args[0];
@@ -65,8 +72,11 @@ export function readInput(args: unknown[]): CodeAgentInput {
   const alone = args.length === 1 && typeof args[0] !== 'string';
   const trusted = (alone ? body : args.length > 1 ? args[args.length - 1] : {}) as Envelope;
   const { aiChat, aiChatGrant } = trusted;
+  const aiChatTicket =
+    typeof trusted.aiChatTicket === 'string' && trusted.aiChatTicket.trim() ? trusted.aiChatTicket.trim() : undefined;
   delete body.aiChat;
   delete body.aiChatGrant;
+  delete body.aiChatTicket;
   const missing = FIELDS.filter(key => typeof body[key] !== 'string' || !body[key]);
   if (missing.length > 0) throw new Error(`Missing input: ${missing.join(', ')}`);
   const subagentType =
@@ -151,6 +161,7 @@ export function readInput(args: unknown[]): CodeAgentInput {
     spec,
     aiChat,
     aiChatGrant,
+    ...(aiChatTicket ? { aiChatTicket } : {}),
     ...(verifyCommands ? { verifyCommands } : {}),
     ...(verifyCwd ? { verifyCwd } : {}),
     ...(maxVerifyAttempts !== undefined ? { maxVerifyAttempts } : {}),
