@@ -113,12 +113,15 @@ export type WrittenPatch = {
  * patch to `patchPath`, computing its byte length and SHA-256 on the fly.
  * Returns `undefined` when nothing changed.
  */
+const QUESTION_PATH = '.code-agent/question.md';
+
 export async function writePatchFile(
   worktreePath: string,
   patchPath: string,
   maxBytes = DEFAULT_MAX_PATCH_BYTES,
 ): Promise<WrittenPatch | undefined> {
-  await git(worktreePath, 'add', '-A');
+  await git(worktreePath, 'add', '-A', '--', '.', `:(exclude)${QUESTION_PATH}`);
+  await git(worktreePath, 'reset', '-q', 'HEAD', '--', QUESTION_PATH).catch(() => undefined);
   const hash = createHash('sha256');
   const out = createWriteStream(patchPath);
   let bytes = 0;

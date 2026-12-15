@@ -1,8 +1,9 @@
 import { ApplicationFailure, Context } from '@temporalio/activity';
 import { spawn } from 'node:child_process';
 import { chmod, readFile, rm } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 import {
+  MAX_QUESTION_CHARS,
   parseMaxPatchBytes,
   type AgentResult,
   type PatchRef,
@@ -19,6 +20,22 @@ import { runVerify } from './verify';
 import { changedFiles, lockFile, prepare, touch, withLock, writePatchFile, type WrittenPatch } from './workspace';
 
 const DEFAULT_HEARTBEAT_MS = Number(process.env.HEARTBEAT_MS ?? 30_000);
+const QUESTION_REL = '.code-agent/question.md';
+
+async function readAndDeleteQuestion(workdir: string): Promise<string | undefined> {
+  const file = join(workdir, QUESTION_REL);
+  let text: string;
+  try {
+    text = await readFile(file, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  }
+  await rm(file, { force: true }).catch(() => {});
+  const trimmed = text.trim();
+  if (!trimmed) return undefined;
+  return truncateHeadTail(trimmed, MAX_QUESTION_CHARS);
+}
 
 export type ActivityContextLike = {
   heartbeat: (details?: unknown) => void;
@@ -125,15 +142,16 @@ export function createSandboxActivities(deps: SandboxActivitiesDeps = {}) {
         const summary = truncateHeadTail(runResult.summary, 2000);
         if (writes) {
           const artifacts = runResult.bashLog.map(line => ({ name: 'bash', description: line }));
+          const question = await readAndDeleteQuestion(input.path);
           const maxPatchBytes = parseMaxPatchBytes(process.env.MAX_PATCH_BYTES);
           const patchPath = `${input.path}.patch`;
           const written = await writePatchFile(input.path, patchPath, maxPatchBytes);
           if (!written) {
-            return { summary, artifacts };
+            return { summary, artifacts, ...(question ? { question } : {}) };
           }
           try {
             const patchRef = await uploadPatchFile(input, written);
-            return { summary, artifacts, patchRef };
+            return { summary, artifacts, patchRef, ...(question ? { question } : {}) };
           } finally {
             await rm(written.filePath, { force: true }).catch(() => {});
           }

@@ -1,6 +1,12 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
-import { isAgentBranch, parseLlmConfig, parseSandboxShard, sandboxQueue } from './config';
+import {
+  isAgentBranch,
+  parseLlmConfig,
+  parseSandboxShard,
+  parseUpsertSearchAttributes,
+  sandboxQueue,
+} from './config';
 
 test('rendezvous hashing distributes workspaces evenly across sandboxes', () => {
   const sandboxes = ['agent-sandbox-0', 'agent-sandbox-1', 'agent-sandbox-2', 'agent-sandbox-3'];
@@ -101,6 +107,16 @@ test('parseLlmConfig requires LLM_BASE_URL, LLM_API_KEY, and LLM_MODEL with no d
     () => parseLlmConfig({ LLM_BASE_URL: 'https://llm.example.com/v1', LLM_API_KEY: 'k', LLM_MODEL: '   ' }),
     /Missing required LLM environment variable\(s\): LLM_MODEL$/,
   );
+});
+
+test('parseUpsertSearchAttributes defaults on and treats false/off/0/no as off', () => {
+  assert.equal(parseUpsertSearchAttributes(undefined), true);
+  assert.equal(parseUpsertSearchAttributes(''), true);
+  assert.equal(parseUpsertSearchAttributes('true'), true);
+  assert.equal(parseUpsertSearchAttributes('false'), false);
+  assert.equal(parseUpsertSearchAttributes('OFF'), false);
+  assert.equal(parseUpsertSearchAttributes('0'), false);
+  assert.equal(parseUpsertSearchAttributes('no'), false);
 });
 
 test('isAgentBranch accepts code-agent/* names and rejects traversal or other prefixes', () => {
