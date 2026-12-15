@@ -94,7 +94,7 @@ LLM_BASE_URL=... LLM_API_KEY=... LLM_MODEL=... docker compose -f deploy/docker-c
 ## Documentation
 
 - [Configuration reference](./docs/configuration.md) — Environment variables, Helm chart value mappings, `extraEnv` overrides, LLM, grant verification, Git host, and store configuration
-- [Workflow input and human wait](./docs/revise-and-human-wait.md) — Revise mode (`targetBranch`, `maxRevisions`, `MAX_SPEC_CHARS`) and human wait (`pendingQuestion`, `humanAnswer`, `stopRun`, search attributes)
+- [Revise mode and human wait](./docs/revise-and-human-wait.md) — Revise mode (`targetBranch`, `maxRevisions`, `MAX_SPEC_CHARS`) and human wait (`pendingQuestion`, `humanAnswer`, `stopRun`, search attributes)
 - [Read-only repository access](./docs/repository-access.md) — Per-run repository allowlists and `request_repo_access` (`REPO_ACCESS_ENABLED`)
 - [Repository memory](./docs/repository-memory.md) — Durable `.ai-chat/memory/*.md` conventions and post-push memory commits (`REPO_MEMORY_ENABLED`)
 - [MCP gateway](./docs/mcp-gateway.md) — Gateway schema, upstream access rules, limits, call log, and per-call write-tool approvals

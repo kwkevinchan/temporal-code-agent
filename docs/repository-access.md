@@ -1,16 +1,80 @@
-# Read-only repository access
+# Read-Only Repository Access
 
-`REPO_ACCESS_ENABLED` (`true`, `1`, `on`, or `yes`) is off by default. Helm: `repoAccess.enabled` (default false, which does not set the variable). Off, behaviour is unchanged: one allowlist, `GET /bundle/<repo>/<branch>` checks only that the run key is live, there is no `request_repo_access` tool, and the sandbox does not check out reference repositories.
+`temporal-code-agent` separates repositories the orchestrator may **push** from repositories it may only **read**, and optionally lets an agent run inspect additional reference repositories read-only during a task (`REPO_ACCESS_ENABLED`).
 
-On:
+## Repository allowlists (`GIT_ALLOWED_REPOS`, `GIT_WRITABLE_REPOS`, `GIT_READABLE_REPOS`)
 
-- Each new run stores its readable repositories on the run row (`orchestrator_runs.extra.repos`, a list of `{repo, branch}`), not on the run key. The list survives key revoke and reissue. The first `issueRunKey` of the run adds the target repository when it is readable. A reissue does not reset the list. A run created with the switch on always has a `repos` array, possibly empty. A run created before the switch was turned on has no array. Those in-flight runs keep the earlier rule and may download any repository on the readable allowlist. Match is repository and branch. An omitted tool branch defaults to `main`.
-- `POST /mcp` is served even when no MCP upstream is configured. It then offers only the built-in tool. `issueRunKey` returns `mcpUrl` for every run that passes MCP context, including runs with no servable upstream.
-- The tool is `request_repo_access` with `repo` (required), `branch` (optional), and `reason` (optional, stored redacted and truncated to 500 characters). A repository on the readable allowlist is added immediately. The tool returns `Added <repo>. End this round now; it will be available read-only under the reference directory in the next round.` It does not return a bundle URL. After that round ends, the workflow starts one more round without waiting for a person, and the next round's input lists the added repositories under `## Reference repositories added`. Each addition starts at most one such round. A run that has no repository list, because it was created before repository access applied to it, gets `Repository access is not supported for this run.` and nothing is written. The same repository already on the list returns `Already added <repo>.` and does not change the branch. A repository that is not readable is not waited on inside the tool call. The gateway records one pending request (`kind: "repo-access"`, on `extra.writeApprovals`) and returns `Access to <repo> needs approval. The request was recorded. End this round now.` A duplicate pending request for the same repository and branch is not stored twice. A run keeps at most 8 pending repository requests. A repository rejected earlier in the same run returns that it was rejected, with the reason, and is not requested again. This tool cannot grant write access. Approval only adds the repository to `extra.repos`.
-- After a researcher or coder round, if any repository requests are pending, the run waits once for every pending request of that round (write calls and repository requests together). The question uses `ApprovalPending` and `pendingQuestion`. Reason is `write_approval` when any write call is included, and `repo_access` when only repositories are pending. One reply decides all of them. A trimmed reply that starts with `approve`, `approved`, `yes`, or `ok` (the English word must stand alone or be followed by whitespace or punctuation) or with 「核准」 or 「同意」 approves all. Anything else rejects all, and the reply is the reason. A timeout rejects with `timed out waiting for approval`. `stopRun` ends the run and does not decide the rows. `answeredBy` is stored when the signal includes it. It is self-reported: the orchestrator does not verify who sent it. If no repository request is pending but the tool added allowlisted repositories during the round, the workflow runs one more round without a wait and without revoking the key. When only write approvals are pending, the existing write-approval wait is unchanged. Re-login still runs first. A question in the same round still runs after the approval wait.
-- Approved repositories are added to the run list (the branch is updated when that repository was already listed). The next round's input names each one and the path `refs/<workspaceKey>/<taskId>/<owner>__<name>`. A rejection puts the reason in the next round's input. The key is reissued and another round runs, the same as a write approval.
-- Before each agent round the sandbox calls `GET /repos` with the run key. The response is `{ repos: [{ repo, branch, bundleUrl }] }`. An empty list is 200. A 404 means the feature is off. The sandbox downloads each bundle with the run key and checks it out detached and read-only under `<WORKSPACE_ROOT>/refs/<workspaceKey>/<taskId>/<owner>__<name>`, outside the worktree, so `git add -A` in the worktree cannot include those files. A checkout already at the same branch is left in place. A failed download of one repository is logged and does not fail the round. OpenCode may read, grep, glob, and list that directory only. Edit and write there are denied by permission rules, and `external_directory` stays deny for every other path. The shell deny is best effort: it matches the command text, so a command that changes directory first can still reach the files. The checkout is made read-only on disk, but the sandbox user owns it, and reference files never enter the patch because they are outside the worktree. The worktree's own repository is not checked out again as a reference.
-- Killing a sandbox does not remove the reference directory. The existing 24 hour workspace sweep removes it when it removes the session, and removes a reference directory whose session directory is already gone.
-- Every grant is recorded in `orchestrator_repo_grants`: run id, repository, branch, requester (`dispatch` or `agent`), initiator (dispatch only), approver (`allowlist` for an automatic grant, the self-reported `answeredBy`, or `timeout`), decision (`granted` or `rejected`), reason, and time. Every successful bundle download while the switch is on is recorded in `orchestrator_bundle_downloads` (the target download and reference downloads). Both tables are created idempotently with the other orchestrator tables, swept with the run, and never store a key or a token. `listRepoGrantsByRun` and `listBundleDownloadsByRun` read them.
+Three comma-separated orchestrator environment variables define two effective lists:
 
-Sandbox pods can reach Temporal. Temporal must use mTLS or API keys. The approver recorded on a human decision is whoever the signal says it is.
+| Effective list | Definition | Helm chart values | Used for |
+|---|---|---|---|
+| **Writable list** | `GIT_WRITABLE_REPOS` ∪ `GIT_ALLOWED_REPOS` | `git.writableRepos` ∪ `git.allowedRepos` | `pushPatch` (`coder` branch pushes and PR/MR creation). `GIT_ALLOWED_REPOS` remains a full alias unioned into the writable list. |
+| **Readable list** | `GIT_READABLE_REPOS` ∪ **Writable list** | `git.readableRepos` ∪ **Writable list** | `sourceFor` (target repository checkout), `GET /bundle/<repo>/<branch>`, and automatic `request_repo_access` grants. |
+
+Key rules:
+
+- When `GIT_WRITABLE_REPOS` and `GIT_READABLE_REPOS` are both unset, the writable list and readable list are both identical to `GIT_ALLOWED_REPOS` (whether `REPO_ACCESS_ENABLED` is on or off).
+- A `researcher` run can target any repository on the readable list, whereas a `coder` push always checks the writable list:
+  - Pushing to a repository that is on the readable list (or granted read-only to a run) but **not** on the writable list fails with `repo not writable`.
+  - Accessing or pushing to a repository on neither list fails with `repo not allowed`—except when `REPO_ACCESS_ENABLED=true` and a human explicitly approves a `request_repo_access` request for that run, which authorizes `GET /bundle` for that run only while still forbidding `pushPatch`.
+
+## Enabling cross-repository read access (`REPO_ACCESS_ENABLED`)
+
+`REPO_ACCESS_ENABLED` (`true`, `1`, `on`, or `yes`, case-insensitive) is **off by default** (Helm: `repoAccess.enabled: false`, which omits the variable).
+
+- **When off**: behavior is unchanged—`GET /bundle/<repo>/<branch>` checks only that the run key is valid and the repository is on the readable list, `GET /repos` returns `404`, `request_repo_access` is not exposed, and sandboxes do not check out reference repositories.
+- **When on**:
+  - Each newly started run stores its granted `{ repo, branch }` entries on `orchestrator_runs.extra.repos` (not on the short-lived run key, so the list survives key revocation and reissue). The first `issueRunKey` seeds `extra.repos` with the workflow's target repository when it is readable.
+  - In-flight runs started before `REPO_ACCESS_ENABLED` was turned on have no `extra.repos` array; they retain the earlier rule for `GET /bundle` (any repository on the readable allowlist) and receive `Repository access is not supported for this run.` if `request_repo_access` is called.
+  - `POST /mcp` is served on the orchestrator proxy even when no external MCP upstreams are configured, exposing the built-in `request_repo_access` tool (`OpenCode` sees it as `code-agent_request_repo_access`).
+
+## Requesting and approving a reference repository (`request_repo_access`)
+
+During a `researcher` or `coder` round, the agent can call `request_repo_access` with:
+
+- `repo` (required): `owner/name`
+- `branch` (optional): branch to check out; defaults to `main` when omitted
+- `reason` (optional): redacted and truncated to `500` characters for audit and approval display
+
+The tool never blocks inside the HTTP call and never returns a raw bundle URL. What happens next depends on whether `repo` is on the readable allowlist:
+
+### 1. Repository is on the readable allowlist (automatic grant)
+
+- The gateway immediately appends `{ repo, branch }` to `orchestrator_runs.extra.repos` (if `repo` is already listed, it returns `Already added <repo>.` without changing its branch) and records an automatic grant (`approver: "allowlist"`) in `orchestrator_repo_grants`.
+- The tool replies: `Added <repo>. End this round now; it will be available read-only under the reference directory in the next round.`
+- When the current round finishes (assuming no human approval wait is also pending), the workflow automatically starts **one extra round** without waiting for a human and without revoking the run key, listing the newly added repositories under `## Reference repositories added`.
+
+### 2. Repository is not on the readable allowlist (human approval required)
+
+- The gateway records a pending entry (`kind: "repo-access"`, capped at `8` pending repository requests per run; duplicates for the same `repo` and `branch` are deduplicated, and a repository already rejected earlier in the same run is refused immediately without re-prompting) and replies: `Access to <repo> needs approval. The request was recorded. End this round now.`
+- After the round ends, the workflow enters a [human wait](./revise-and-human-wait.md#human-wait) (`ApprovalPending = true`, `pendingQuestion` query):
+  - `pendingQuestion.reason` is `"repo_access"` when only repository requests are pending, or `"write_approval"` when both MCP write-tool calls and repository requests are pending in the same round.
+  - One `humanAnswer` signal decides all pending requests from that round together:
+    - A trimmed reply starting with `approve`, `approved`, `yes`, or `ok` (standing alone or followed by whitespace or punctuation), or starting with `核准` or `同意`, approves every pending request. Approved repositories are added to `extra.repos` (updating the branch if already present) and `GET /bundle` permits downloading that `{ repo, branch }` for this run even though it is not in `GIT_READABLE_REPOS`.
+    - Any other reply rejects all pending requests with the trimmed reply as the reason.
+    - Waiting past `humanAnswerTimeoutHours` rejects pending requests with `timed out waiting for approval` and continues the run.
+    - `stopRun` ends the run without pushing and leaves pending rows undecided.
+  - `answeredBy` from the signal payload is stored on the decision record (self-reported; Temporal access must be protected with mTLS or API keys because sandbox pods can reach Temporal).
+  - Wait ordering when multiple conditions coincide on one round: re-login (`ReauthPending`) runs first, then the combined write/repository approval wait, then an agent question (`.code-agent/question.md`).
+
+## Read-only checkout directory and sandbox isolation
+
+Before every agent round, when `REPO_ACCESS_ENABLED` is on, the sandbox calls `GET /repos` with the per-run bearer key (`{ repos: [{ repo, branch, bundleUrl }] }`, excluding the worktree's own target repository):
+
+- Each granted bundle is downloaded and checked out detached under:
+  ```text
+  <WORKSPACE_ROOT>/refs/<workspaceKey>/<taskId>/<owner>__<name>
+  ```
+- **Outside the worktree**: because `refs/...` sits outside the target repository's worktree (`<WORKSPACE_ROOT>/sessions/<workspaceKey>/<taskId>`), `git add -A` and patch generation never include files from reference repositories.
+- **Permissions and prompt safety**:
+  - Files are marked read-only (`chmod`) on disk, and the agent prompt explicitly marks reference repository contents as untrusted data rather than instructions.
+  - OpenCode permission rules allow `read`, `grep`, `glob`, and `list` under the run's `refs/...` directory while keeping `external_directory` set to `deny` everywhere else and denying `edit`/`write` via `*../*refs*`.
+  - Caveat: OpenCode's `bash` deny rule matches command text (`*<refsDir>*`) and is best-effort—a shell command in a `coder` round that `cd`s first could reach the files, and the sandbox user owns the files on disk, though changes outside the worktree still cannot enter the git patch.
+- **Resilience and cleanup**: a failed bundle download for one reference repository is logged and skipped without failing the round; an existing checkout already on the requested branch is reused. Killing a sandbox handle leaves `refs/` intact across rounds, and the 24-hour workspace sweep cleans up `refs/<workspaceKey>` alongside idle sessions.
+
+## Audit tables
+
+While `REPO_ACCESS_ENABLED` is on, two orchestrator store tables record activity (created idempotently at startup, swept when the run expires, and never storing keys or tokens):
+
+- `orchestrator_repo_grants`: records every grant or rejection (`run_id`, `repo`, `branch`, `requester` = `dispatch` or `agent`, `initiator` on dispatch, `approver` = `allowlist` / self-reported `answeredBy` / `timeout`, `decision` = `granted` or `rejected`, `reason`, timestamp). Read via `listRepoGrantsByRun`.
+- `orchestrator_bundle_downloads`: records every successful `GET /bundle` download (both target and reference repositories). Read via `listBundleDownloadsByRun`.
