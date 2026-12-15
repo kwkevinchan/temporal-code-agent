@@ -1,15 +1,38 @@
-# MCP gateway
+# MCP Gateway
 
-The orchestrator can expose `POST /mcp` (MCP Streamable HTTP, no session) on the same proxy as `/v1`. The sandbox sees one remote MCP server. Its tools are named `<upstream>__<tool>`. The run key is the only credential the sandbox holds; it is never forwarded upstream.
+The orchestrator can expose `POST /mcp` (stateless MCP Streamable HTTP, protocol `2025-06-18`) on the same proxy listener as `/v1`. Each sandbox sees a single remote MCP server whose tools are namespaced as `<upstream>__<tool>`. The sandbox authenticates with its short-lived per-run bearer key; that key is never forwarded upstream, and sandboxes never hold upstream credentials.
 
-The gateway is off unless `MCP_UPSTREAMS_FILE` (a path, what the chart mounts) or `MCP_UPSTREAMS` (inline JSON) is set, or `REPO_ACCESS_ENABLED` is on. Setting both upstream variables is an error. When none of those is set, sandboxes are not given an `mcpUrl` and `POST /mcp` returns 404 `mcp gateway is disabled` without checking the key. With repository access on and no upstream config, `/mcp` is still served and lists only `request_repo_access`. `MCP_PUBLIC_URL` is the URL handed to sandboxes. If it is unset, a trailing `/v1` on `LLM_PUBLIC_URL` is replaced with `/mcp`.
+## Activation and URLs
 
-## Config
+The `/mcp` endpoint is disabled unless at least one of the following is configured:
+
+- `MCP_UPSTREAMS_FILE` — path to a JSON config file (mounted automatically at `/etc/mcp/upstreams.json` when `mcp.enabled: true` in the Helm chart).
+- `MCP_UPSTREAMS` — inline JSON config string (for Docker Compose or local runs only; setting both `MCP_UPSTREAMS_FILE` and `MCP_UPSTREAMS` fails startup).
+- `REPO_ACCESS_ENABLED` — when on without upstream config, `/mcp` is still served and exposes only the built-in `request_repo_access` tool (see [Read-only repository access](./repository-access.md)).
+
+When none of those is active, `issueRunKey` omits `mcpUrl` and `POST /mcp` returns `404 mcp gateway is disabled` without checking the key.
+
+`MCP_PUBLIC_URL` (Helm: `mcp.publicUrl`) sets the URL handed to sandboxes. When unset, the orchestrator derives it by replacing a trailing `/v1` on `LLM_PUBLIC_URL` with `/mcp` (startup fails if `MCP_PUBLIC_URL` is unset and `LLM_PUBLIC_URL` does not end with `/v1`).
+
+## Configuration schema
+
+Unknown fields anywhere in the gateway document fail startup.
 
 ```json
 {
-  "limits": { "maxCallsPerRun": 30, "maxResponseBytes": 16384, "maxRunBytes": 262144, "timeoutMs": 10000 },
-  "access": { "default": "all", "byAction": { "temporal:start-workflow": ["docs"] }, "unverified": [] },
+  "limits": {
+    "maxCallsPerRun": 30,
+    "maxResponseBytes": 16384,
+    "maxRunBytes": 262144,
+    "timeoutMs": 10000
+  },
+  "access": {
+    "default": "all",
+    "byAction": {
+      "temporal:start-workflow": ["docs", "knowledge"]
+    },
+    "unverified": []
+  },
   "upstreams": [
     {
       "name": "docs",
@@ -24,51 +47,167 @@ The gateway is off unless `MCP_UPSTREAMS_FILE` (a path, what the chart mounts) o
 }
 ```
 
-`name` matches `^[a-z0-9][a-z0-9-]{0,31}$` so the `__` separator stays unambiguous. `tools` is the allowlist. `writeApproval` is `"off"` (the default) or `"per-call"`; any other value fails startup. `limits` on an upstream override the document defaults, which override the built-in defaults (30 calls per run, 16 KiB per response, 256 KiB per run, 10 s per call). The document-level `maxCallsPerRun` and `maxRunBytes` cap the whole run across all upstreams; an upstream's own `maxCallsPerRun` and `maxRunBytes` cap only that upstream's calls within the run. Unknown fields fail startup. A static `tokenEnv` must already be set in the environment; the chart fills it from `mcp.staticTokens`. `auth.type` `none` sends no `Authorization` header.
+### Upstream fields
 
-`token-exchange` (`audience`, optional `scope`, optional boolean `twoStageExchange` and optional `backstageAuthUrl` for Backstage upstreams that exchange the run's Keycloak token for a Backstage user token) is guarded by the master switch `TOKEN_EXCHANGE_ENABLED` (default `false`; Helm `tokenExchange.enabled`). With the switch off, a config that has a `token-exchange` upstream fails startup with an error that names the variable. With it on, both single-stage and `twoStageExchange: true` upstreams are served. See [Token exchange](./token-exchange.md).
+- `name` (required): must match `^[a-z0-9][a-z0-9-]{0,31}$`. Because `__` separates `<upstream>__<tool>`, upstream names cannot contain underscores.
+- `url` (required): `http://` or `https://` MCP Streamable HTTP endpoint.
+- `tools` (required): allowlist of read-only tool names exposed from this upstream (each matching `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$` without `__`). Tools not in `tools` or `writeTools` are hidden and uncallable.
+- `writeTools` (optional, default `[]`): tool names treated as write operations in addition to any tool whose upstream MCP annotations declare `readOnlyHint: false` or `destructiveHint: true`.
+- `writeApproval` (optional, default `"off"`): `"off"` or `"per-call"`. Any other value fails chart rendering and startup. **Always quote `"off"` in YAML** (`writeApproval: "off"`): unquoted `off` is parsed as boolean `false` in YAML 1.1 and rejected by the Helm chart.
+- `limits` (optional): per-upstream overrides on top of document-level `limits`.
+- `auth` (required): upstream authentication (`none`, `static`, or `token-exchange`).
 
-## Which upstreams a run may call
+## Upstream authentication modes
 
-This comes from orchestrator config, not from the grant. Grant claims are a fixed set of strings in the grant library; adding a claim would need a new release of that library, so the grant is unchanged.
+### 1. `none` (unauthenticated upstream)
 
-Two separate things decide what a run may do:
+Sends no `Authorization` header to the upstream. May be granted to both verified runs and `access.unverified` runs.
 
-- **Whether the grant was verified** decides the initiator and the access list. With a verified grant the initiator is its `requestedBy` and the run gets `access.byAction[<grant action>]` when present, otherwise `access.default` (a list of upstream names or `"all"`). The grant verifier only accepts grants for its configured action (`temporal:start-workflow`), so that is the action every verified run has. Without a verified grant (`ALLOW_UNVERIFIED_RUNS`, CI or review triggers) there is no initiator: `aiChat.requestedBy` on the input is caller-supplied and is never used as the initiator. Those runs get `access.unverified`, which defaults to none and may only name upstreams whose auth does not act as a user (`static`, `none`); naming a `token-exchange` upstream there fails startup.
-- **The trigger** (`user`, `model` or `automatic`) decides whether auth that acts as the user may be used. `user` and `model` come only from the encrypted ticket's protected header. A run without a valid ticket is `automatic`. An `automatic` call to a `token-exchange` upstream returns `This run was triggered automatically and has no user identity, so upstream "<name>" cannot be used.` and is logged as `denied`. A `user` or `model` run whose ticket cannot be used returns `This run has no user authorization, so upstream "<name>" cannot be used.` `resolveTrigger` in `mcp/runContext.ts` is the one place the trigger is computed.
+```yaml
+mcp:
+  enabled: true
+  config:
+    access:
+      default: [notes]
+      unverified: [notes]
+    upstreams:
+      - name: notes
+        url: http://notes.internal.svc:8443/mcp
+        tools: [search, read_note]
+        auth:
+          type: none
+```
 
-A name that is not a configured upstream fails startup. Omitted `access` means verified runs get every upstream and unverified runs get none.
+### 2. `static` (shared bearer token from a Kubernetes Secret)
 
-The gateway reads run-level context only through `RunContextSource.get(runId) -> { initiator, verified, trigger, upstreams }`. That is backed by `orchestrator_runs` (trigger, initiator, verified, upstream list, accumulated token usage, waiting metadata, expiry, and `extra`). `extra.ticket` is the encrypted user ticket (ciphertext only). `extra.reauthRequired` is set when the initiator must sign in again. `extra.writeApprovals` is the list of write-tool approval requests; the arguments on each request are redacted and are never a plaintext token. `issueRunKey` registers the row insert-once (`ON CONFLICT DO NOTHING`), so a later key reissue does not change initiator, verified, the upstream list, the trigger, the ticket, or the approval list. Reissuing a key extends the row's expiry to cover the new key TTL and never shortens it. Rows written before this table existed may still sit in `orchestrator_mcp_runs`; the gateway reads those as a fallback and the old table is not dropped. Nothing about MCP is stored on the run key. `issueRunKey` adds `mcpUrl` to the activity result when the run has an upstream the gateway can serve, and also when repository access is enabled, even if no upstream is servable. A run that does not pass MCP context still gets no `mcpUrl`. A question's answer text is not stored on the run table. A write-approval decision stores only the status, an optional reason, and `answeredBy` when the signal included it. Plaintext tokens are not stored on the run row, in workflow history, or in the call log.
+Sends `Authorization: Bearer <token>` using an environment variable named by `auth.tokenEnv` (matching `^[A-Z_][A-Z0-9_]*$`). Startup fails if that variable is unset or blank.
+
+Create the Kubernetes Secret first, then map the environment variable name under `mcp.staticTokens` so the chart injects a `secretKeyRef` into the orchestrator pod:
+
+```sh
+kubectl -n code-agent create secret generic mcp-docs \
+  --from-literal=token='replace-with-upstream-token'
+```
+
+```yaml
+mcp:
+  enabled: true
+  staticTokens:
+    MCP_TOKEN_DOCS:
+      secretName: mcp-docs
+      key: token
+  config:
+    access:
+      default: [docs]
+      unverified: []
+    upstreams:
+      - name: docs
+        url: https://mcp.example.com/mcp
+        tools: [search]
+        writeApproval: "off"
+        auth:
+          type: static
+          tokenEnv: MCP_TOKEN_DOCS
+```
+
+### 3. `token-exchange` (initiating user's identity)
+
+In single-stage mode, refreshes the initiating user's Keycloak token from the ticket when needed and exchanges it for the upstream `audience` (RFC 8693, optional `scope`). With `twoStageExchange: true` (optional `backstageAuthUrl`), refreshes the user's Keycloak token when needed and sends it directly to Backstage's `keycloak-bearer` refresh endpoint for a Backstage user token (`audience` is still required by the schema).
+
+Requires `tokenExchange.enabled: true` (`TOKEN_EXCHANGE_ENABLED=true`); leaving `tokenExchange.enabled: false` fails both Helm chart rendering and orchestrator startup. Because `token-exchange` acts as a user, it cannot be listed in `access.unverified`. See [Token exchange](./token-exchange.md) for the Keycloak, Secret, and Backstage setup steps.
+
+```yaml
+tokenExchange:
+  enabled: true
+  existingSecret: keycloak-orchestrator
+  clientId: orchestrator
+  tokenUrl: https://keycloak.example.com/realms/example/protocol/openid-connect/token
+  keySecret: token-exchange-key
+  keySecretKey: TOKEN_EXCHANGE_KEY
+
+mcp:
+  enabled: true
+  config:
+    access:
+      default: [knowledge]
+      unverified: []
+    upstreams:
+      - name: knowledge
+        url: http://backstage.backstage.svc:7007/api/mcp-actions/v1/code-agent-knowledge
+        tools:
+          - knowledge.search
+          - knowledge.get_doc_outline
+          - knowledge.read_section
+        auth:
+          type: token-exchange
+          audience: orchestrator
+          twoStageExchange: true
+```
+
+## Upstream access rules (`access`)
+
+Which upstreams a run may call is determined by orchestrator configuration (not grant claims) along two axes:
+
+1. **Grant verification (`default`, `byAction`, `unverified`)**:
+   - **Verified grant**: the run's initiator is `grant.requestedBy`. The run receives `access.byAction[<grant action>]` when configured (the Backstage grant verifier accepts action `temporal:start-workflow`), or `access.default` otherwise (an array of upstream names or `"all"`).
+   - **Unverified run** (`ALLOW_UNVERIFIED_RUNS=true`, such as CI revise triggers): there is no trusted initiator (`input.aiChat.requestedBy` is caller-supplied and ignored). The run receives `access.unverified` (default `[]`). `access.unverified` may only reference `none` or `static` upstreams; naming a `token-exchange` upstream there fails startup.
+   - If `access` is omitted entirely, verified runs receive `"all"` and unverified runs receive `[]`. Referencing an unknown upstream name fails startup.
+2. **Run trigger (`user`, `model`, or `automatic`)**:
+   - `user` and `model` come exclusively from a validated encrypted user ticket's protected JWE header; any run without an accepted ticket has trigger `automatic`.
+   - Calling a `token-exchange` upstream from a run without a verified grant (no `initiator`) returns `This run was triggered automatically and has no user identity, so upstream "<name>" cannot be used.` and logs outcome `denied`.
+   - Calling a `token-exchange` upstream from a verified run that has no accepted ticket (`trigger: "automatic"`, for example when token exchange is off on the chat side), or from a `user` or `model` run whose ticket was cleared after a re-login timeout, returns `This run has no user authorization, so upstream "<name>" cannot be used.`
+
+Run-level MCP context (`trigger`, `initiator`, `verified`, `upstreams`, `extra.ticket`, `extra.reauthRequired`, `extra.writeApprovals`) is stored insert-once (`ON CONFLICT DO NOTHING`) in `orchestrator_runs` when `issueRunKey` runs, never on the run key itself. Reissuing a key after a wait extends the row's expiry without altering identity, upstream permissions, ticket state, or approval state (`orchestrator_mcp_runs` is read only as a legacy fallback).
 
 ## Limits and the call log
 
-Call and byte totals are derived from `orchestrator_mcp_calls`, not from the run key, so reissuing a key does not reset them. A forwarded call (`success`, `error`, `timeout`, an in-flight `pending` row, and `over_limit` when the response itself was too large) counts as one call. `blocked`, `denied`, and `over_limit` with `bytes = 0` (rejected before the call) are logged and do not count. Bytes are the sum of the `bytes` column on the counted rows.
+### Limits
 
-Postgres takes `pg_advisory_xact_lock(hashtextextended(run_id, 0))` and inserts the `pending` row before the upstream call, so two replicas cannot both pass the call cap. The lock is not held for the whole call: two in-flight responses can together pass the byte cap, and the one that lands second is still recorded. The memory store serializes the same check per run id. Exceeding a limit returns a tool error (`isError: true`) and the run continues. `tools/list` does not spend the budget. One upstream failing `tools/list` is skipped and logged; the rest of the list is still returned.
+| Limit | Built-in default | Hard ceiling | Scope |
+|---|---|---|---|
+| `maxCallsPerRun` | `30` | `10000` | Document-level caps total calls across all upstreams; upstream-level caps calls to that upstream. |
+| `maxResponseBytes` | `16384` (16 KiB) | `8388608` (8 MiB) | Maximum upstream response payload for a single `tools/call`. |
+| `maxRunBytes` | `262144` (256 KiB) | `33554432` (32 MiB) | Cumulative response bytes per run (document-wide and/or per upstream). |
+| `timeoutMs` | `10000` (10 s) | `120000` (120 s) | Per-call upstream HTTP timeout. |
 
-The call log keeps one row per `tools/call`, including denied and blocked calls: run, initiator, upstream, tool, params, result count (upstream content items, or 0 when the gateway produced the result), bytes, duration ms, and outcome `success | blocked | over_limit | timeout | error | denied`. Params are redacted (the run key, the static token, bearer tokens, JWTs, and obvious token prefixes) and then truncated. Rows older than 30 days are deleted by the same sweep as the other stores. Tokens are not written to the log or to errors returned to the sandbox.
+- Call and byte usage are summed from `orchestrator_mcp_calls`, so revoking and reissuing a run key does not reset quotas.
+- Forwarded calls (`success`, `error`, `timeout`, in-flight `pending`, and `over_limit` where an upstream response exceeded `maxResponseBytes`) count toward `maxCallsPerRun` and `maxRunBytes`. Pre-flight rejections (`blocked`, `denied`, and `over_limit` with `bytes = 0`) are logged without consuming quota. `tools/list` does not consume quota, and a failing upstream during `tools/list` is logged and skipped so remaining tools still load.
+- On PostgreSQL, `pg_advisory_xact_lock(hashtextextended(run_id, 0))` serializes `pending` row insertion across orchestrator replicas so concurrent calls cannot exceed `maxCallsPerRun` (two simultaneous in-flight responses can together cross `maxRunBytes`, and both are recorded). Exceeding a limit returns a normal MCP tool error (`isError: true`) without crashing the run.
+
+### Call log (`orchestrator_mcp_calls`)
+
+Every `tools/call` attempt writes one row to `orchestrator_mcp_calls` and is retained for **30 days**:
+
+- **What is stored**: `run_id`, `initiator`, `upstream`, `tool`, redacted and truncated `params` (up to `4000` characters), `result_count` (upstream content items, or `0` for gateway-generated errors), response `bytes`, `duration_ms`, and `outcome` (`success | blocked | over_limit | timeout | error | denied`).
+- **What is never stored**: `redactText` scrubs exact known secrets (the sandbox run key, `static` upstream tokens, and tokens tracked by `TokenExchangeService`—user access/refresh tokens and exchanged Keycloak or Backstage tokens), JWTs (`eyJ...`), `Bearer <token>` values, and strings matching known secret token prefixes (`sk`, `rk`, `ghp`, `gho`, `github_pat`, `xox[baprs]`, `AKIA`) before writing to the call log, approval records, or error messages returned to the sandbox.
 
 ## Untrusted results and write tools
 
-Text from an upstream is wrapped as `<untrusted-content source="<upstream>__<tool>">` with a one-line notice that it is data, not instructions. A marker inside the body is neutralized so it cannot close the wrapper early. Non-text content is dropped and replaced with `[non-text content omitted (<type>)]`.
+### Untrusted output wrapping
 
-Write tools stay off unless that upstream sets `writeApproval` to `"per-call"`. A tool is a write when it is named in `writeTools`, or when the upstream annotations set `readOnlyHint: false` or `destructiveHint: true`. Missing annotations are not treated as a write. A tool is listed or callable only when its name is in `tools` or `writeTools`; an annotation write that is in neither stays hidden.
+Every text item returned by an upstream tool is wrapped with a one-line data-only notice and `<untrusted-content source="<upstream>__<tool>">...</untrusted-content>`. Any `<untrusted-content` or `</untrusted-content` marker inside the upstream payload is neutralized with a zero-width character so it cannot close the wrapper early. Non-text MCP content items (such as images or binary blobs) are dropped and replaced with `[non-text content omitted (<type>)]`.
 
-With `"off"` (the default, including when the field is omitted), write tools are not listed and are not forwarded. The call returns `Tool "<name>" is a write tool, and this upstream does not allow write tools.` and is logged as `blocked`. It does not count toward the call or byte budget.
+### Write-tool classification and `writeApproval`
 
-With `"per-call"`, that upstream's write tools are listed under the usual `<upstream>__<tool>` name. A call is not forwarded and does not wait inside the tool call. The gateway records one pending request on the run row (`extra.writeApprovals`: id, upstream, tool, arguments, `argsHash`, `requestedAt`, status `pending`) and returns `Approval requested for "<upstream>__<tool>". End this round now; the call will run after a person approves it.` The call is logged as `blocked` and does not count toward the budget. Arguments are stored redacted the same way as call-log params, for display only. Matching uses `argsHash`, the SHA-256 of the canonical JSON of the original arguments, so two calls whose arguments differ only inside a redacted span (for example `skeleton-service` and `sky-payments-prod`) are different calls and each needs its own approval. The redacted arguments are not truncated: a redacted record longer than 4000 characters is refused and not stored. A run keeps at most 16 pending requests; a further distinct call is refused with a message that it was not recorded. The same upstream, tool, and arguments, while a request is still pending, return the approval-requested message again and do not add a second row.
+A tool is classified as a **write tool** when:
 
-After the agent round (researcher and coder), the workflow reads those pending requests. If any are pending, the run waits on the same human-wait kind as a question: search attribute `ApprovalPending` is true, and `approvers` are copied to `ApprovalGroups`. The run key is revoked for the wait and reissued when it ends. `pendingQuestion` uses reason `write_approval` and lists each call (upstream, tool, redacted arguments) together with how to approve or reject. The timeout is `humanAnswerTimeoutHours` (default 12).
+- Its name is listed in the upstream's `writeTools`, **or**
+- The upstream server's `tools/list` annotations explicitly set `readOnlyHint: false` or `destructiveHint: true` (omitted annotations are treated as read-only).
 
-`humanAnswer` approves every pending request captured for that wait only when the answer text, trimmed, starts with an approval word: `approve`, `approved`, `yes`, or `ok` in any case, or 「核准」 or 「同意」. An English word must be the whole reply or be followed by whitespace or punctuation, so `okay` or `yesterday` do not approve. Everything else rejects the requests, and the trimmed reply is the reason, for example `no`, `please don't`, or `reject: not now`. `answeredBy` is recorded when the signal includes it (it is self-reported). `stopRun` keeps its meaning and ends the run; it does not mark the rows approved or rejected. The approval drawer's approve button sends `humanAnswer` and its reject button sends `stopRun`, so the drawer's approve button approves only when its reply text starts with an approval word. A timeout rejects the pending requests with the reason `timed out waiting for approval` and the run continues.
+In all cases, a tool must still appear in `tools` or `writeTools` to be listed or callable; an unallowlisted write tool remains hidden.
 
-The next round uses the same sandbox. When the calls were approved, the round input names each one and tells the agent to call it again with the same arguments. The gateway then forwards that exact call once, marks the approval `used`, and counts it toward the limits. The call budget is reserved before the approval is consumed, so a call refused by the call or byte limit keeps its approval. The result is still wrapped as untrusted content. A later call with the same arguments needs a new approval. Different arguments need their own approval. When the calls were rejected, the round input includes the reason and says the calls were not approved. The researcher runs this extra round too; without a write-approval wait it still ends after its round (unless a re-login renewed it). A human question in the same round is handled after the write-approval wait. A re-login that is also pending is handled first. A renewed sign-in still skips a question from that round.
+- **`writeApproval: "off"` (default)**: write tools on that upstream are omitted from `tools/list` and blocked on `tools/call` (`Tool "<name>" is a write tool, and this upstream does not allow write tools.`, logged as `blocked`, zero budget used). Remember to quote `"off"` in YAML (`writeApproval: "off"`).
+- **`writeApproval: "per-call"`**: write tools are listed as `<upstream>__<tool>`, and every distinct invocation requires a fresh human approval.
 
-`classifyTool` returns `allow` for a write only when the caller has already consumed one unused approval for those exact arguments. `"off"` never does that. Tokens are not written to the approval record, the call log, or the tool result. `extra.writeApprovals` keeps every pending and approved entry, and only the last 20 used or rejected entries.
+### Per-call write approval lifecycle
 
-## Chart
-
-`mcp.enabled` defaults to false. When true, `mcp.config` is rendered into a ConfigMap mounted at `/etc/mcp/upstreams.json`, `MCP_UPSTREAMS_FILE` is set, `mcp.publicUrl` becomes `MCP_PUBLIC_URL` when non-empty, and each `mcp.staticTokens` entry is an env var from an existing Secret. `charts/temporal-code-agent/ci/mcp-gateway-values.yaml` is an example render, not a default. A sample that points at a Backstage MCP actions server lives in `examples/backstage/mcp-gateway.md`.
-
-Backstage as an upstream: Backstage's `externalAccess` (jwks) treats a token exchanged from Keycloak as an external service principal, not as a user. To call Backstage as the initiating user, use `token-exchange` with `"twoStageExchange": true` and the Backstage keycloak-bearer provider module; see [Token exchange](./token-exchange.md). With `static` or `none`, Backstage results are not filtered per user.
+1. **Recording the request**: when the agent calls a write tool on a `"per-call"` upstream, the gateway does not forward the call or block the HTTP request. It records a pending entry on `orchestrator_runs.extra.writeApprovals` (`id`, `upstream`, `tool`, redacted `arguments`, `argsHash`, `requestedAt`, `status: "pending"`), logs the attempt as `blocked` (zero budget), and returns:
+   `Approval requested for "<upstream>__<tool>". End this round now; the call will run after a person approves it.`
+   - Matching uses `argsHash` (SHA-256 of the canonical JSON of the **original, unredacted** arguments), so two calls differing only inside a redacted token or identifier require separate approvals.
+   - Redacted arguments on an approval record are not truncated: if the redacted JSON exceeds `4000` characters, the call is refused without recording. Each run allows at most `16` pending write-approval requests at once; duplicate calls with identical `(upstream, tool, argsHash)` while already pending reuse the existing entry.
+2. **Waiting for a human**: when the `researcher` or `coder` round finishes with pending requests, the workflow revokes the run key, upserts `ApprovalPending = true` (and `ApprovalGroups` when `approvers` is set), and exposes the pending calls (upstream, tool, redacted arguments, and instructions) via `pendingQuestion` (`reason: "write_approval"`).
+3. **Approving, rejecting, or stopping**:
+   - **Approve via `humanAnswer`**: send `humanAnswer` whose trimmed `answer` starts with `approve`, `approved`, `yes`, or `ok` (case-insensitive, standing alone or followed by whitespace or punctuation—`okay` and `yesterday` do not approve), or starts with `核准` or `同意`. Every pending request captured for that wait moves to `approved`.
+   - **Reject via `humanAnswer` (run continues)**: send `humanAnswer` with any other non-empty text (for example `no` or `reject: target staging instead`). Every pending request captured for that wait moves to `rejected` with the trimmed reply as `reason` (along with optional self-reported `answeredBy`), a new run key is issued, and the agent runs another round informed that the calls were rejected and why. Waiting past `humanAnswerTimeoutHours` (default 12 hours) similarly rejects the pending requests with `timed out waiting for approval` and continues the run.
+   - **Stop via `stopRun` (run ends)**: sending `stopRun`—including clicking the **Stop** button (the reject action in [`examples/backstage/entities.yaml`](../examples/backstage/entities.yaml)) in the Backstage Temporal Approval Drawer—ends the workflow run immediately without pushing and **does not** mark pending write-approval rows approved or rejected. To reject a write call from the Approval Drawer while keeping the run alive, enter a non-approval reply in the drawer and click **Send reply** (`humanAnswer`).
+4. **Executing the approved call**: on the next round (using the same sandbox), the prompt names the approved calls and instructs the agent to invoke them again with the exact same arguments. The gateway reserves the call quota first, consumes the single `approved` entry (`status: "used"`), and forwards the call once (still wrapping the response as untrusted content). If a call is rejected by `maxCallsPerRun` or `maxRunBytes`, its approval remains unused. Calling the same tool again later—even with identical arguments—requires a new approval. `extra.writeApprovals` retains all `pending` and `approved` entries plus the most recent `20` settled (`used` or `rejected`) entries.

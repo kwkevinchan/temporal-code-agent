@@ -4,6 +4,9 @@
  * 1. Verifies every non-passthrough environment variable read in entrypoint.mjs
  *    and packages/<pkg>/src (excluding *.test.ts) has a row in the Environment
  *    Variables table in docs/configuration.md, and vice versa.
+ *    Note: the scanner matches property-access forms `env.X` and `process.env.X`
+ *    (dynamic bracket lookups such as `env[tokenEnv]` are represented by
+ *    PATTERN_ROWS `<MCP_STATIC_TOKEN_ENV>`).
  * 2. Validates every row of the Environment Variables table in docs/configuration.md
  *    (6 non-empty columns, valid Helm chart column form, valid Since version).
  * 3. Verifies every relative Markdown link and #heading anchor across repository

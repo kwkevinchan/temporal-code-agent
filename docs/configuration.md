@@ -8,7 +8,7 @@ Scope and conventions:
 
 - Only variables defined by `temporal-code-agent` are listed. System passthrough variables (`PATH`, `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`) are omitted.
 - Static MCP upstream bearer tokens use user-chosen variable names (`upstreams[].auth.tokenEnv`) and are shown as `<MCP_STATIC_TOKEN_ENV>`.
-- Compile-time limits such as `MAX_SPEC_CHARS` (`32000`) are code constants rather than environment variables; see [Workflow input and human wait](./revise-and-human-wait.md).
+- Compile-time limits such as `MAX_SPEC_CHARS` (`32000`) are code constants rather than environment variables; see [Revise mode and human wait](./revise-and-human-wait.md).
 - The **Helm chart** column uses one of three forms:
   - A value path in [`values.yaml`](../charts/temporal-code-agent/values.yaml) (for example `tokenExchange.enabled`)
   - `Set by chart (do not override)` — computed automatically by the chart templates from release metadata, volume mounts, or pod fields
@@ -30,7 +30,7 @@ Scope and conventions:
 | `DATABASE_URL` | `orchestrator` | Required when `ORCHESTRATOR_STORE=postgres` | `store.postgres.existingSecret`, `store.postgres.key` | PostgreSQL connection string used when `ORCHESTRATOR_STORE=postgres`. | `v0.0.1` |
 | `MAX_PATCH_BYTES` | `orchestrator`, `sandbox` | `20971520` (20 MiB) | Not set by chart | Maximum git patch size in bytes accepted when creating and uploading a patch to `POST /patches` (set identically on both components if overridden). | `v0.0.1` |
 | `GIT_HOST` | `orchestrator` | `""` (SSH fallback) | `git.host` | Git provider integration (`github`, `gitlab`, or unset/empty for SSH push without automatic PR/MR creation). | `v0.0.1` |
-| `GIT_ALLOWED_REPOS` | `orchestrator` | `""` (empty list) | `git.allowedRepos` | Comma-separated writable repository allowlist (`owner/name`, or nested `group/subgroup/project` on GitLab); unioned with `GIT_WRITABLE_REPOS`. | `v0.0.1` |
+| `GIT_ALLOWED_REPOS` | `orchestrator` | `""` (empty list) | `git.allowedRepos` | Comma-separated writable repository allowlist (`owner/name`); unioned with `GIT_WRITABLE_REPOS`. | `v0.0.1` |
 | `GIT_WRITABLE_REPOS` | `orchestrator` | `""` (empty list) | `git.writableRepos` | Additional comma-separated repositories that the orchestrator may both read and push (`GIT_ALLOWED_REPOS` remains an alias unioned into this list). | `v0.1.0` |
 | `GIT_READABLE_REPOS` | `orchestrator` | `""` (empty list) | `git.readableRepos` | Additional comma-separated repositories that the orchestrator may read and bundle without allowing pushes; unioned with the writable list. | `v0.1.0` |
 | `GIT_BLOCKED_PATHS` | `orchestrator` | `""` (built-in CI globs apply) | `git.blockedPaths` | Comma-separated extra path globs blocked from modification in agent commits on top of the built-in CI workflow paths. | `v0.0.1` |
@@ -103,7 +103,7 @@ The table below maps [`charts/temporal-code-agent/values.yaml`](../charts/tempor
 | `sandbox.persistence.size`, `sandbox.persistence.storageClass` | `10Gi`, `""` | PersistentVolumeClaim template mounted at `/workspace` on each sandbox pod. |
 | `sandbox.extraEnv` | `[]` | Extra Kubernetes `env` entries appended to the sandbox container. |
 | `sandbox.resources`, `nodeSelector`, `tolerations`, `affinity` | `{ requests: { cpu: '1', memory: 1Gi } }` | Pod scheduling and resource limits for `sandbox`. |
-| `networkPolicy.*` | `enabled: true` | Restricts sandbox egress (DNS, Temporal, orchestrator `:8080`, public HTTPS) and orchestrator ingress (sandbox `:8080` only). |
+| `networkPolicy.*` | `enabled: true` | Restricts sandbox egress (DNS, Temporal, orchestrator `:8080`, public HTTPS) and denies all ingress to sandbox pods. The chart sets no NetworkPolicy on the orchestrator. |
 | `admissionPolicy.enabled` | `false` | Optional `ValidatingAdmissionPolicy` (Kubernetes 1.30+) blocking `LoadBalancer`, `NodePort`, and `externalIPs` Services. |
 | `repoAccess.enabled` | `false` | Renders `REPO_ACCESS_ENABLED="true"` on `orchestrator` when `true`. |
 | `repoMemory.enabled` | `false` | Renders `REPO_MEMORY_ENABLED="true"` on both `orchestrator` and `sandbox` when `true`. |
@@ -112,11 +112,11 @@ The table below maps [`charts/temporal-code-agent/values.yaml`](../charts/tempor
 | `mcp.staticTokens` | `{}` | Maps each `<ENV_NAME>` to `{ secretName, key }` as a `secretKeyRef` on `orchestrator` when `mcp.enabled=true`. |
 | `mcp.config` | `{}` | JSON document written to `upstreams.json` in the MCP ConfigMap when `mcp.enabled=true`. |
 | `tokenExchange.enabled` | `false` | Renders `TOKEN_EXCHANGE_ENABLED="true"` on `orchestrator` when `true` (required for any `token-exchange` upstream). |
-| `tokenExchange.existingSecret`, `tokenExchange.clientSecretKey` | `""`, `TOKEN_EXCHANGE_CLIENT_SECRET` | Populates `TOKEN_EXCHANGE_CLIENT_SECRET` from `secretKeyRef` when `tokenExchange.enabled=true`. |
+| `tokenExchange.existingSecret`, `tokenExchange.clientSecretKey` | `""`, `TOKEN_EXCHANGE_CLIENT_SECRET` | Populates `TOKEN_EXCHANGE_CLIENT_SECRET` from `secretKeyRef` when `tokenExchange.enabled=true` and `tokenExchange.existingSecret` is non-empty. |
 | `tokenExchange.clientId` | `""` | Sets `TOKEN_EXCHANGE_CLIENT_ID` when `tokenExchange.enabled=true` and non-empty. |
 | `tokenExchange.tokenUrl` | `""` | Sets `TOKEN_EXCHANGE_TOKEN_URL` when `tokenExchange.enabled=true` and non-empty. |
 | `tokenExchange.baseUrl`, `tokenExchange.realm` | `""`, `""` | Sets `TOKEN_EXCHANGE_BASE_URL` and `TOKEN_EXCHANGE_REALM` when `tokenExchange.enabled=true` and non-empty. |
-| `tokenExchange.keySecret`, `tokenExchange.keySecretKey` | `""`, `TOKEN_EXCHANGE_KEY` | Populates `TOKEN_EXCHANGE_KEY` from `secretKeyRef` when `tokenExchange.enabled=true`. |
+| `tokenExchange.keySecret`, `tokenExchange.keySecretKey` | `""`, `TOKEN_EXCHANGE_KEY` | Populates `TOKEN_EXCHANGE_KEY` from `secretKeyRef` when `tokenExchange.enabled=true` and `tokenExchange.keySecret` is non-empty. |
 | `tokenExchange.refreshIntervalSeconds` | `600` | Sets `TOKEN_EXCHANGE_REFRESH_INTERVAL` when `tokenExchange.enabled=true` and non-zero. |
 
 ### Setting `Not set by chart` Variables with `extraEnv`
