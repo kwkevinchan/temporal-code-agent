@@ -24,6 +24,7 @@ import {
 } from './mcp/writeApproval';
 import type { LlmProxy } from './proxy';
 import { branchLinksFor, countAgentRevisions as countAgentCommits, pushPatch } from './git';
+import { proposeRepoMemory, type ProposeRepoMemoryArgs, type ProposeRepoMemoryResult } from './repoMemory';
 import {
   ensureRunRepoList,
   isReadable,
@@ -258,6 +259,13 @@ export function orchestratorActivities(
       targetBranch: string;
     }): Promise<number> {
       return countAgentCommits(args);
+    },
+    /**
+     * Distil a successful coder push into `.ai-chat/memory/*.md` on the same
+     * branch. Never fails the run: every error is returned as a status.
+     */
+    async proposeRepoMemory(args: ProposeRepoMemoryArgs): Promise<ProposeRepoMemoryResult> {
+      return proposeRepoMemory(args);
     },
     /**
      * Validate the user ticket and, when it is usable, store the ciphertext and

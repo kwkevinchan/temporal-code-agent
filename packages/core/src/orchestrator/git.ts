@@ -1,6 +1,6 @@
 import { ApplicationFailure } from '@temporalio/activity';
 import { execFile } from 'node:child_process';
-import { mkdir, rm, stat } from 'node:fs/promises';
+import { lstat, mkdir, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import {
@@ -8,6 +8,9 @@ import {
   AGENT_COMMITTER_NAME,
   BRANCH_RE,
   isAgentBranch,
+  MEMORY_COMMIT_TITLE,
+  MEMORY_FILE_NAME_RE,
+  REPO_MEMORY_DIR,
 } from '../config';
 import {
   createGitHostFromEnv,
@@ -404,13 +407,14 @@ export async function countAgentRevisions(
   try {
     const out = await execGit(
       path,
-      ['log', '--format=%ce', `refs/heads/${input.baseBranch}..refs/heads/${input.targetBranch}`],
+      ['log', '--format=%ce%x09%s', `refs/heads/${input.baseBranch}..refs/heads/${input.targetBranch}`],
       cred,
     );
+    // A repository-memory commit is not a revision: it must not use up the revision cap.
     return String(out.stdout)
       .split('\n')
-      .map(line => line.trim())
-      .filter(email => email === AGENT_COMMITTER_EMAIL).length;
+      .map(line => line.split('\t'))
+      .filter(([email, subject]) => email.trim() === AGENT_COMMITTER_EMAIL && subject?.trim() !== MEMORY_COMMIT_TITLE).length;
   } catch (error) {
     const msg = (error as Error).message;
     if (/unknown revision|bad revision|invalid/i.test(msg)) {
@@ -445,4 +449,173 @@ export async function branchLinksFor(
     // Keep going: links are informational.
   }
   return links;
+}
+
+export type MemoryFileBlob = { name: string; content: string };
+
+/**
+ * Direct children of `.ai-chat/memory/*.md` at `branch` HEAD. Missing
+ * directory or invalid names are skipped. Uses the same mirror as `pushPatch`.
+ */
+export async function listMemoryFiles(
+  input: { repo: string; branch: string },
+  options: GitOperationOptions = {},
+): Promise<MemoryFileBlob[]> {
+  const host = options.host ?? hostFromEnv();
+  const dir = options.dir ?? DEFAULT_DIR;
+  checked(input.repo, input.branch, host);
+  const { path, cred } = await mirror(input.repo, input.branch, host, dir);
+  let namesOut: string;
+  try {
+    namesOut = String(
+      (await execGit(path, ['ls-tree', '-z', `refs/heads/${input.branch}:${REPO_MEMORY_DIR}`], cred)).stdout,
+    );
+  } catch {
+    return [];
+  }
+  const files: MemoryFileBlob[] = [];
+  for (const entry of namesOut.split('\0')) {
+    // "<mode> blob <sha>\t<name>": regular files only, never a symlink or a submodule.
+    const match = /^(100644|100755) blob [0-9a-f]+\t(.+)$/.exec(entry);
+    if (!match) continue;
+    const name = memoryChildName(match[2]);
+    if (!name) continue;
+    try {
+      const content = String(
+        (await execGit(path, ['show', `refs/heads/${input.branch}:${REPO_MEMORY_DIR}/${name}`], cred, { maxBuffer: 1 << 20 }))
+          .stdout,
+      );
+      files.push({ name, content });
+    } catch {
+      continue;
+    }
+  }
+  return files;
+}
+
+function memoryChildName(raw: string): string | undefined {
+  const trimmed = raw.trim().replace(/\\/g, '/');
+  if (!trimmed || trimmed.includes('..')) return undefined;
+  const base = trimmed.split('/').pop() ?? '';
+  if (!MEMORY_FILE_NAME_RE.test(base)) return undefined;
+  if (trimmed !== base && trimmed !== `${REPO_MEMORY_DIR}/${base}`) return undefined;
+  return base;
+}
+
+export type CommitMemoryInput = {
+  repo: string;
+  baseBranch: string;
+  branch: string;
+  files: MemoryFileBlob[];
+  title: string;
+};
+
+export type CommitMemoryResult = {
+  sha: string;
+  files: string[];
+  skipped: boolean;
+};
+
+/**
+ * Writes memory files onto `branch` (fast-forward only) and never opens a new
+ * PR/MR or pushes `baseBranch`. Identical trees are a no-op. Existing memory
+ * files that are not in `files` are left in place.
+ */
+export async function commitMemoryFiles(
+  input: CommitMemoryInput,
+  options: GitOperationOptions = {},
+): Promise<CommitMemoryResult> {
+  const host = options.host ?? hostFromEnv();
+  const dir = options.dir ?? DEFAULT_DIR;
+  if (!isAgentBranch(input.branch)) {
+    throw new Error('bad target branch name');
+  }
+  if (input.branch === input.baseBranch) {
+    throw new Error('refusing to write memory to the base branch');
+  }
+  if (isReadable(input.repo) && !isWritable(input.repo)) {
+    throw new Error(`repo not writable: ${input.repo}`);
+  }
+  if (input.files.length === 0) {
+    return { sha: '', files: [], skipped: true };
+  }
+  for (const file of input.files) {
+    if (!MEMORY_FILE_NAME_RE.test(file.name) || file.name.includes('/') || file.name.includes('..')) {
+      throw new Error(`bad memory file name: ${file.name}`);
+    }
+  }
+
+  const { path, cred } = await mirror(input.repo, input.branch, host, dir);
+  const work = join(dir, 'work', `memory_${input.branch.replace(/[^A-Za-z0-9]/g, '_')}`);
+  await rm(work, { recursive: true, force: true });
+  await execGit(path, ['worktree', 'prune'], cred);
+  try {
+    try {
+      await execGit(path, ['worktree', 'add', '--detach', work, `refs/heads/${input.branch}`], cred);
+    } catch (error) {
+      const msg = (error as Error).message;
+      if (/invalid reference|unknown revision|not a valid/i.test(msg)) {
+        throw ApplicationFailure.nonRetryable(`branch ${input.branch} does not exist`, 'BranchNotFound');
+      }
+      throw error;
+    }
+
+    // The branch holds the agent's own changes. A symlink in the memory path must not
+    // redirect this write outside the worktree.
+    for (const rel of ['.ai-chat', REPO_MEMORY_DIR]) {
+      const info = await lstat(join(work, rel)).catch(() => undefined);
+      if (info && !info.isDirectory()) {
+        throw ApplicationFailure.nonRetryable(`${rel} is not a directory`, 'BlockedPath');
+      }
+    }
+    await mkdir(join(work, REPO_MEMORY_DIR), { recursive: true });
+    const written: string[] = [];
+    for (const file of input.files) {
+      const rel = `${REPO_MEMORY_DIR}/${file.name}`;
+      const existing = await lstat(join(work, rel)).catch(() => undefined);
+      if (existing && !existing.isFile()) {
+        throw ApplicationFailure.nonRetryable(`${rel} is not a regular file`, 'BlockedPath');
+      }
+      await writeFile(join(work, rel), file.content, 'utf8');
+      await execGit(work, ['add', '--', rel], cred);
+      written.push(rel);
+    }
+
+    const staged = String((await execGit(work, ['diff', '--cached', '--name-only'], cred)).stdout)
+      .split('\n')
+      .map(line => line.trim())
+      .filter(Boolean);
+    if (staged.some(f => f === '.git' || f.startsWith('.git/'))) {
+      throw ApplicationFailure.nonRetryable('memory commit touches .git', 'BlockedPath');
+    }
+    if (staged.some(f => !f.startsWith(`${REPO_MEMORY_DIR}/`) || f.slice(REPO_MEMORY_DIR.length + 1).includes('/'))) {
+      throw ApplicationFailure.nonRetryable(
+        `memory commit would touch files outside ${REPO_MEMORY_DIR}/`,
+        'BlockedPath',
+      );
+    }
+    if (staged.length === 0) {
+      const sha = String((await execGit(work, ['rev-parse', 'HEAD'], cred)).stdout).trim();
+      return { sha, files: [], skipped: true };
+    }
+
+    const sha = await commitAndFastForwardPush(
+      work,
+      path,
+      cred,
+      {
+        repo: input.repo,
+        baseBranch: input.baseBranch,
+        branch: input.branch,
+        patch: '',
+        title: input.title,
+      },
+      options,
+    );
+    return { sha, files: written, skipped: false };
+  } finally {
+    await execGit(path, ['worktree', 'remove', '--force', work], cred).catch(() =>
+      rm(work, { recursive: true, force: true }),
+    );
+  }
 }

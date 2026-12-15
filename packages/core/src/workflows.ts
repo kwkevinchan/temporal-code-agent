@@ -55,10 +55,21 @@ export function createCodeAgentWorkflow(createProvider: SandboxProviderFactory) 
     retry: { maximumAttempts: 2 },
   });
 
+  const repoMemory = proxyActivities<Pick<OrchestratorActivities, 'proposeRepoMemory'>>({
+    taskQueue: ORCHESTRATOR_QUEUE,
+    startToCloseTimeout: '3 minutes',
+    retry: { maximumAttempts: 2 },
+  });
+
   return async function codeAgentWorkflow(...args: unknown[]): Promise<CodeAgentResult> {
     return runCodeAgentWorkflow(args, {
       orchestrator,
-      git,
+      git: {
+        pushAndOpenPR: git.pushAndOpenPR,
+        countAgentRevisions: git.countAgentRevisions,
+        branchLinks: git.branchLinks,
+        proposeRepoMemory: repoMemory.proposeRepoMemory,
+      },
       sandboxProvider: createProvider({
         discoverSandboxes: () => orchestrator.discoverSandboxes(),
       }),

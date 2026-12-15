@@ -4,6 +4,23 @@ const LONG_SECRET_RE = /\b(?:sk|rk|ghp|gho|github_pat|xox[baprs]|AKIA)[A-Za-z0-9
 
 const DEFAULT_MAX_CHARS = 4_000;
 
+const PEM_KEY_RE = /-----BEGIN [A-Z ]*PRIVATE KEY-----/;
+const BASIC_AUTH_RE = /https?:\/\/[^:@/\s]+:[^@/\s]+@/i;
+
+/** True when `text` looks like it contains a token, key, or embedded password. */
+export function looksLikeSecret(text: string): boolean {
+  JWT_RE.lastIndex = 0;
+  BEARER_RE.lastIndex = 0;
+  LONG_SECRET_RE.lastIndex = 0;
+  return (
+    JWT_RE.test(text) ||
+    BEARER_RE.test(text) ||
+    LONG_SECRET_RE.test(text) ||
+    PEM_KEY_RE.test(text) ||
+    BASIC_AUTH_RE.test(text)
+  );
+}
+
 /** Replace exact secrets, bearer tokens, JWTs, and obvious token prefixes. */
 export function redactText(input: string, secrets: readonly string[]): string {
   let out = input;

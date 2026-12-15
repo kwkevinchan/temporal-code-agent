@@ -229,6 +229,8 @@ export type WrittenPatch = {
 
 /** Question file the coder writes when it needs a human; kept out of the patch. */
 const QUESTION_PATH = '.code-agent/question.md';
+/** Candidate learnings the coder may write; kept out of the patch. */
+const MEMORY_PATH = '.code-agent/memory.md';
 
 /**
  * Stages everything changed since the base commit and streams a binary-safe
@@ -240,8 +242,9 @@ export async function writePatchFile(
   patchPath: string,
   maxBytes = DEFAULT_MAX_PATCH_BYTES,
 ): Promise<WrittenPatch | undefined> {
-  await git(worktreePath, 'add', '-A', '--', '.', `:(exclude)${QUESTION_PATH}`);
+  await git(worktreePath, 'add', '-A', '--', '.', `:(exclude)${QUESTION_PATH}`, `:(exclude)${MEMORY_PATH}`);
   await git(worktreePath, 'reset', '-q', 'HEAD', '--', QUESTION_PATH).catch(() => undefined);
+  await git(worktreePath, 'reset', '-q', 'HEAD', '--', MEMORY_PATH).catch(() => undefined);
   const hash = createHash('sha256');
   const out = createWriteStream(patchPath);
   let bytes = 0;

@@ -3,8 +3,10 @@ import { spawn } from 'node:child_process';
 import { chmod, readFile, rm } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import {
+  MAX_MEMORY_CANDIDATE_CHARS,
   MAX_QUESTION_CHARS,
   parseMaxPatchBytes,
+  repoMemoryEnabled,
   type AgentResult,
   type PatchRef,
   type PrepareInput,
@@ -30,9 +32,10 @@ import {
 
 const DEFAULT_HEARTBEAT_MS = Number(process.env.HEARTBEAT_MS ?? 30_000);
 const QUESTION_REL = '.code-agent/question.md';
+const MEMORY_REL = '.code-agent/memory.md';
 
-async function readAndDeleteQuestion(workdir: string): Promise<string | undefined> {
-  const file = join(workdir, QUESTION_REL);
+async function readAndDeleteSidecar(workdir: string, rel: string, maxChars: number): Promise<string | undefined> {
+  const file = join(workdir, rel);
   let text: string;
   try {
     text = await readFile(file, 'utf8');
@@ -43,7 +46,15 @@ async function readAndDeleteQuestion(workdir: string): Promise<string | undefine
   await rm(file, { force: true }).catch(() => {});
   const trimmed = text.trim();
   if (!trimmed) return undefined;
-  return truncateHeadTail(trimmed, MAX_QUESTION_CHARS);
+  return truncateHeadTail(trimmed, maxChars);
+}
+
+async function readAndDeleteQuestion(workdir: string): Promise<string | undefined> {
+  return readAndDeleteSidecar(workdir, QUESTION_REL, MAX_QUESTION_CHARS);
+}
+
+async function readAndDeleteMemory(workdir: string): Promise<string | undefined> {
+  return readAndDeleteSidecar(workdir, MEMORY_REL, MAX_MEMORY_CANDIDATE_CHARS);
 }
 
 export type ActivityContextLike = {
@@ -159,15 +170,20 @@ export function createSandboxActivities(deps: SandboxActivitiesDeps = {}) {
         if (writes) {
           const artifacts = runResult.bashLog.map(line => ({ name: 'bash', description: line }));
           const question = await readAndDeleteQuestion(input.path);
+          const memoryCandidates = repoMemoryEnabled() ? await readAndDeleteMemory(input.path) : undefined;
+          const extra = {
+            ...(question ? { question } : {}),
+            ...(memoryCandidates ? { memoryCandidates } : {}),
+          };
           const maxPatchBytes = parseMaxPatchBytes(process.env.MAX_PATCH_BYTES);
           const patchPath = `${input.path}.patch`;
           const written = await writePatchFile(input.path, patchPath, maxPatchBytes);
           if (!written) {
-            return { summary, artifacts, ...(question ? { question } : {}) };
+            return { summary, artifacts, ...extra };
           }
           try {
             const patchRef = await uploadPatchFile(input, written);
-            return { summary, artifacts, patchRef, ...(question ? { question } : {}) };
+            return { summary, artifacts, patchRef, ...extra };
           } finally {
             await rm(written.filePath, { force: true }).catch(() => {});
           }

@@ -3,6 +3,7 @@ import {
   DEFAULT_HUMAN_ANSWER_TIMEOUT_HOURS,
   DEFAULT_MAX_REVISIONS,
   DEFAULT_MAX_VERIFY_ATTEMPTS,
+  MAX_MEMORY_CANDIDATE_CHARS,
   MAX_SPEC_CHARS,
   type AgentResult,
   type RunKey,
@@ -51,6 +52,11 @@ export const WRITE_APPROVAL_PATCH = 'mcp-write-approval';
  * this marker keep the previous command sequence.
  */
 export const REPO_ACCESS_PATCH = 'repo-access';
+/**
+ * Replay marker for repository-memory extraction after a successful coder
+ * push. Histories recorded before this marker skip the new activity.
+ */
+export const REPO_MEMORY_PATCH = 'repo-memory';
 
 const WRITE_APPROVAL_TIMEOUT_REASON = 'timed out waiting for approval';
 
@@ -82,7 +88,7 @@ export type CodeAgentWorkflowDeps = {
     | 'clearAddedRepos'
   >;
   git: Pick<OrchestratorActivities, 'pushAndOpenPR' | 'countAgentRevisions'> &
-    Partial<Pick<OrchestratorActivities, 'branchLinks'>>;
+    Partial<Pick<OrchestratorActivities, 'branchLinks' | 'proposeRepoMemory'>>;
   sandboxProvider: SandboxProvider;
   workflowInfo: () => { workflowId: string; runId: string };
   nonCancellable: <T>(fn: () => Promise<T>) => Promise<T>;
@@ -386,6 +392,9 @@ export async function runCodeAgentWorkflow(
   // above that call keep the previous command sequence.
   let writeApprovalsOn = false;
   let repoAccessOn = false;
+  let repoMemoryOn = false;
+  // Candidate learnings from every round of the current sandbox attempt; the sandbox deletes each file after reading it.
+  let memoryCandidates = '';
 
   const execAgent = (agentHandle: SandboxHandle, roundSpec: string) =>
     deps.sandboxProvider.exec(agentHandle, {
@@ -726,6 +735,10 @@ export async function runCodeAgentWorkflow(
   // Immediately after the write-approval marker. Old histories return false
   // and do not pass the target repository or read repository requests.
   repoAccessOn = runtime.patched(REPO_ACCESS_PATCH);
+  // One call per run, next to the other markers. Old histories skip the memory
+  // activity. It is also skipped when the coder wrote no candidate learnings,
+  // which is always the case with the switch off in the sandbox.
+  repoMemoryOn = runtime.patched(REPO_MEMORY_PATCH);
 
   try {
     // Size TTL across failover attempts (which reset coder verify rounds from 1: up to
@@ -740,6 +753,7 @@ export async function runCodeAgentWorkflow(
       sandboxAttempts: for (let attempt = 0; attempt <= MAX_SANDBOX_RETRIES; attempt++) {
         if (!resumedFromWait) {
           collectedArtifacts.length = 0;
+          memoryCandidates = '';
           verifyPassed = !coder;
           lastVerify = undefined;
           completedRounds = 0;
@@ -811,6 +825,12 @@ export async function runCodeAgentWorkflow(
                 throw error;
               }
               collectedArtifacts.push(...result.artifacts);
+              if (result.memoryCandidates) {
+                memoryCandidates = truncateHeadTail(
+                  memoryCandidates ? `${memoryCandidates}\n\n${result.memoryCandidates}` : result.memoryCandidates,
+                  MAX_MEMORY_CANDIDATE_CHARS,
+                );
+              }
 
               if (result.patchRef) {
                 const verified = await deps.sandboxProvider.verify(handle, {
@@ -948,18 +968,43 @@ export async function runCodeAgentWorkflow(
       };
     }
 
+    const branch = input.targetBranch ?? `code-agent/${input.workspaceKey}-${taskId}`;
     const pushed = await deps.git.pushAndOpenPR({
       repo: input.repo,
       baseBranch: input.baseBranch,
-      branch: input.targetBranch ?? `code-agent/${input.workspaceKey}-${taskId}`,
+      branch,
       patchRef: result.patchRef!,
       title: input.spec.split('\n')[0],
       ...(input.targetBranch ? { revise: true } : {}),
     });
+    let memoryNote = '';
+    const memoryArtifacts: Artifact[] = [];
+    if (repoMemoryOn && memoryCandidates) {
+      try {
+        const memory = await deps.git.proposeRepoMemory?.({
+          repo: input.repo,
+          baseBranch: input.baseBranch,
+          branch,
+          spec: input.spec,
+          summary: result.summary,
+          files: pushed.files,
+          memoryCandidates,
+          ...(pushed.changeUrl ? { changeUrl: pushed.changeUrl } : {}),
+          ...(pushed.branchUrl ? { branchUrl: pushed.branchUrl } : {}),
+        });
+        if (memory?.status === 'committed') {
+          const link = memory.changeUrl ?? memory.branchUrl ?? pushed.changeUrl ?? pushed.branchUrl;
+          memoryNote = link ? `\n記憶：${link}` : '\n記憶：已追加 commit';
+          memoryArtifacts.push({ name: 'repo-memory', description: link ?? memory.sha ?? 'committed' });
+        }
+      } catch {
+        // A failed memory proposal must not fail the run.
+      }
+    }
     const filesPart = truncateHeadTail(pushed.files.join(', '), MAX_FILES_LIST_CHARS);
     const changeLine = pushed.changeUrl ? `PR／MR：${pushed.changeUrl}` : `開 PR：${pushed.compareUrl}`;
     const reviewNote = pushed.changeUrl ? '' : '（未開 PR，等人審）';
-    const meta = `\n\n分支：${pushed.branchUrl}\n${changeLine}\n變更檔案：${filesPart}${reviewNote}`;
+    const meta = `\n\n分支：${pushed.branchUrl}\n${changeLine}\n變更檔案：${filesPart}${reviewNote}${memoryNote}`;
     const bashRaw = collectedArtifacts
       .filter(a => a.name === 'bash')
       .map(a => a.description)
@@ -977,6 +1022,7 @@ export async function runCodeAgentWorkflow(
         ...(pushed.changeUrl ? [{ name: 'change', description: pushed.changeUrl }] : []),
         { name: 'branch', description: pushed.branchUrl },
         { name: 'compare', description: pushed.compareUrl },
+        ...memoryArtifacts,
         ...collectedArtifacts,
       ],
       usedTokens,

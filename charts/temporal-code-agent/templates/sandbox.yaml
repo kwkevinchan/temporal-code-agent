@@ -54,6 +54,9 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.labels['apps.kubernetes.io/pod-index']
+            {{- if ((.Values.repoMemory).enabled) }}
+            - { name: REPO_MEMORY_ENABLED, value: "true" }
+            {{- end }}
             {{- with .Values.sandbox.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

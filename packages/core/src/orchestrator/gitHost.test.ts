@@ -965,3 +965,33 @@ test('countAgentRevisions counts code-agent commits on targetBranch that are not
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('countAgentRevisions does not count the repository-memory commit', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'git-count-mem-'));
+  const prevAllowed = process.env.GIT_ALLOWED_REPOS;
+  process.env.GIT_ALLOWED_REPOS = 'octo/demo';
+  try {
+    const { bareDir, seedDir } = initBareAndSeedRepo(root);
+    const orchDir = join(root, 'orch');
+    await mkdir(orchDir, { recursive: true });
+    const { host } = trackingSshHost(bareDir);
+    const branch = 'code-agent/count-mem';
+    execFileSync('git', ['checkout', '-q', '-b', branch], { cwd: seedDir });
+    execFileSync('sh', ['-c', 'echo "a" >> src/app.ts'], { cwd: seedDir });
+    execFileSync('git', ['add', '-A'], { cwd: seedDir });
+    commitAsAgent(seedDir, 'agent 1');
+    execFileSync('sh', ['-c', 'echo "m" > memory.txt'], { cwd: seedDir });
+    execFileSync('git', ['add', '-A'], { cwd: seedDir });
+    commitAsAgent(seedDir, 'chore: repository memory');
+    execFileSync('git', ['push', '-q', 'origin', branch], { cwd: seedDir });
+    const count = await countAgentRevisions(
+      { repo: 'octo/demo', baseBranch: 'main', targetBranch: branch },
+      { host, dir: orchDir },
+    );
+    assert.equal(count, 1);
+  } finally {
+    if (prevAllowed === undefined) delete process.env.GIT_ALLOWED_REPOS;
+    else process.env.GIT_ALLOWED_REPOS = prevAllowed;
+    await rm(root, { recursive: true, force: true });
+  }
+});

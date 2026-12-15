@@ -120,6 +120,41 @@ export function isAgentBranch(branch: string): boolean {
   return AGENT_BRANCH_RE.test(branch) && !branch.includes('..');
 }
 
+/**
+ * Agent branches reserved for memory-only work (`code-agent/memory`,
+ * `code-agent/memory-*`, `code-agent/memory/*`). Extraction skips these
+ * so a memory commit cannot start another extraction loop.
+ */
+export const MEMORY_BRANCH_RE = /^code-agent\/memory(?:$|[-/])/;
+
+export function isMemoryBranch(branch: string): boolean {
+  return MEMORY_BRANCH_RE.test(branch) && !branch.includes('..');
+}
+
+const TRUTHY_ENV = new Set(['true', '1', 'on', 'yes']);
+
+/**
+ * `REPO_MEMORY_ENABLED` is off unless it is `true`, `1`, `on`, or `yes`.
+ * Off keeps prompts and the successful-push path unchanged aside from the
+ * replay marker (the activity returns immediately).
+ */
+export function repoMemoryEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return TRUTHY_ENV.has((env.REPO_MEMORY_ENABLED ?? '').trim().toLowerCase());
+}
+
+/** Durable repository memory files. Direct children of this directory only. */
+export const REPO_MEMORY_DIR = '.ai-chat/memory';
+/** File names allowed under `REPO_MEMORY_DIR`. */
+export const MEMORY_FILE_NAME_RE = /^[a-z0-9][a-z0-9-]{0,63}\.md$/;
+/** Candidate learnings the coder may write; excluded from the patch. */
+export const MEMORY_CANDIDATE_REL = '.code-agent/memory.md';
+/** Subject of the commit that carries memory files; it is not counted as a revision. */
+export const MEMORY_COMMIT_TITLE = 'chore: repository memory';
+/** Truncate `.code-agent/memory.md` so it stays a small workflow payload. */
+export const MAX_MEMORY_CANDIDATE_CHARS = 8_000;
+/** `last_verified` older than this many days (UTC) is stale; exactly this many is not. */
+export const MEMORY_STALE_DAYS = 180;
+
 /** Identity `pushPatch` commits with; revision cap counts these committers on `targetBranch`. */
 export const AGENT_COMMITTER_NAME = 'code-agent';
 export const AGENT_COMMITTER_EMAIL = 'code-agent@users.noreply.github.com';
@@ -188,6 +223,11 @@ export type AgentResult = {
    * Optional so existing activity results keep replaying.
    */
   question?: string;
+  /**
+   * coder: text of `.code-agent/memory.md` when repository memory is on.
+   * Optional so existing activity results keep replaying.
+   */
+  memoryCandidates?: string;
 };
 
 export type VerifyInput = {
