@@ -32,7 +32,7 @@ When a merge request has the `code-agent-fix` label and its source branch starts
 | `targetBranch` | merge request source branch |
 | `spec` | instruction to revise the existing merge request, then `## Review comments` and `## CI failure` when those exist |
 
-`repo` is sent as `CI_PROJECT_PATH`. Use a project path with one slash (`group/project`). That is the `owner/name` shape the sandbox workspace check accepts.
+`repo` is sent as `CI_PROJECT_PATH`. Only a project path with one slash (`group/project`) is supported, because the sandbox workspace check accepts only the `owner/name` shape. For a project in a nested group (`group/subgroup/project`), the job logs a skip and does not start a run.
 
 The script keeps the head and the tail of `spec` and limits it to 32000 characters before `temporal workflow start`. The workflow truncates again later, but the original input stays in history.
 

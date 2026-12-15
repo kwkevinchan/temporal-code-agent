@@ -282,6 +282,11 @@ async function main() {
   const token = mustEnv('CODE_AGENT_GITLAB_TOKEN');
   const projectId = mustEnv('CI_PROJECT_ID');
   const repo = mustEnv('CI_PROJECT_PATH');
+  // The sandbox workspace check accepts only `owner/name` (one slash), so a
+  // project in a nested group would fail later in workspace preparation.
+  if (!/^[^/]+\/[^/]+$/.test(repo)) {
+    skip(`skip: project path ${repo} is not group/project; nested groups are not supported`);
+  }
   const api = mustEnv('CI_API_V4_URL').replace(/\/$/, '');
   const pipelineId = mustEnv('CI_PIPELINE_ID');
   const project = encodeURIComponent(projectId);
