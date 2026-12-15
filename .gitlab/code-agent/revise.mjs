@@ -177,7 +177,8 @@ export function hasFixLabel(raw) {
 
 function formatNote(note) {
   const body = String(note.body || '').trim();
-  if (!body || note.system) return '';
+  // Resolved threads are already handled.
+  if (!body || note.system || note.resolved === true) return '';
   const user = note.author?.username || 'user';
   const path = note.position?.new_path || note.position?.old_path || '';
   const line = note.position?.new_line ?? note.position?.old_line;
@@ -192,6 +193,18 @@ export function formatDiscussions(discussions) {
     if (lines.length) blocks.push(lines.join('\n\n'));
   }
   return blocks.join('\n\n');
+}
+
+/** Commit identity the agent pushes with (`code-agent <code-agent@users.noreply.github.com>`). */
+const AGENT_COMMITTER_NAME = 'code-agent';
+const AGENT_COMMITTER_EMAIL = 'code-agent@users.noreply.github.com';
+
+/** `CI_COMMIT_AUTHOR` is `Name <email>`. */
+export function isAgentCommitAuthor(raw) {
+  const text = String(raw || '').trim();
+  const match = /^(.*?)\s*<([^>]*)>\s*$/.exec(text);
+  if (!match) return text === AGENT_COMMITTER_NAME;
+  return match[2].trim().toLowerCase() === AGENT_COMMITTER_EMAIL || match[1].trim() === AGENT_COMMITTER_NAME;
 }
 
 function skip(reason) {
@@ -284,6 +297,11 @@ async function main() {
   const repo = mustEnv('CI_PROJECT_PATH');
   // The sandbox workspace check accepts only `owner/name` (one slash), so a
   // project in a nested group would fail later in workspace preparation.
+  // While the label stays on, every push starts another merge request pipeline.
+  // A push by the agent itself must not dispatch another revise run.
+  if (isAgentCommitAuthor(process.env.CI_COMMIT_AUTHOR || '')) {
+    skip('skip: head commit was pushed by the agent');
+  }
   if (!/^[^/]+\/[^/]+$/.test(repo)) {
     skip(`skip: project path ${repo} is not group/project; nested groups are not supported`);
   }
@@ -295,10 +313,11 @@ async function main() {
   const discussions = await curlPages(token, `${base}/merge_requests/${iid}/discussions`);
   const reviews = formatDiscussions(discussions);
 
-  const pipelines = await curlPages(
-    token,
-    `${base}/pipelines?ref=${encodeURIComponent(source)}&status=failed&order_by=id&sort=desc`,
-  );
+  // Merge request pipelines run on `refs/merge-requests/<iid>/head` (or `/merge`),
+  // not on the source branch name, so listing pipelines by `ref=<branch>` can miss
+  // them. The merge request pipelines endpoint lists every pipeline of this MR.
+  const pipelines = await curlPages(token, `${base}/merge_requests/${iid}/pipelines`);
+  pipelines.sort((a, b) => Number(b.id ?? 0) - Number(a.id ?? 0));
   let ci = '';
   for (const pipeline of pipelines) {
     if (String(pipeline.id) === pipelineId) continue;

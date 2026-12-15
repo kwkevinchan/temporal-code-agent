@@ -57,6 +57,8 @@ spec:
             reason:
               type: string
               title: Reason
+              # A whitespace-only reason is rejected by the workflow as malformed.
+              pattern: '\S'
             stoppedBy:
               type: string
               title: Stopped by
@@ -72,3 +74,8 @@ spec:
       kind: signal
       name: stopRun
       label: Stop
+  # Backstage configuration for this entity:
+  # - temporal.searchAttributes.approvers: ApprovalGroups, so "Awaiting my approval"
+  #   can filter on the ApprovalGroups search attribute.
+  # - temporal.control.allowedSignals must include humanAnswer and stopRun when
+  #   that list is set.

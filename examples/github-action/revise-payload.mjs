@@ -263,7 +263,10 @@ async function actorIsTrusted(repository, actor) {
   if (child.error) throw new Error(`cannot run gh: ${child.error.message}`);
   if (child.status === 0) {
     const body = parseJson(child.stdout, 'collaborator permission');
-    return TRUSTED_PERMISSIONS.has(body.permission);
+    // The legacy `permission` maps `triage` to `read` and `maintain` to `write`;
+    // `role_name` carries the actual role, including custom roles.
+    const role = typeof body.role_name === 'string' && body.role_name ? body.role_name : body.permission;
+    return TRUSTED_PERMISSIONS.has(role);
   }
   const stderr = child.stderr || '';
   const stdout = child.stdout || '';

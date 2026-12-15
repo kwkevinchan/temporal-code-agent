@@ -3,7 +3,7 @@
 # Include this file from the repository root so the script path resolves:
 #
 #   include:
-#     - local: examples/gitlab-ci/.gitlab-ci.yml
+#     - local: .gitlab/code-agent/.gitlab-ci.yml
 #
 # The job does not set workflow rules. CI/CD variables CODE_AGENT_GITLAB_TOKEN
 # and TEMPORAL_ADDRESS must be available on unprotected code-agent/* pipelines,
@@ -23,4 +23,4 @@ code-agent-revise:
       apt-get install -y --no-install-recommends curl ca-certificates
       curl -sSf https://temporal.download/cli.sh | sh
       export PATH="$HOME/.temporalio/bin:$PATH"
-      node examples/gitlab-ci/revise.mjs
+      node .gitlab/code-agent/revise.mjs
