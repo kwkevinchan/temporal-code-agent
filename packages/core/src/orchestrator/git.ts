@@ -18,16 +18,25 @@ import {
   type GitHost,
   type GitRemoteCredential,
 } from './gitHost';
+import { isReadable, isWritable } from './repoAccess';
 import { truncateHeadTail } from '../truncate';
 
 const run = promisify(execFile);
 const DEFAULT_DIR = process.env.ORCHESTRATOR_DIR ?? '/tmp/orchestrator';
 
-/** Repos the orchestrator may read and push with its own credential (env: GIT_ALLOWED_REPOS, comma list). */
+/**
+ * Membership of `GIT_ALLOWED_REPOS` only. Writable and readable checks, which
+ * also honour `GIT_WRITABLE_REPOS` and `GIT_READABLE_REPOS`, live in repoAccess.
+ * When those variables are unset, readable and writable are this list.
+ */
 export const isAllowed = (repo: string) => parseExtraBlockedPaths(process.env.GIT_ALLOWED_REPOS).includes(repo);
 
-function checked(repo: string, branch: string, host: GitHost) {
-  if (!host.validateRepo(repo) || !isAllowed(repo)) {
+export { validateConfiguredRepo } from './repoAccess';
+
+function checked(repo: string, branch: string, host: GitHost, skipReadable = false) {
+  // skipReadable is only for a bundle the proxy already authorized for a run.
+  // Push and every other caller still require the readable allowlist.
+  if (!host.validateRepo(repo) || (!skipReadable && !isReadable(repo))) {
     throw new Error(`repo not allowed: ${repo}`);
   }
   if (!BRANCH_RE.test(branch) || branch.includes('..')) {
@@ -76,8 +85,9 @@ async function mirror(
   branch: string,
   host: GitHost,
   dir: string,
+  skipReadable = false,
 ): Promise<{ path: string; cred: GitRemoteCredential }> {
-  checked(repo, branch, host);
+  checked(repo, branch, host, skipReadable);
   const cred = await host.getRemoteCredential(repo);
   const safeName = repo.replace(/[^A-Za-z0-9_.-]/g, '__');
   const path = join(dir, 'mirrors', `${safeName}.git`);
@@ -101,6 +111,11 @@ export type GitOperationOptions = {
   extraBlockedPaths?: string[];
   /** Test seam: runs after the local commit is created and before the push. */
   beforePush?: () => Promise<void>;
+  /**
+   * Fetch a repository the proxy already granted to a run, including one that
+   * is not on the readable allowlist. Push never sets this.
+   */
+  skipReadableCheck?: boolean;
 };
 
 /** A bundle with just one branch, for a sandbox that has no credential of its own. */
@@ -111,7 +126,7 @@ export async function bundle(
 ): Promise<Buffer> {
   const host = options.host ?? hostFromEnv();
   const dir = options.dir ?? DEFAULT_DIR;
-  const { path, cred } = await mirror(repo, branch, host, dir);
+  const { path, cred } = await mirror(repo, branch, host, dir, options.skipReadableCheck === true);
   const out = await execGit(
     path,
     ['bundle', 'create', '-', `refs/heads/${branch}`],
@@ -258,6 +273,11 @@ export async function pushPatch(
   const dir = options.dir ?? DEFAULT_DIR;
   if (!isAgentBranch(input.branch)) {
     throw new Error('bad target branch name');
+  }
+  // A readable-only repository can be bundled. It cannot be pushed.
+  // A repository on neither list still fails inside mirror as "repo not allowed".
+  if (isReadable(input.repo) && !isWritable(input.repo)) {
+    throw new Error(`repo not writable: ${input.repo}`);
   }
 
   const checkout = input.revise ? input.branch : input.baseBranch;

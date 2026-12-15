@@ -6,10 +6,14 @@ llm:
 git:
   host: github
   allowedRepos: [example-org/service]
+  writableRepos: [example-org/service]
+  readableRepos: [example-org/library]
   github:
     appId: '123456'
     existingSecret: github-app
     apiUrl: https://ghe.example.com/api/v3
     webUrl: https://ghe.example.com
+repoAccess:
+  enabled: true
 grant:
   allowUnverifiedRuns: true

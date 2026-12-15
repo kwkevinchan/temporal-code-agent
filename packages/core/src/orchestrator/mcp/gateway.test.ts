@@ -15,6 +15,7 @@ import {
   MAX_WRITE_APPROVAL_ARG_CHARS,
   pendingCapMessage,
   readWriteApprovals,
+  withRepoAccessPreserved,
   type WriteApprovalRecord,
 } from './writeApproval';
 import { MCP_PROTOCOL_VERSION } from './limits';
@@ -1065,7 +1066,10 @@ async function markApproval(
 ) {
   await stores.runs.lockRun(runId, async record => {
     const list = readWriteApprovals(record?.extra).map(item => (match(item) ? { ...item, status } : item));
-    return { result: true, update: { extra: { ...(record?.extra ?? {}), writeApprovals: list } } };
+    return {
+      result: true,
+      update: { extra: { ...(record?.extra ?? {}), writeApprovals: withRepoAccessPreserved(record?.extra, list) } },
+    };
   });
 }
 

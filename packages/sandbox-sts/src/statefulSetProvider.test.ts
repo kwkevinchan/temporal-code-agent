@@ -106,6 +106,7 @@ function makeDeps(sandboxProvider: CodeAgentWorkflowDeps['sandboxProvider']) {
       async decideWriteApprovals() {
         return { updated: 0 };
       },
+      async clearAddedRepos() {},
     },
     git: {
       async pushAndOpenPR(args) {

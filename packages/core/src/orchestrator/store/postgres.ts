@@ -9,6 +9,8 @@ import {
   verifyPatchBytes,
 } from '../patchStore';
 import type {
+  BundleDownloadRecord,
+  BundleDownloadStore,
   JtiStore,
   McpCallDraft,
   McpCallLogRecord,
@@ -20,6 +22,10 @@ import type {
   McpRunStore,
   OrchestratorStores,
   PatchStoreBackend,
+  RepoGrantDraft,
+  RepoGrantRecord,
+  RepoGrantRequester,
+  RepoGrantStore,
   RunKeyRecord,
   RunKeyStore,
   RunLockUpdate,
@@ -136,6 +142,37 @@ async function initSchema(pool: Pool): Promise<void> {
         );
         CREATE INDEX IF NOT EXISTS idx_orchestrator_runs_expires_at
           ON orchestrator_runs (expires_at);
+
+        CREATE TABLE IF NOT EXISTS orchestrator_repo_grants (
+          id BIGSERIAL PRIMARY KEY,
+          run_id TEXT NOT NULL,
+          repo TEXT NOT NULL,
+          branch TEXT NOT NULL,
+          requester TEXT NOT NULL,
+          initiator TEXT,
+          approver TEXT NOT NULL,
+          decision TEXT NOT NULL,
+          reason TEXT,
+          created_at TIMESTAMPTZ NOT NULL,
+          expires_at TIMESTAMPTZ NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_orchestrator_repo_grants_run_id
+          ON orchestrator_repo_grants (run_id);
+        CREATE INDEX IF NOT EXISTS idx_orchestrator_repo_grants_expires_at
+          ON orchestrator_repo_grants (expires_at);
+
+        CREATE TABLE IF NOT EXISTS orchestrator_bundle_downloads (
+          id BIGSERIAL PRIMARY KEY,
+          run_id TEXT NOT NULL,
+          repo TEXT NOT NULL,
+          branch TEXT NOT NULL,
+          created_at TIMESTAMPTZ NOT NULL,
+          expires_at TIMESTAMPTZ NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_orchestrator_bundle_downloads_run_id
+          ON orchestrator_bundle_downloads (run_id);
+        CREATE INDEX IF NOT EXISTS idx_orchestrator_bundle_downloads_expires_at
+          ON orchestrator_bundle_downloads (expires_at);
       `);
     } finally {
       await client.query('SELECT pg_advisory_unlock($1)', [SCHEMA_INIT_LOCK_ID]).catch(() => {});
@@ -468,6 +505,19 @@ export class PostgresRunStore extends ExpiringTableStore implements RunStore {
        WHERE run_id = $1`,
       [runId, next],
     );
+    // A long wait must not sweep grants and downloads before the run itself.
+    await this.pool.query(
+      `UPDATE orchestrator_repo_grants
+       SET expires_at = GREATEST(expires_at, $2)
+       WHERE run_id = $1`,
+      [runId, next],
+    );
+    await this.pool.query(
+      `UPDATE orchestrator_bundle_downloads
+       SET expires_at = GREATEST(expires_at, $2)
+       WHERE run_id = $1`,
+      [runId, next],
+    );
   }
 
   async accumulateUsage(runId: string, key: string, used: number): Promise<{ usedTokens: number } | undefined> {
@@ -526,6 +576,112 @@ export class PostgresRunStore extends ExpiringTableStore implements RunStore {
     } finally {
       client.release();
     }
+  }
+}
+
+function grantFromRow(row: {
+  id: string | number;
+  run_id: string;
+  repo: string;
+  branch: string;
+  requester: string;
+  initiator: string | null;
+  approver: string;
+  decision: string;
+  reason: string | null;
+  created_at: Date;
+}): RepoGrantRecord {
+  return {
+    id: String(row.id),
+    runId: row.run_id,
+    repo: row.repo,
+    branch: row.branch,
+    requester: row.requester as RepoGrantRequester,
+    initiator: row.initiator,
+    approver: row.approver,
+    decision: row.decision === 'rejected' ? 'rejected' : 'granted',
+    reason: row.reason,
+    createdAt: row.created_at.getTime(),
+  };
+}
+
+export class PostgresRepoGrantStore extends ExpiringTableStore implements RepoGrantStore {
+  constructor(pool: Pool, now: () => number = Date.now) {
+    super(pool, 'orchestrator_repo_grants', now);
+  }
+
+  async record(input: RepoGrantDraft): Promise<RepoGrantRecord> {
+    const res = await this.pool.query(
+      `INSERT INTO orchestrator_repo_grants
+         (run_id, repo, branch, requester, initiator, approver, decision, reason, created_at, expires_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+       RETURNING id, run_id, repo, branch, requester, initiator, approver, decision, reason, created_at`,
+      [
+        input.runId,
+        input.repo,
+        input.branch,
+        input.requester,
+        input.initiator,
+        input.approver,
+        input.decision,
+        input.reason,
+        new Date(this.now()),
+        new Date(input.expiresAt),
+      ],
+    );
+    return grantFromRow(res.rows[0]);
+  }
+
+  async listRepoGrantsByRun(runId: string): Promise<RepoGrantRecord[]> {
+    const res = await this.pool.query(
+      `SELECT id, run_id, repo, branch, requester, initiator, approver, decision, reason, created_at
+       FROM orchestrator_repo_grants
+       WHERE run_id = $1
+       ORDER BY id`,
+      [runId],
+    );
+    return res.rows.map(row => grantFromRow(row));
+  }
+}
+
+export class PostgresBundleDownloadStore extends ExpiringTableStore implements BundleDownloadStore {
+  constructor(pool: Pool, now: () => number = Date.now) {
+    super(pool, 'orchestrator_bundle_downloads', now);
+  }
+
+  async record(input: { runId: string; repo: string; branch: string; expiresAt: number }): Promise<BundleDownloadRecord> {
+    const res = await this.pool.query(
+      `INSERT INTO orchestrator_bundle_downloads
+         (run_id, repo, branch, created_at, expires_at)
+       VALUES ($1, $2, $3, $4, $5)
+       RETURNING id, run_id, repo, branch, created_at`,
+      [input.runId, input.repo, input.branch, new Date(this.now()), new Date(input.expiresAt)],
+    );
+    const row = res.rows[0];
+    return {
+      id: String(row.id),
+      runId: row.run_id,
+      repo: row.repo,
+      branch: row.branch,
+      createdAt: row.created_at.getTime(),
+    };
+  }
+
+  async listBundleDownloadsByRun(runId: string): Promise<BundleDownloadRecord[]> {
+    const res = await this.pool.query(
+      `SELECT id, run_id, repo, branch, created_at
+       FROM orchestrator_bundle_downloads
+       WHERE run_id = $1
+       ORDER BY id`,
+      [runId],
+    );
+    return res.rows.map(row => ({
+      id: String(row.id),
+      runId: row.run_id,
+      repo: row.repo,
+      branch: row.branch,
+      createdAt: row.created_at.getTime(),
+    }));
   }
 }
 
@@ -669,17 +825,30 @@ export async function createPostgresOrchestratorStores(
   const mcpRuns = new PostgresMcpRunStore(pool, now);
   const mcpCalls = new PostgresMcpCallLogStore(pool, now);
   const runs = new PostgresRunStore(pool, now);
+  const repoGrants = new PostgresRepoGrantStore(pool, now);
+  const bundleDownloads = new PostgresBundleDownloadStore(pool, now);
 
   const sweepExpired = async (nowMs = now()) => {
-    const [rk, p, j, mcp, calls, runRows] = await Promise.all([
+    const [rk, p, j, mcp, calls, runRows, grants, downloads] = await Promise.all([
       runKeys.sweepExpired(nowMs),
       patches.sweepExpired(nowMs),
       jtis.sweepExpired(nowMs),
       mcpRuns.sweepExpired(nowMs),
       mcpCalls.sweepExpired(nowMs),
       runs.sweepExpired(nowMs),
+      repoGrants.sweepExpired(nowMs),
+      bundleDownloads.sweepExpired(nowMs),
     ]);
-    return { runKeys: rk, patches: p, jtis: j, mcpRuns: mcp, mcpCalls: calls, runs: runRows };
+    return {
+      runKeys: rk,
+      patches: p,
+      jtis: j,
+      mcpRuns: mcp,
+      mcpCalls: calls,
+      runs: runRows,
+      repoGrants: grants,
+      bundleDownloads: downloads,
+    };
   };
 
   const intervalMs = options.sweepIntervalMs ?? DEFAULT_SWEEP_INTERVAL_MS;
@@ -699,6 +868,8 @@ export async function createPostgresOrchestratorStores(
     mcpRuns,
     mcpCalls,
     runs,
+    repoGrants,
+    bundleDownloads,
     sweepExpired,
     async close() {
       if (timer) clearInterval(timer);

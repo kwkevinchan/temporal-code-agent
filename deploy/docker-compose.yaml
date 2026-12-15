@@ -25,6 +25,10 @@ services:
       LLM_MODEL: ${LLM_MODEL:-}
       # Only the orchestrator may read and push allowed repos (comma-separated list).
       GIT_ALLOWED_REPOS: ${GIT_ALLOWED_REPOS:-}
+      # Empty leaves repository access off and keeps a single allowlist.
+      REPO_ACCESS_ENABLED: ${REPO_ACCESS_ENABLED:-}
+      GIT_WRITABLE_REPOS: ${GIT_WRITABLE_REPOS:-}
+      GIT_READABLE_REPOS: ${GIT_READABLE_REPOS:-}
       GIT_SSH_KEY_FILE: /run/secrets/git_ssh
       # Optional shared HMAC secret when using @temporal-code-agent/grant-backstage.
       ASYNC_TASK_GRANT_SECRET: ${ASYNC_TASK_GRANT_SECRET:-}

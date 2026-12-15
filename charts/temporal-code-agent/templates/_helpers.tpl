@@ -66,6 +66,12 @@ securityContext:
 {{- if not $v.git.allowedRepos -}}
 {{- fail "git.allowedRepos needs at least one owner/name" -}}
 {{- end -}}
+{{- if and $v.git.writableRepos (not (kindIs "slice" $v.git.writableRepos)) -}}
+{{- fail "git.writableRepos must be a list" -}}
+{{- end -}}
+{{- if and $v.git.readableRepos (not (kindIs "slice" $v.git.readableRepos)) -}}
+{{- fail "git.readableRepos must be a list" -}}
+{{- end -}}
 {{- if and (eq $v.git.host "ssh") (not $v.git.ssh.existingSecret) -}}
 {{- fail "git.ssh.existingSecret is required when git.host=ssh" -}}
 {{- end -}}

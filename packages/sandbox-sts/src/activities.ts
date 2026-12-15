@@ -1,7 +1,7 @@
 import { ApplicationFailure, Context } from '@temporalio/activity';
 import { spawn } from 'node:child_process';
 import { chmod, readFile, rm } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import {
   MAX_QUESTION_CHARS,
   parseMaxPatchBytes,
@@ -17,7 +17,16 @@ import { truncateHeadTail } from '@temporal-code-agent/core/truncate';
 import type { AgentRunner } from '@temporal-code-agent/core/agentRunner';
 import { createAgentRunner } from './openCodeRunner';
 import { runVerify } from './verify';
-import { changedFiles, lockFile, prepare, touch, withLock, writePatchFile, type WrittenPatch } from './workspace';
+import {
+  changedFiles,
+  lockFile,
+  prepare,
+  syncReferenceRepos,
+  touch,
+  withLock,
+  writePatchFile,
+  type WrittenPatch,
+} from './workspace';
 
 const DEFAULT_HEARTBEAT_MS = Number(process.env.HEARTBEAT_MS ?? 30_000);
 const QUESTION_REL = '.code-agent/question.md';
@@ -127,18 +136,25 @@ export function createSandboxActivities(deps: SandboxActivitiesDeps = {}) {
       try {
         const runner = getRunner();
         // Same workspaceKey queues here: whoever holds the flock runs.
-        const runResult = await withLock(resolveLockFile(input.workspaceKey), () =>
-          runner.run({
+        const runResult = await withLock(resolveLockFile(input.workspaceKey), async () => {
+          const refs = await syncReferenceRepos({
+            workspaceKey: input.workspaceKey,
+            taskId: basename(input.path),
+            llmBaseUrl: input.llmBaseUrl,
+            runKey: input.runKey,
+          });
+          return runner.run({
             workdir: input.path,
             spec: input.spec,
             role: writes ? 'coder' : 'researcher',
             llmBaseUrl: input.llmBaseUrl,
             runKey: input.runKey,
             ...(input.mcpUrl ? { mcpUrl: input.mcpUrl } : {}),
+            ...(refs.enabled && refs.dir ? { refsDir: refs.dir } : {}),
             maxSeconds: input.maxSeconds,
             signal: context.cancellationSignal,
-          }),
-        );
+          });
+        });
         const summary = truncateHeadTail(runResult.summary, 2000);
         if (writes) {
           const artifacts = runResult.bashLog.map(line => ({ name: 'bash', description: line }));

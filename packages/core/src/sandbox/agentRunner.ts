@@ -13,6 +13,11 @@ export type AgentRunInput = {
   runKey: string;
   /** Orchestrator MCP gateway for this run. The run key is not embedded in the URL. */
   mcpUrl?: string;
+  /**
+   * Absolute directory of read-only reference repositories, outside the worktree.
+   * Set only when the orchestrator returned a repository list for this run.
+   */
+  refsDir?: string;
   /** Hard wall-clock limit in seconds. */
   maxSeconds: number;
   /** Optional abort signal from the Temporal activity context. */

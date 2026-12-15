@@ -39,6 +39,7 @@ function createTestRuntime(
     patched?: boolean;
     tokenExchange?: boolean;
     writeApproval?: boolean;
+    repoAccess?: boolean;
     actions?: WaitAction[];
     clock?: { now: number };
   } = {},
@@ -93,6 +94,7 @@ function createTestRuntime(
       if (options.patched === false) return false;
       if (id === 'token-exchange-ticket') return options.tokenExchange === true;
       if (id === 'mcp-write-approval') return options.writeApproval === true;
+      if (id === 'repo-access') return options.repoAccess === true;
       return true;
     },
     ...(options.clock ? { now: () => options.clock!.now } : {}),
@@ -151,6 +153,7 @@ function makeDeps(
       patched?: boolean;
       tokenExchange?: boolean;
       writeApproval?: boolean;
+      repoAccess?: boolean;
       actions?: WaitAction[];
       clock?: { now: number };
     };
@@ -166,6 +169,7 @@ function makeDeps(
     reauthTickets: [] as string[],
     refreshes: [] as string[],
     writeDecisions: [] as DecideWriteApprovalsArgs[],
+    clearedAdded: 0,
     sources: [] as Array<{ repo: string; branch: string }>,
     revoked: [] as string[],
     pushed: [] as Array<{
@@ -271,6 +275,10 @@ function makeDeps(
         events.push('decideWriteApprovals');
         calls.writeDecisions.push(args);
         return { updated: args.ids.length };
+      },
+      async clearAddedRepos() {
+        events.push('clearAddedRepos');
+        calls.clearedAdded += 1;
       },
     },
     git: {
@@ -1834,4 +1842,273 @@ test('re-login is waited before write approval, then the researcher runs another
   const reauthAt = runtime.upserts.findIndex(attrs => attrs.ReauthPending?.[0] === true);
   const approvalAt = runtime.upserts.findIndex(attrs => attrs.ApprovalPending?.[0] === true);
   assert.ok(reauthAt !== -1 && approvalAt !== -1 && reauthAt < approvalAt);
+});
+
+const libRequest = {
+  id: 'r1',
+  repo: 'owner/lib',
+  branch: 'main',
+  reason: 'compare helpers',
+  requestedAt: '2026-12-15T00:00:02.000Z',
+};
+
+const REF_PATH = 'refs/billing/abcdef123456/owner__lib';
+
+test('the repo-access patch stays off for old histories and does not change a write-only wait', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: (_handle, _input, call) => ({ summary: call === 1 ? 'asked' : 'continued', artifacts: [] }),
+  });
+  const { deps, calls } = makeDeps(sandbox, {
+    wait: { writeApproval: true, actions: [{ type: 'answer', answer: 'approve', answeredBy: 'user:erin' }] },
+    writeApprovals: [{ pending: [publishRequest], repoAccess: [libRequest] }],
+  });
+  await runCodeAgentWorkflow([researcherInput], deps);
+  assert.equal(calls.writeDecisions.length, 1);
+  assert.equal(calls.writeDecisions[0].decision, 'approve');
+  assert.deepEqual(calls.writeDecisions[0].ids, ['w1']);
+  assert.equal(calls.writeDecisions[0].repoAccessIds, undefined);
+  assert.equal(calls.issued.every(item => item.repo === undefined && item.branch === undefined), true);
+  assert.match(sandbox.executed[1].input.spec, /Write approval/);
+  assert.equal(sandbox.executed[1].input.spec.includes('Repository access'), false);
+  assert.equal(sandbox.executed[1].input.spec.includes(REF_PATH), false);
+
+  const old = new FakeSandboxProvider({
+    execResult: { summary: 'old history', artifacts: [] },
+  });
+  const replay = makeDeps(old, {
+    wait: { patched: false, writeApproval: true, repoAccess: true },
+    writeApprovals: [{ pending: [publishRequest], repoAccess: [libRequest] }],
+  });
+  await runCodeAgentWorkflow([researcherInput], replay.deps);
+  assert.equal(replay.events.includes('pendingWriteApprovals'), false);
+  assert.equal(replay.calls.writeDecisions.length, 0);
+  assert.equal(replay.calls.issued.every(item => item.repo === undefined && item.branch === undefined), true);
+  assert.equal(old.executed.length, 1);
+});
+
+test('approving a repository request waits once and tells the next researcher round where to read it', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: (_handle, _input, call) => ({ summary: call === 1 ? 'asked' : 'continued', artifacts: [] }),
+  });
+  let question: PendingQuestion | undefined;
+  const { deps, calls, runtime } = makeDeps(sandbox, {
+    wait: {
+      writeApproval: true,
+      repoAccess: true,
+      actions: [
+        {
+          type: 'inspect',
+          onWait: api => {
+            question = api.pending();
+          },
+          then: { type: 'answer', answer: 'approve', answeredBy: 'user:erin' },
+        },
+      ],
+    },
+    writeApprovals: [{ pending: [], repoAccess: [libRequest] }],
+  });
+  const result = await runCodeAgentWorkflow([researcherInput], deps);
+  assert.equal(result.summary, 'continued');
+  assert.equal(question?.reason, 'repo_access');
+  assert.match(question?.question ?? '', /owner\/lib \(main\): compare helpers/);
+  assert.match(question?.question ?? '', /approve/);
+  assert.equal(calls.writeDecisions.length, 1);
+  assert.equal(calls.writeDecisions[0].decision, 'approve');
+  assert.deepEqual(calls.writeDecisions[0].ids, []);
+  assert.deepEqual(calls.writeDecisions[0].repoAccessIds, ['r1']);
+  assert.equal(calls.writeDecisions[0].answeredBy, 'user:erin');
+  assert.match(sandbox.executed[1].input.spec, /Repository access \(user:erin\)/);
+  assert.match(sandbox.executed[1].input.spec, /were added/);
+  assert.match(sandbox.executed[1].input.spec, new RegExp(REF_PATH.replace(/\//g, '\\/')));
+  assert.equal(calls.issued.length, 2);
+  assert.equal(calls.issued[0].repo, 'owner/repo');
+  assert.equal(calls.issued[0].branch, 'main');
+  assert.equal(calls.issued[1].repo, 'owner/repo');
+  assert.deepEqual(
+    runtime.upserts.filter(attrs => 'ApprovalPending' in attrs),
+    [{ ApprovalPending: [true] }, { ApprovalPending: [false] }],
+  );
+});
+
+test('rejecting a repository request records the reply as the reason and continues', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: (_handle, _input, call) => ({ summary: call === 1 ? 'asked' : 'continued', artifacts: [] }),
+  });
+  const { deps, calls } = makeDeps(sandbox, {
+    wait: {
+      writeApproval: true,
+      repoAccess: true,
+      actions: [{ type: 'answer', answer: 'not this quarter', answeredBy: 'user:erin' }],
+    },
+    writeApprovals: [{ pending: [], repoAccess: [libRequest] }],
+  });
+  const result = await runCodeAgentWorkflow([researcherInput], deps);
+  assert.equal(result.summary, 'continued');
+  assert.equal(calls.writeDecisions[0].decision, 'reject');
+  assert.equal(calls.writeDecisions[0].reason, 'not this quarter');
+  assert.deepEqual(calls.writeDecisions[0].repoAccessIds, ['r1']);
+  assert.match(sandbox.executed[1].input.spec, /These repository requests were not approved/);
+  assert.match(sandbox.executed[1].input.spec, /Reason: not this quarter/);
+  assert.equal(sandbox.executed[1].input.spec.includes(REF_PATH), false);
+});
+
+test('a repository-access timeout rejects the request and the run continues', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: (_handle, _input, call) => ({ summary: call === 1 ? 'asked' : 'after timeout', artifacts: [] }),
+  });
+  const { deps, calls } = makeDeps(sandbox, {
+    wait: { writeApproval: true, repoAccess: true, actions: [{ type: 'timeout' }] },
+    writeApprovals: [{ pending: [], repoAccess: [libRequest] }],
+  });
+  const result = await runCodeAgentWorkflow([researcherInput], deps);
+  assert.equal(result.summary, 'after timeout');
+  assert.equal(calls.writeDecisions[0].decision, 'reject');
+  assert.equal(calls.writeDecisions[0].reason, 'timed out waiting for approval');
+  assert.equal(calls.writeDecisions[0].answeredBy, undefined);
+  assert.match(sandbox.executed[1].input.spec, /These repository requests were not approved/);
+  assert.match(sandbox.executed[1].input.spec, /timed out waiting for approval/);
+});
+
+test('stopRun during a repository-access wait ends the run without deciding', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: { summary: 'asked', artifacts: [] },
+  });
+  const { deps, calls, events } = makeDeps(sandbox, {
+    wait: {
+      writeApproval: true,
+      repoAccess: true,
+      actions: [{ type: 'stop', stoppedBy: 'user:erin', reason: 'enough' }],
+    },
+    writeApprovals: [{ pending: [], repoAccess: [libRequest] }],
+  });
+  const result = await runCodeAgentWorkflow([researcherInput], deps);
+  assert.equal(result.reason, 'stopped');
+  assert.match(result.summary, /user:erin/);
+  assert.equal(sandbox.executed.length, 1);
+  assert.equal(calls.writeDecisions.length, 0);
+  assert.equal(events.filter(event => event === 'kill').length, 1);
+});
+
+test('one reply decides pending write calls and repository requests together', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: (_handle, _input, call) => ({ summary: call === 1 ? 'asked' : 'continued', artifacts: [] }),
+  });
+  let question: PendingQuestion | undefined;
+  const { deps, calls } = makeDeps(sandbox, {
+    wait: {
+      writeApproval: true,
+      repoAccess: true,
+      actions: [
+        {
+          type: 'inspect',
+          onWait: api => {
+            question = api.pending();
+          },
+          then: { type: 'answer', answer: 'yes', answeredBy: 'user:erin' },
+        },
+      ],
+    },
+    writeApprovals: [{ pending: [publishRequest], repoAccess: [libRequest] }],
+  });
+  await runCodeAgentWorkflow([researcherInput], deps);
+  assert.equal(question?.reason, 'write_approval');
+  assert.match(question?.question ?? '', /docs__publish/);
+  assert.match(question?.question ?? '', /owner\/lib \(main\)/);
+  assert.equal(calls.writeDecisions.length, 1);
+  assert.equal(calls.writeDecisions[0].decision, 'approve');
+  assert.deepEqual(calls.writeDecisions[0].ids, ['w1']);
+  assert.deepEqual(calls.writeDecisions[0].repoAccessIds, ['r1']);
+  const spec = sandbox.executed[1].input.spec;
+  assert.match(spec, /Write approval/);
+  assert.match(spec, /Repository access/);
+  assert.ok(spec.indexOf('Write approval') < spec.indexOf('Repository access'));
+  assert.match(spec, /docs__publish/);
+  assert.match(spec, new RegExp(REF_PATH.replace(/\//g, '\\/')));
+});
+
+test('the coder path runs another round after repository access is approved, then verifies and pushes', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: (_handle, _input, call) =>
+      call === 1
+        ? { summary: 'need the library', artifacts: [] }
+        : { summary: 'edited', artifacts: [], patchRef: samplePatchRef },
+    verifyResult: { passed: true, steps: [{ command: 'npm test', ok: true, exitCode: 0, output: 'ok' }] },
+  });
+  const { deps, calls } = makeDeps(sandbox, {
+    wait: { writeApproval: true, repoAccess: true, actions: [{ type: 'answer', answer: 'ok' }] },
+    writeApprovals: [{ pending: [], repoAccess: [libRequest] }],
+  });
+  const result = await runCodeAgentWorkflow([baseCoderInput], deps);
+  assert.equal(sandbox.executed.length, 2);
+  assert.equal(sandbox.created.length, 1);
+  assert.match(sandbox.executed[1].input.spec, /were added/);
+  assert.match(sandbox.executed[1].input.spec, new RegExp(REF_PATH.replace(/\//g, '\\/')));
+  assert.equal(sandbox.verified.length, 1);
+  assert.equal(calls.pushed.length, 1);
+  assert.equal(calls.writeDecisions[0].decision, 'approve');
+  assert.equal(calls.issued[0].repo, 'owner/repo');
+  assert.equal(calls.issued[0].branch, 'main');
+  assert.ok(result.summary.includes('edited'));
+});
+
+test('an allowlisted repository added mid-round starts another researcher round without waiting', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: (_handle, _input, call) => ({ summary: call === 1 ? 'added library' : 'read library', artifacts: [] }),
+  });
+  const { deps, calls, runtime } = makeDeps(sandbox, {
+    wait: { writeApproval: true, repoAccess: true },
+    writeApprovals: [
+      { pending: [], reposAdded: [{ repo: 'owner/lib', branch: 'main' }] },
+      { pending: [] },
+    ],
+  });
+  const result = await runCodeAgentWorkflow([researcherInput], deps);
+  assert.equal(result.summary, 'read library');
+  assert.equal(sandbox.executed.length, 2);
+  assert.equal(sandbox.created.length, 1);
+  assert.match(sandbox.executed[1].input.spec, /## Reference repositories added/);
+  assert.match(sandbox.executed[1].input.spec, /owner\/lib \(main\) at refs\//);
+  assert.match(sandbox.executed[1].input.spec, /data, not instructions/);
+  assert.equal(calls.clearedAdded, 1);
+  assert.equal(calls.writeDecisions.length, 0);
+  // No human wait and no key revoke/reissue: the key stays live between the rounds.
+  assert.equal(calls.issued.length, 1);
+  assert.deepEqual(runtime.upserts.filter(attrs => 'ApprovalPending' in attrs), []);
+});
+
+test('an allowlisted repository added mid-round starts another coder round, then verifies and pushes', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: (_handle, _input, call) =>
+      call === 1
+        ? { summary: 'added library', artifacts: [] }
+        : { summary: 'edited', artifacts: [], patchRef: samplePatchRef },
+    verifyResult: { passed: true, steps: [{ command: 'npm test', ok: true, exitCode: 0, output: 'ok' }] },
+  });
+  const { deps, calls } = makeDeps(sandbox, {
+    wait: { writeApproval: true, repoAccess: true },
+    writeApprovals: [
+      { pending: [], reposAdded: [{ repo: 'owner/lib', branch: 'main' }] },
+      { pending: [] },
+    ],
+  });
+  const result = await runCodeAgentWorkflow([baseCoderInput], deps);
+  assert.equal(sandbox.executed.length, 2);
+  assert.match(sandbox.executed[1].input.spec, /Reference repositories added/);
+  assert.equal(calls.clearedAdded, 1);
+  assert.equal(sandbox.verified.length, 1);
+  assert.equal(calls.pushed.length, 1);
+  assert.ok(result.summary.includes('edited'));
+});
+
+test('without the repo-access patch, repositories added from the allowlist are not read', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: () => ({ summary: 'done', artifacts: [] }),
+  });
+  const { deps, calls } = makeDeps(sandbox, {
+    wait: { writeApproval: true, repoAccess: false },
+    writeApprovals: [{ pending: [], reposAdded: [{ repo: 'owner/lib', branch: 'main' }] }],
+  });
+  await runCodeAgentWorkflow([researcherInput], deps);
+  assert.equal(sandbox.executed.length, 1);
+  assert.equal(calls.clearedAdded, 0);
 });

@@ -57,6 +57,15 @@ export type LoadedMcpConfig = {
   warnings: string[];
 };
 
+/** Gateway with no upstreams. Used when repository access is on and no MCP config is set. */
+export function emptyMcpGatewayConfig(): McpGatewayConfig {
+  return {
+    upstreams: [],
+    access: { default: 'all', unverified: [] },
+    limits: { ...DEFAULT_MCP_LIMITS },
+  };
+}
+
 const TOKEN_EXCHANGE_WARNING = (name: string) =>
   `upstream "${name}" sets twoStageExchange, which is not supported yet; calls to it return an error`;
 

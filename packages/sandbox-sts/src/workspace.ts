@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { createWriteStream } from 'node:fs';
 import { promisify } from 'node:util';
-import { mkdir, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { BRANCH_RE, DEFAULT_MAX_PATCH_BYTES, REPO_RE } from '@temporal-code-agent/core/config';
 import type { PrepareInput, Prepared } from '@temporal-code-agent/core/config';
@@ -82,7 +82,126 @@ export async function prepare(input: PrepareInput): Promise<Prepared> {
     await git(mirror, 'worktree', 'add', '--detach', path, `refs/heads/${branch}`);
   });
   const sha = (await git(path, 'rev-parse', 'HEAD')).stdout.trim();
+  await writeFile(
+    join(ROOT, 'sessions', input.workspaceKey, `${input.taskId}.source.json`),
+    JSON.stringify({ repo: input.repo, branch }),
+  );
   return { path, sha };
+}
+
+export type ReferenceSync = {
+  /** True when GET /repos returned 200. False when the feature is off or the list could not be read. */
+  enabled: boolean;
+  dir?: string;
+  checkedOut: string[];
+};
+
+type ListedRepo = { repo?: unknown; branch?: unknown; bundleUrl?: unknown };
+
+/**
+ * Check out the run's granted repositories under `refs/<workspaceKey>/<taskId>`,
+ * outside the worktree. One failed download is logged and skipped.
+ * A 404 means repository access is off.
+ */
+export async function syncReferenceRepos(input: {
+  workspaceKey: string;
+  taskId: string;
+  llmBaseUrl: string;
+  runKey: string;
+}): Promise<ReferenceSync> {
+  const base = input.llmBaseUrl.replace(/\/v1\/?$/, '');
+  let response: Response;
+  try {
+    response = await fetch(`${base}/repos`, {
+      headers: { authorization: `Bearer ${input.runKey}` },
+      signal: AbortSignal.timeout(20_000),
+    });
+  } catch (error) {
+    console.error('reference repo list failed', error instanceof Error ? error.message : error);
+    return { enabled: false, checkedOut: [] };
+  }
+  if (response.status === 404) return { enabled: false, checkedOut: [] };
+  if (!response.ok) {
+    console.error(`reference repo list failed: ${response.status}`);
+    return { enabled: false, checkedOut: [] };
+  }
+  let body: { repos?: ListedRepo[] };
+  try {
+    body = (await response.json()) as { repos?: ListedRepo[] };
+  } catch (error) {
+    console.error('reference repo list failed', error instanceof Error ? error.message : error);
+    return { enabled: false, checkedOut: [] };
+  }
+  const dir = join(ROOT, 'refs', input.workspaceKey, input.taskId);
+  await mkdir(dir, { recursive: true });
+  const sourceRepo = await readSourceRepo(input.workspaceKey, input.taskId);
+  const checkedOut: string[] = [];
+  const repos = Array.isArray(body.repos) ? body.repos : [];
+  for (const item of repos) {
+    if (typeof item?.repo !== 'string' || typeof item.branch !== 'string' || typeof item.bundleUrl !== 'string') {
+      continue;
+    }
+    if (sourceRepo && item.repo === sourceRepo) continue;
+    const safe = item.repo.replace(/\//g, '__');
+    if (!safe || safe === '.' || safe === '..' || safe.includes('..') || safe.includes('/') || safe.includes('\\')) {
+      continue;
+    }
+    const dest = join(dir, safe);
+    const marker = join(dir, `${safe}.branch`);
+    try {
+      const current = await readFile(marker, 'utf8').catch(() => '');
+      const present = await stat(dest).then(() => true, () => false);
+      if (present && current.trim() === item.branch) {
+        checkedOut.push(item.repo);
+        continue;
+      }
+      await checkoutReference(dest, marker, item.bundleUrl, item.branch, input.runKey);
+      checkedOut.push(item.repo);
+    } catch (error) {
+      console.error(
+        `reference repo ${item.repo} skipped`,
+        error instanceof Error ? error.message : error,
+      );
+      await run('chmod', ['-R', 'u+w', dest]).catch(() => {});
+      await rm(dest, { recursive: true, force: true }).catch(() => {});
+      await rm(marker, { force: true }).catch(() => {});
+    }
+  }
+  return { enabled: true, dir, checkedOut };
+}
+
+async function readSourceRepo(workspaceKey: string, taskId: string): Promise<string | undefined> {
+  try {
+    const raw = await readFile(join(ROOT, 'sessions', workspaceKey, `${taskId}.source.json`), 'utf8');
+    const parsed = JSON.parse(raw) as { repo?: unknown };
+    return typeof parsed.repo === 'string' ? parsed.repo : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function checkoutReference(dest: string, marker: string, bundleUrl: string, branch: string, runKey: string) {
+  if (!BRANCH_RE.test(branch) || branch.includes('..')) throw new Error('bad branch');
+  await run('chmod', ['-R', 'u+w', dest]).catch(() => {});
+  await rm(dest, { recursive: true, force: true });
+  const response = await fetch(bundleUrl, {
+    headers: { authorization: `Bearer ${runKey}` },
+    signal: AbortSignal.timeout(60_000),
+  });
+  if (!response.ok) {
+    throw new Error(`bundle download failed: ${response.status}`);
+  }
+  const file = `${dest}.bundle`;
+  try {
+    await writeFile(file, Buffer.from(await response.arrayBuffer()));
+    // A bundle of one branch has that ref and may have no HEAD. --branch checks it out, then detach.
+    await run('git', ['clone', '--quiet', '--branch', branch, file, dest], { env: GIT_ENV });
+    await git(dest, 'checkout', '--quiet', '--detach', 'HEAD');
+    await writeFile(marker, `${branch}\n`);
+    await run('chmod', ['-R', 'a-w', dest]);
+  } finally {
+    await rm(file, { force: true }).catch(() => {});
+  }
 }
 
 /** Runs `fn` while holding an flock; others with the same file queue up. */
@@ -188,17 +307,32 @@ export async function changedFiles(path: string): Promise<string[]> {
   return out.stdout.split('\n').filter(Boolean);
 }
 
-/** Removes sessions idle for `maxAgeMs`, then prunes the worktrees they left. */
+async function removeTree(dir: string) {
+  await run('chmod', ['-R', 'u+w', dir]).catch(() => {});
+  await rm(dir, { recursive: true, force: true });
+}
+
+/**
+ * Removes sessions idle for `maxAgeMs`, then prunes the worktrees they left.
+ * Reference checkouts for a removed session, and reference directories whose
+ * session directory is already gone, are removed too. Killing a sandbox does
+ * not remove them; this 24h sweep does.
+ */
 export async function collectGarbage(maxAgeMs = 24 * 3600_000, now = Date.now()): Promise<string[]> {
   const removed: string[] = [];
   const sessions = join(ROOT, 'sessions');
-  for (const key of await readdir(sessions).catch(() => [] as string[])) {
+  const sessionKeys = new Set(await readdir(sessions).catch(() => [] as string[]));
+  for (const key of sessionKeys) {
     const dir = join(sessions, key);
     const idle = now - (await stat(dir)).mtimeMs;
     if (idle < maxAgeMs) continue;
-    await run('chmod', ['-R', 'u+w', dir]);
-    await rm(dir, { recursive: true, force: true });
+    await removeTree(dir);
+    await removeTree(join(ROOT, 'refs', key));
     removed.push(key);
+  }
+  for (const key of await readdir(join(ROOT, 'refs')).catch(() => [] as string[])) {
+    if (sessionKeys.has(key) && !removed.includes(key)) continue;
+    await removeTree(join(ROOT, 'refs', key));
   }
   for (const mirror of await readdir(join(ROOT, 'mirrors')).catch(() => [] as string[])) {
     await git(join(ROOT, 'mirrors', mirror), 'worktree', 'prune').catch(() => {});

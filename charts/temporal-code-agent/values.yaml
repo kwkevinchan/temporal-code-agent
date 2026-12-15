@@ -28,7 +28,14 @@ git:
   # ssh (no PR/MR, returns a compare URL), github (GitHub App) or gitlab (project/group access token).
   host: ssh
   # Repositories the orchestrator may read and push, as owner/name.
+  # This is the writable list. `GIT_ALLOWED_REPOS` stays its alias.
   allowedRepos: []
+  # Extra repositories that may be pushed. Empty omits GIT_WRITABLE_REPOS.
+  # The writable list is this union allowedRepos.
+  writableRepos: []
+  # Extra repositories that may be read but not pushed. Empty omits GIT_READABLE_REPOS.
+  # The readable list is this union the writable list.
+  readableRepos: []
   # Extra blocked path globs on top of the built-in CI paths.
   blockedPaths: []
   ssh:
@@ -96,6 +103,12 @@ networkPolicy:
 # Cluster-wide policy that rejects LoadBalancer/NodePort Services and externalIPs.
 # Needs cluster admin and Kubernetes 1.30+.
 admissionPolicy:
+  enabled: false
+
+# Cross-repo read access. Off by default: no REPO_ACCESS_ENABLED, no run
+# repository list, and /bundle does not check one. On serves /mcp even when
+# no MCP upstreams are configured, so a run can call request_repo_access.
+repoAccess:
   enabled: false
 
 # MCP gateway on the orchestrator proxy. Off by default: no ConfigMap and no
