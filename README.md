@@ -107,9 +107,39 @@ If any of these variables is unset or blank, the orchestrator exits immediately 
 - optional `targetBranch`: existing `code-agent/*` branch to revise (coder checks that
   branch out and fast-forward pushes; does not open a new PR)
 - optional `maxRevisions`: max code-agent commits on `targetBranch` not in `baseBranch`
-  (default 3, max 10). At the cap the run ends without starting the agent.
+  (default 3, max 10). At the cap the run waits for a human instead of starting the agent.
+- optional `approvers`: `group:` or `user:` refs (max 20). Copied to the `ApprovalGroups`
+  search attribute while waiting.
+- optional `humanAnswerTimeoutHours`: wait for a human answer, default 12, must be > 0 and < 24
+  (shorter than the 24 hour workspace GC).
 
 A large `spec` (review comments, CI logs) is truncated to `MAX_SPEC_CHARS` in `readInput`.
+
+### Human wait (coder)
+
+A coder run waits in Temporal instead of ending when:
+
+1. verify attempts are exhausted and still failing
+2. the revision cap is reached (no sandbox yet; after an answer the run creates one)
+3. the agent wrote `.code-agent/question.md` (coder only; the file is read from the
+   worktree, excluded from the patch, then deleted)
+
+While waiting:
+
+- Query `pendingQuestion` returns `{ reason, question, lastVerify?, branchUrl?, changeUrl? }`
+  (`reason` is `verify_failed`, `revision_limit`, or `agent_question`) or is empty when not waiting.
+- Signal `humanAnswer` `{ answer, answeredBy? }` appends a `## Human answer` section to the spec
+  and continues in the same worktree. The answer is not stored outside workflow history.
+- Signal `stopRun` `{ reason?, stoppedBy? }` ends the run without pushing. If it arrives while
+  the agent is running, the current round finishes first.
+- Search attributes `ApprovalPending` (Bool) and `ApprovalGroups` (Keyword list, when `approvers`
+  is set) are upserted. Turn this off with `UPSERT_SEARCH_ATTRIBUTES=false` when the Temporal
+  namespace has not registered those attributes (an upsert of an unknown attribute fails the
+  workflow task and retries forever). Helm: `upsertSearchAttributes: false`.
+- The run key is revoked before the wait and reissued after an answer. Token usage accumulates
+  across keys; the new key's `maxTokens` is the remaining budget. The sandbox handle is kept
+  while waiting (only the final cleanup kills it). If the shard is gone after the wait, the
+  workflow fails with `SandboxLostDuringWait`.
 
 ## Grant Verification
 
@@ -129,7 +159,7 @@ Set `GIT_HOST` on the orchestrator (`github`, `gitlab`, or unset for SSH fallbac
 
 ## Orchestrator Store
 
-By default, run keys, consumed grant `jti` entries, and uploaded patches are stored in memory/local disk (`ORCHESTRATOR_STORE=memory`). For multi-replica or restart-safe deployments, set `ORCHESTRATOR_STORE=postgres` and `DATABASE_URL`.
+By default, run keys, run-level state (`orchestrator_runs`), consumed grant `jti` entries, and uploaded patches are stored in memory/local disk (`ORCHESTRATOR_STORE=memory`). For multi-replica or restart-safe deployments, set `ORCHESTRATOR_STORE=postgres` and `DATABASE_URL`.
 
 ## MCP gateway
 
@@ -171,7 +201,7 @@ Two separate things decide what a run may do:
 
 A name that is not a configured upstream fails startup. Omitted `access` means verified runs get every upstream and unverified runs get none.
 
-The gateway reads run-level context only through `RunContextSource.get(runId) -> { initiator, verified, trigger, upstreams }`. For now it is backed by an interim table, `orchestrator_mcp_runs` (initiator, verified, upstream list, expiry; the trigger comes from `resolveTrigger`), written once per run by `issueRunKey` (`ON CONFLICT DO NOTHING`), so a later run-key reissue does not change it. It will be replaced by the shared run table planned with the human-wait work; only the `RunContextSource` implementation changes. Nothing about MCP is stored on the run key. `issueRunKey` adds `mcpUrl` to the activity result only when the run has an upstream the gateway can serve. The context rides on the existing `issueRunKey` call (extra activity arguments do not affect replay; a new activity would).
+The gateway reads run-level context only through `RunContextSource.get(runId) -> { initiator, verified, trigger, upstreams }`. That is backed by `orchestrator_runs` (trigger, initiator, verified, upstream list, accumulated token usage, waiting metadata, expiry). `issueRunKey` registers the row insert-once (`ON CONFLICT DO NOTHING`), so a later key reissue does not change initiator, verified, or the upstream list. Reissuing a key extends the row's expiry to cover the new key TTL and never shortens it. Rows written before this table existed may still sit in `orchestrator_mcp_runs`; the gateway reads those as a fallback and the old table is not dropped. Nothing about MCP is stored on the run key. `issueRunKey` adds `mcpUrl` to the activity result only when the run has an upstream the gateway can serve. The context rides on the existing `issueRunKey` call (extra activity arguments do not affect replay; a new activity would). The human's answer text is not stored on the run table.
 
 ### Limits and the call log
 

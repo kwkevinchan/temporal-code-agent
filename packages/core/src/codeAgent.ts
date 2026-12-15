@@ -1,12 +1,15 @@
 import { ApplicationFailure } from '@temporalio/workflow';
 import {
+  DEFAULT_HUMAN_ANSWER_TIMEOUT_HOURS,
   DEFAULT_MAX_REVISIONS,
   DEFAULT_MAX_VERIFY_ATTEMPTS,
+  MAX_SPEC_CHARS,
   type AgentResult,
+  type RunKey,
   type VerifyResult,
 } from './config';
 import { noChangesResult, type CodeAgentResult } from './coderResult';
-import { readInput } from './input';
+import { readInput, type CodeAgentInput } from './input';
 import type { OrchestratorActivities } from './orchestrator/activities';
 import {
   isSandboxUnavailableError,
@@ -14,6 +17,21 @@ import {
   type SandboxProvider,
 } from './sandbox/provider';
 import { truncateHeadTail } from './truncate';
+import {
+  appendHumanAnswer,
+  askHumanKind,
+  createAskHumanSession,
+  registerAskHumanHandlers,
+  waitWithKind,
+  type AskHumanSession,
+  type HumanAnswer,
+  type PendingQuestion,
+  type SharedWaitOutcome,
+  type WaitRuntime,
+} from './wait';
+
+/** Replay marker: old histories complete immediately instead of waiting. */
+export const ASK_HUMAN_WAIT_PATCH = 'ask-human-wait';
 
 export const MAX_SANDBOX_RETRIES = 2;
 const ATTEMPT_TTL_SECONDS = 45 * 60;
@@ -29,7 +47,19 @@ export type CodeAgentWorkflowDeps = {
   sandboxProvider: SandboxProvider;
   workflowInfo: () => { workflowId: string; runId: string };
   nonCancellable: <T>(fn: () => Promise<T>) => Promise<T>;
+  runtime?: WaitRuntime;
 };
+
+function defaultRuntime(): WaitRuntime {
+  return {
+    patched: () => true,
+    upsertSearchAttributes: () => {},
+    setHandler: () => {},
+    condition: async () => false,
+    sleep: async () => {},
+    log: { info() {}, warn() {} },
+  };
+}
 
 /**
  * Ends the run with a conclusion when a human is needed.
@@ -61,6 +91,71 @@ function formatVerifyArtifact(round: number, maxAttempts: number, verify: Verify
   };
 }
 
+function waitEndedSummary(
+  end: 'stopped' | 'timeout',
+  pending: PendingQuestion,
+  extras: { stoppedBy?: string; stopReason?: string; completedRounds?: number; maxAttempts?: number },
+): string {
+  const stopLine =
+    end === 'timeout'
+      ? '等待人工回覆逾時，未推分支。'
+      : `已停止${extras.stoppedBy ? `（${extras.stoppedBy}）` : ''}${extras.stopReason ? `：${extras.stopReason}` : ''}，未推分支。`;
+  if (pending.reason === 'verify_failed') {
+    const failedCmd = pending.lastVerify?.failedCommand ?? 'unknown';
+    const header =
+      `驗證失敗（已嘗試 ${extras.completedRounds ?? '?'}/${extras.maxAttempts ?? '?'} 輪），未推分支。\n` +
+      `最後失敗指令：${failedCmd}\n` +
+      `失敗原因：\n`;
+    const budget = Math.max(0, MAX_FINAL_SUMMARY_CHARS - Array.from(header).length - Array.from(stopLine).length - 1);
+    const reason = truncateHeadTail(pending.lastVerify?.errorOutput ?? '(no output)', budget);
+    return truncateHeadTail(`${header}${reason}\n${stopLine}`, MAX_FINAL_SUMMARY_CHARS);
+  }
+  const question = pending.question ? `${pending.question}\n` : '';
+  return truncateHeadTail(`${question}${stopLine}`, MAX_FINAL_SUMMARY_CHARS);
+}
+
+function outcomeFromWait(
+  wait: SharedWaitOutcome<HumanAnswer>,
+  pending: PendingQuestion,
+  extras: { artifacts: Artifact[]; completedRounds?: number; maxAttempts?: number },
+): CodeAgentResult {
+  if (wait.status === 'stopped') {
+    return {
+      summary: waitEndedSummary('stopped', pending, {
+        stoppedBy: wait.stoppedBy,
+        stopReason: wait.reason,
+        completedRounds: extras.completedRounds,
+        maxAttempts: extras.maxAttempts,
+      }),
+      artifacts: extras.artifacts,
+      usedTokens: 0,
+      reason: 'stopped',
+    };
+  }
+  return {
+    summary: waitEndedSummary('timeout', pending, {
+      completedRounds: extras.completedRounds,
+      maxAttempts: extras.maxAttempts,
+    }),
+    artifacts: extras.artifacts,
+    usedTokens: 0,
+    reason: 'human_answer_timeout',
+  };
+}
+
+function stoppedDuringRun(session: AskHumanSession, artifacts: Artifact[]): CodeAgentResult {
+  return {
+    summary: waitEndedSummary(
+      'stopped',
+      { reason: 'verify_failed', question: '' },
+      { stoppedBy: session.stop.stoppedBy, stopReason: session.stop.reason },
+    ),
+    artifacts,
+    usedTokens: 0,
+    reason: 'stopped',
+  };
+}
+
 function buildRetrySpec(baseSpec: string, round: number, maxAttempts: number, lastVerify: VerifyResult): string {
   const failedCmd = lastVerify.failedCommand ?? 'verify';
   const details = lastVerify.errorOutput ?? '(no output)';
@@ -85,12 +180,16 @@ export async function runCodeAgentWorkflow(
   args: unknown[],
   deps: CodeAgentWorkflowDeps,
 ): Promise<CodeAgentResult> {
-  let input;
+  let input: CodeAgentInput;
   try {
     input = readInput(args);
   } catch (error) {
     throw ApplicationFailure.nonRetryable((error as Error).message, 'BadInput');
   }
+
+  const runtime = deps.runtime ?? defaultRuntime();
+  const session = createAskHumanSession();
+  registerAskHumanHandlers(runtime, session);
 
   const info = deps.workflowInfo();
   const verifiedGrant = await deps.orchestrator.verifyGrant({
@@ -100,10 +199,90 @@ export async function runCodeAgentWorkflow(
     requestedBy: input.aiChat?.requestedBy,
     approvedBy: input.aiChat?.approvedBy,
   });
+  const upsertSearchAttributes =
+    (verifiedGrant as { upsertSearchAttributes?: boolean }).upsertSearchAttributes !== false;
 
   const coder = input.subagentType === 'coder';
   const maxAttempts = input.maxVerifyAttempts ?? DEFAULT_MAX_VERIFY_ATTEMPTS;
   const maxRevisions = input.maxRevisions ?? DEFAULT_MAX_REVISIONS;
+  const originalMaxTokens = coder ? 200_000 * maxAttempts : 200_000;
+  const ttlSeconds = coder
+    ? (MAX_SANDBOX_RETRIES + 1) * maxAttempts * 60 * 60
+    : (MAX_SANDBOX_RETRIES + 1) * ATTEMPT_TTL_SECONDS;
+  const timeoutHours = input.humanAnswerTimeoutHours ?? DEFAULT_HUMAN_ANSWER_TIMEOUT_HOURS;
+  const timeoutMs = timeoutHours * 3600 * 1000;
+  const timeoutSeconds = Math.ceil(timeoutMs / 1000);
+  const runId = `${info.workflowId}/${info.runId}`;
+  const requestedBy = verifiedGrant.verified ? verifiedGrant.requestedBy : null;
+  const mcp = { verified: verifiedGrant.verified, requestedBy };
+  const taskId = info.runId.replace(/-/g, '').slice(-12).toLowerCase();
+  const checkoutBranch = coder && input.targetBranch ? input.targetBranch : input.baseBranch;
+
+  let issued: RunKey | undefined;
+  let usedTokens = 0;
+  let spec = input.spec;
+  let result!: AgentResult;
+  let handle: SandboxHandle | undefined;
+  const collectedArtifacts: Artifact[] = [];
+  let verifyPassed = true;
+  let lastVerify: VerifyResult | undefined;
+  let completedRounds = 0;
+  let resumedFromWait = false;
+  let outcome: CodeAgentResult | undefined;
+
+  const execAgent = (agentHandle: SandboxHandle, roundSpec: string) =>
+    deps.sandboxProvider.exec(agentHandle, {
+      workspaceKey: input.workspaceKey,
+      subagentType: input.subagentType,
+      spec: roundSpec,
+      llmBaseUrl: issued!.baseUrl,
+      runKey: issued!.key,
+      ...(issued!.mcpUrl ? { mcpUrl: issued!.mcpUrl } : {}),
+      maxSeconds: 40 * 60,
+    });
+
+  async function issueKey(maxTokens: number) {
+    issued = await deps.orchestrator.issueRunKey({
+      runId,
+      ttlSeconds,
+      maxTokens,
+      mcp,
+    });
+  }
+
+  async function revokeKey(waiting?: { waiting: boolean; reason: string | null } | null) {
+    usedTokens = (
+      await deps.orchestrator.revokeRunKey({
+        runId,
+        ...(waiting ? { extendTtlSeconds: timeoutSeconds, waiting } : {}),
+      })
+    ).usedTokens;
+    issued = undefined;
+  }
+
+  async function waitForHuman(pending: PendingQuestion): Promise<SharedWaitOutcome<HumanAnswer>> {
+    session.pending = pending;
+    session.answer = undefined;
+    if (issued) {
+      await revokeKey({ waiting: true, reason: pending.reason });
+    }
+    return waitWithKind(runtime, {
+      kind: askHumanKind(input.approvers),
+      upsert: upsertSearchAttributes,
+      state: session,
+      timeoutMs,
+    });
+  }
+
+  async function afterAnswer(answer: HumanAnswer) {
+    spec = appendHumanAnswer(spec, answer, MAX_SPEC_CHARS);
+    await issueKey(Math.max(0, originalMaxTokens - usedTokens));
+    resumedFromWait = true;
+    verifyPassed = false;
+    lastVerify = undefined;
+    completedRounds = 0;
+  }
+
   if (coder && input.targetBranch) {
     const revisionCount = await deps.git.countAgentRevisions({
       repo: input.repo,
@@ -111,113 +290,168 @@ export async function runCodeAgentWorkflow(
       targetBranch: input.targetBranch,
     });
     if (revisionCount >= maxRevisions) {
-      return concludeNeedsHuman({
+      if (!runtime.patched(ASK_HUMAN_WAIT_PATCH)) {
+        return concludeNeedsHuman({
+          reason: 'revision_limit',
+          summary: `來回次數達上限（${revisionCount}/${maxRevisions}）`,
+        });
+      }
+      const pending: PendingQuestion = {
         reason: 'revision_limit',
-        summary: `來回次數達上限（${revisionCount}/${maxRevisions}）`,
-      });
+        question: `來回次數達上限（${revisionCount}/${maxRevisions}）`,
+      };
+      const wait = await waitForHuman(pending);
+      if (wait.status !== 'answered') {
+        return outcomeFromWait(wait, pending, { artifacts: [] });
+      }
+      spec = appendHumanAnswer(spec, wait.answer, MAX_SPEC_CHARS);
     }
   }
-  const runId = `${info.workflowId}/${info.runId}`;
-  // Size TTL across failover attempts (which reset coder verify rounds from 1: up to
-  // (MAX_SANDBOX_RETRIES + 1) * maxAttempts * 60m for coder, (MAX_SANDBOX_RETRIES + 1) * 45m
-  // for researcher). Token budget stays shared across failover attempts; finally revokes immediately.
-  // MCP run context rides on the existing issueRunKey call: a new activity would change the
-  // command sequence and fail replay, extra activity arguments do not. The initiator comes only
-  // from a verified grant; input.aiChat on its own is caller-supplied and never trusted.
-  const requestedBy = verifiedGrant.verified ? verifiedGrant.requestedBy : null;
-  const { key, baseUrl, mcpUrl } = await deps.orchestrator.issueRunKey({
-    runId,
-    ttlSeconds: coder
-      ? (MAX_SANDBOX_RETRIES + 1) * maxAttempts * 60 * 60
-      : (MAX_SANDBOX_RETRIES + 1) * ATTEMPT_TTL_SECONDS,
-    maxTokens: coder ? 200_000 * maxAttempts : 200_000,
-    mcp: { verified: verifiedGrant.verified, requestedBy },
-  });
-  // The start of a run id is a timestamp (UUIDv7): only the end is unique.
-  const taskId = info.runId.replace(/-/g, '').slice(-12).toLowerCase();
-  const execAgent = (agentHandle: SandboxHandle, spec: string) =>
-    deps.sandboxProvider.exec(agentHandle, {
-      workspaceKey: input.workspaceKey,
-      subagentType: input.subagentType,
-      spec,
-      llmBaseUrl: baseUrl,
-      runKey: key,
-      ...(mcpUrl ? { mcpUrl } : {}),
-      maxSeconds: 40 * 60,
-    });
-  let usedTokens = 0;
-  let result!: AgentResult;
-  let handle: SandboxHandle | undefined;
-  const collectedArtifacts: Artifact[] = [];
-  let verifyPassed = true;
-  let lastVerify: VerifyResult | undefined;
-  let completedRounds = 0;
 
   try {
-    const checkoutBranch = coder && input.targetBranch ? input.targetBranch : input.baseBranch;
-    const source = await deps.orchestrator.sourceFor({ repo: input.repo, branch: checkoutBranch });
+    // Size TTL across failover attempts (which reset coder verify rounds from 1: up to
+    // (MAX_SANDBOX_RETRIES + 1) * maxAttempts * 60m for coder, (MAX_SANDBOX_RETRIES + 1) * 45m
+    // for researcher). Token budget stays shared across failover attempts; finally revokes immediately.
+    // MCP run context rides on the existing issueRunKey call: a new activity would change the
+    // command sequence and fail replay, extra activity arguments do not. The initiator comes only
+    // from a verified grant; input.aiChat on its own is caller-supplied and never trusted.
+    await issueKey(originalMaxTokens);
+      const source = await deps.orchestrator.sourceFor({ repo: input.repo, branch: checkoutBranch });
 
-    for (let attempt = 0; attempt <= MAX_SANDBOX_RETRIES; attempt++) {
-      // Reset per-sandbox state before each attempt so failover starts cleanly on the surviving shard.
-      collectedArtifacts.length = 0;
-      verifyPassed = !coder;
-      lastVerify = undefined;
-      completedRounds = 0;
+      sandboxAttempts: for (let attempt = 0; attempt <= MAX_SANDBOX_RETRIES; attempt++) {
+        if (!resumedFromWait) {
+          collectedArtifacts.length = 0;
+          verifyPassed = !coder;
+          lastVerify = undefined;
+          completedRounds = 0;
+        }
 
-      try {
-        handle = await deps.sandboxProvider.create({
-          workspaceKey: input.workspaceKey,
-          repo: input.repo,
-          baseBranch: input.baseBranch,
-          taskId,
-          ...(checkoutBranch !== input.baseBranch ? { checkoutBranch } : {}),
-          ...(source.bundleUrl ? { bundleUrl: source.bundleUrl, runKey: key } : {}),
-        });
-
-        if (!coder) {
-          result = await execAgent(handle, input.spec);
-        } else {
-          for (let round = 1; round <= maxAttempts; round++) {
-            completedRounds = round;
-            const roundSpec =
-              round === 1 || !lastVerify
-                ? input.spec
-                : buildRetrySpec(input.spec, round, maxAttempts, lastVerify);
-            result = await execAgent(handle, roundSpec);
-            collectedArtifacts.push(...result.artifacts);
-            if (!result.patchRef) {
-              // No file changes to verify or push.
-              break;
-            }
-            const verified = await deps.sandboxProvider.verify(handle, {
+        try {
+          if (!handle) {
+            handle = await deps.sandboxProvider.create({
               workspaceKey: input.workspaceKey,
-              ...(input.verifyCommands ? { commands: input.verifyCommands } : {}),
-              ...(input.verifyCwd ? { cwd: input.verifyCwd } : {}),
+              repo: input.repo,
+              baseBranch: input.baseBranch,
+              taskId,
+              ...(checkoutBranch !== input.baseBranch ? { checkoutBranch } : {}),
+              ...(source.bundleUrl ? { bundleUrl: source.bundleUrl, runKey: issued!.key } : {}),
             });
-            collectedArtifacts.push(formatVerifyArtifact(round, maxAttempts, verified));
-            lastVerify = verified;
-            if (verified.passed) {
-              verifyPassed = true;
-              break;
+          }
+
+          if (!coder) {
+            result = await execAgent(handle, spec);
+            break;
+          }
+
+          coderWork: while (!outcome) {
+            for (let round = 1; round <= maxAttempts; round++) {
+              if (session.stop.requested) {
+                outcome = stoppedDuringRun(session, [...collectedArtifacts]);
+                break sandboxAttempts;
+              }
+              completedRounds = round;
+              const roundSpec =
+                round === 1 || !lastVerify ? spec : buildRetrySpec(spec, round, maxAttempts, lastVerify);
+              try {
+                result = await execAgent(handle, roundSpec);
+              } catch (error) {
+                if (resumedFromWait && isSandboxUnavailableError(error)) {
+                  throw ApplicationFailure.nonRetryable(
+                    'sandbox shard was lost while waiting for a human answer',
+                    'SandboxLostDuringWait',
+                  );
+                }
+                throw error;
+              }
+              collectedArtifacts.push(...result.artifacts);
+
+              if (result.patchRef) {
+                const verified = await deps.sandboxProvider.verify(handle, {
+                  workspaceKey: input.workspaceKey,
+                  ...(input.verifyCommands ? { commands: input.verifyCommands } : {}),
+                  ...(input.verifyCwd ? { cwd: input.verifyCwd } : {}),
+                });
+                collectedArtifacts.push(formatVerifyArtifact(round, maxAttempts, verified));
+                lastVerify = verified;
+                if (verified.passed) verifyPassed = true;
+              }
+
+              if (session.stop.requested) {
+                outcome = stoppedDuringRun(session, [...collectedArtifacts]);
+                break sandboxAttempts;
+              }
+
+              if (result.question) {
+                const pending: PendingQuestion = {
+                  reason: 'agent_question',
+                  question: result.question,
+                  ...(lastVerify ? { lastVerify } : {}),
+                };
+                const wait = await waitForHuman(pending);
+                if (wait.status !== 'answered') {
+                  outcome = outcomeFromWait(wait, pending, {
+                    artifacts: [...collectedArtifacts],
+                    completedRounds,
+                    maxAttempts,
+                  });
+                  break sandboxAttempts;
+                }
+                await afterAnswer(wait.answer);
+                continue coderWork;
+              }
+
+              if (!result.patchRef) break coderWork;
+              if (verifyPassed) break coderWork;
             }
+
+            if (session.stop.requested) {
+              outcome = stoppedDuringRun(session, [...collectedArtifacts]);
+              break sandboxAttempts;
+            }
+
+            if (verifyPassed || !result.patchRef) break coderWork;
+
+            if (!runtime.patched(ASK_HUMAN_WAIT_PATCH)) break sandboxAttempts;
+
+            const pending: PendingQuestion = {
+              reason: 'verify_failed',
+              question: `驗證失敗（已嘗試 ${completedRounds}/${maxAttempts} 輪）`,
+              ...(lastVerify ? { lastVerify } : {}),
+            };
+            const wait = await waitForHuman(pending);
+            if (wait.status !== 'answered') {
+              outcome = outcomeFromWait(wait, pending, {
+                artifacts: [...collectedArtifacts],
+                completedRounds,
+                maxAttempts,
+              });
+              break sandboxAttempts;
+            }
+            await afterAnswer(wait.answer);
           }
-        }
-        break;
-      } catch (error) {
-        if (attempt < MAX_SANDBOX_RETRIES && isSandboxUnavailableError(error)) {
-          if (handle) {
-            const failed = handle;
-            handle = undefined;
-            await deps.sandboxProvider.kill(failed).catch(() => {});
+          break;
+        } catch (error) {
+          if (resumedFromWait && handle && isSandboxUnavailableError(error)) {
+            throw ApplicationFailure.nonRetryable(
+              'sandbox shard was lost while waiting for a human answer',
+              'SandboxLostDuringWait',
+            );
           }
-          continue;
+          if (attempt < MAX_SANDBOX_RETRIES && isSandboxUnavailableError(error) && !resumedFromWait) {
+            if (handle) {
+              const failed = handle;
+              handle = undefined;
+              await deps.sandboxProvider.kill(failed).catch(() => {});
+            }
+            continue;
+          }
+          throw error;
         }
-        throw error;
       }
-    }
   } finally {
     // Also when the run is cancelled or fails: revoke the key before killing the sandbox
     // so a failing kill activity never leaves the run key live until TTL expiry.
+    // Kill runs only here: killing while waiting would drop the handle-to-queue mapping.
     await deps.nonCancellable(async () => {
       usedTokens = (await deps.orchestrator.revokeRunKey({ runId })).usedTokens;
       if (handle) {
@@ -225,6 +459,8 @@ export async function runCodeAgentWorkflow(
       }
     });
   }
+
+  if (outcome) return { ...outcome, usedTokens };
 
   if (coder) {
     const noChanges = noChangesResult({ ...result, artifacts: collectedArtifacts }, usedTokens);
@@ -245,7 +481,6 @@ export async function runCodeAgentWorkflow(
       };
     }
 
-    // approval is not built yet: the orchestrator pushes a branch for a person to review.
     const pushed = await deps.git.pushAndOpenPR({
       repo: input.repo,
       baseBranch: input.baseBranch,

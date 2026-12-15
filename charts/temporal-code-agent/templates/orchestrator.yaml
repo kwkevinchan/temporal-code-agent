@@ -89,6 +89,9 @@ spec:
               valueFrom: { secretKeyRef: { name: {{ . }}, key: ASYNC_TASK_GRANT_AUDIENCE, optional: true } }
             {{- end }}
             - { name: ALLOW_UNVERIFIED_RUNS, value: {{ .Values.grant.allowUnverifiedRuns | toString | quote }} }
+            {{- if and (hasKey .Values "upsertSearchAttributes") (eq .Values.upsertSearchAttributes false) }}
+            - { name: UPSERT_SEARCH_ATTRIBUTES, value: "false" }
+            {{- end }}
             {{- if (.Values.tokenExchange | default dict).enabled }}
             - { name: TOKEN_EXCHANGE_ENABLED, value: "true" }
             {{- with .Values.tokenExchange.existingSecret }}

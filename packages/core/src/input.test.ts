@@ -86,3 +86,27 @@ test('targetBranch rejects a code-agent/* baseBranch so the revision cap cannot 
     /targetBranch must be a code-agent/,
   );
 });
+
+test('approvers must be group: or user: refs, at most 20', () => {
+  const input = readInput([{ ...body, approvers: ['group:platform', 'user:default/alice'] }]);
+  assert.deepEqual(input.approvers, ['group:platform', 'user:default/alice']);
+  assert.throws(() => readInput([{ ...body, approvers: ['alice'] }]), /approvers\[0\]/);
+  assert.throws(() => readInput([{ ...body, approvers: ['group:'] }]), /approvers\[0\]/);
+  assert.throws(() => readInput([{ ...body, approvers: [] }]), /approvers must be a non-empty array/);
+  assert.throws(
+    () => readInput([{ ...body, approvers: Array.from({ length: 21 }, (_, i) => `user:u${i}`) }]),
+    /at most 20/,
+  );
+});
+
+test('humanAnswerTimeoutHours must be > 0 and < 24', () => {
+  assert.equal(readInput([{ ...body, humanAnswerTimeoutHours: 6 }]).humanAnswerTimeoutHours, 6);
+  assert.equal(readInput([body]).humanAnswerTimeoutHours, undefined);
+  for (const humanAnswerTimeoutHours of [0, 24, -1, Number.NaN, 48]) {
+    assert.throws(
+      () => readInput([{ ...body, humanAnswerTimeoutHours }]),
+      /humanAnswerTimeoutHours/,
+      String(humanAnswerTimeoutHours),
+    );
+  }
+});

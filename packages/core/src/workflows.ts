@@ -1,15 +1,42 @@
-import { CancellationScope, proxyActivities, workflowInfo } from '@temporalio/workflow';
+import {
+  CancellationScope,
+  condition,
+  log,
+  patched,
+  proxyActivities,
+  setHandler,
+  sleep,
+  upsertSearchAttributes,
+  workflowInfo,
+} from '@temporalio/workflow';
 import { ORCHESTRATOR_QUEUE } from './config';
 import type { CodeAgentResult } from './coderResult';
 import { runCodeAgentWorkflow } from './codeAgent';
 import type { OrchestratorActivities } from './orchestrator/activities';
 import type { SandboxProvider } from './sandbox/provider';
+import type { WaitRuntime } from './wait';
 
 export type { CodeAgentResult };
+export { humanAnswer, pendingQuestion, stopRun } from './wait';
 
 export type SandboxProviderFactory = (deps: {
   discoverSandboxes: () => Promise<string[]>;
 }) => SandboxProvider;
+
+const waitRuntime: WaitRuntime = {
+  patched,
+  upsertSearchAttributes,
+  setHandler: setHandler as WaitRuntime['setHandler'],
+  condition: async (fn, timeout) => {
+    if (timeout === undefined) {
+      await condition(fn);
+      return true;
+    }
+    return condition(fn, timeout);
+  },
+  sleep: ms => sleep(ms),
+  log,
+};
 
 /**
  * Creates a Temporal workflow function wired to the orchestrator activities
@@ -37,6 +64,7 @@ export function createCodeAgentWorkflow(createProvider: SandboxProviderFactory) 
       }),
       workflowInfo,
       nonCancellable: fn => CancellationScope.nonCancellable(fn),
+      runtime: waitRuntime,
     });
   };
 }
