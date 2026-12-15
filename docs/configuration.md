@@ -103,7 +103,7 @@ The table below maps [`charts/temporal-code-agent/values.yaml`](../charts/tempor
 | `sandbox.persistence.size`, `sandbox.persistence.storageClass` | `10Gi`, `""` | PersistentVolumeClaim template mounted at `/workspace` on each sandbox pod. |
 | `sandbox.extraEnv` | `[]` | Extra Kubernetes `env` entries appended to the sandbox container. |
 | `sandbox.resources`, `nodeSelector`, `tolerations`, `affinity` | `{ requests: { cpu: '1', memory: 1Gi } }` | Pod scheduling and resource limits for `sandbox`. |
-| `networkPolicy.*` | `enabled: true` | Restricts sandbox egress (DNS, Temporal, orchestrator `:8080`, public HTTPS) and orchestrator ingress (sandbox `:8080` only). |
+| `networkPolicy.*` | `enabled: true` | Restricts sandbox egress (DNS, Temporal, orchestrator `:8080`, public HTTPS) and denies all ingress to sandbox pods. The chart sets no NetworkPolicy on the orchestrator. |
 | `admissionPolicy.enabled` | `false` | Optional `ValidatingAdmissionPolicy` (Kubernetes 1.30+) blocking `LoadBalancer`, `NodePort`, and `externalIPs` Services. |
 | `repoAccess.enabled` | `false` | Renders `REPO_ACCESS_ENABLED="true"` on `orchestrator` when `true`. |
 | `repoMemory.enabled` | `false` | Renders `REPO_MEMORY_ENABLED="true"` on both `orchestrator` and `sandbox` when `true`. |
@@ -112,11 +112,11 @@ The table below maps [`charts/temporal-code-agent/values.yaml`](../charts/tempor
 | `mcp.staticTokens` | `{}` | Maps each `<ENV_NAME>` to `{ secretName, key }` as a `secretKeyRef` on `orchestrator` when `mcp.enabled=true`. |
 | `mcp.config` | `{}` | JSON document written to `upstreams.json` in the MCP ConfigMap when `mcp.enabled=true`. |
 | `tokenExchange.enabled` | `false` | Renders `TOKEN_EXCHANGE_ENABLED="true"` on `orchestrator` when `true` (required for any `token-exchange` upstream). |
-| `tokenExchange.existingSecret`, `tokenExchange.clientSecretKey` | `""`, `TOKEN_EXCHANGE_CLIENT_SECRET` | Populates `TOKEN_EXCHANGE_CLIENT_SECRET` from `secretKeyRef` when `tokenExchange.enabled=true`. |
+| `tokenExchange.existingSecret`, `tokenExchange.clientSecretKey` | `""`, `TOKEN_EXCHANGE_CLIENT_SECRET` | Populates `TOKEN_EXCHANGE_CLIENT_SECRET` from `secretKeyRef` when `tokenExchange.enabled=true` and `tokenExchange.existingSecret` is non-empty. |
 | `tokenExchange.clientId` | `""` | Sets `TOKEN_EXCHANGE_CLIENT_ID` when `tokenExchange.enabled=true` and non-empty. |
 | `tokenExchange.tokenUrl` | `""` | Sets `TOKEN_EXCHANGE_TOKEN_URL` when `tokenExchange.enabled=true` and non-empty. |
 | `tokenExchange.baseUrl`, `tokenExchange.realm` | `""`, `""` | Sets `TOKEN_EXCHANGE_BASE_URL` and `TOKEN_EXCHANGE_REALM` when `tokenExchange.enabled=true` and non-empty. |
-| `tokenExchange.keySecret`, `tokenExchange.keySecretKey` | `""`, `TOKEN_EXCHANGE_KEY` | Populates `TOKEN_EXCHANGE_KEY` from `secretKeyRef` when `tokenExchange.enabled=true`. |
+| `tokenExchange.keySecret`, `tokenExchange.keySecretKey` | `""`, `TOKEN_EXCHANGE_KEY` | Populates `TOKEN_EXCHANGE_KEY` from `secretKeyRef` when `tokenExchange.enabled=true` and `tokenExchange.keySecret` is non-empty. |
 | `tokenExchange.refreshIntervalSeconds` | `600` | Sets `TOKEN_EXCHANGE_REFRESH_INTERVAL` when `tokenExchange.enabled=true` and non-zero. |
 
 ### Setting `Not set by chart` Variables with `extraEnv`

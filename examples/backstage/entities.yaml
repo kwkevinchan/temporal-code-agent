@@ -18,7 +18,7 @@ kind: TemporalWorkflow
 metadata:
   name: code-agent
   title: Code Agent
-  description: 派工的程式 Agent（researcher / coder）。
+  description: Coding agent workflow (researcher / coder).
 spec:
   owner: guests
   workflowType: codeAgentWorkflow
@@ -31,7 +31,7 @@ spec:
     workspaceKey: demo
     repo: owner/name
     baseBranch: main
-    spec: 在 README 加一行說明
+    spec: Add a one-line usage note to README.md
   messages:
     signals:
       - name: humanAnswer
