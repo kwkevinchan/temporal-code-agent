@@ -102,7 +102,10 @@ export type PatchRef = {
 export type RunKey = {
   key: string;
   baseUrl: string;
-  /** Present only when this run has at least one usable MCP upstream. */
+  /**
+   * Present when this run has a usable MCP upstream, or when repository access
+   * is enabled (the gateway then serves `request_repo_access` even with no upstreams).
+   */
   mcpUrl?: string;
 };
 
@@ -142,7 +145,10 @@ export type RunAgentInput = {
   llmBaseUrl: string;
   /** Short-lived, good only for the orchestrator proxy; revoked when the run ends. */
   runKey: string;
-  /** Orchestrator MCP gateway. Omitted when this run has no usable upstream. */
+  /**
+   * Orchestrator MCP gateway. Omitted when this run has no usable upstream and
+   * repository access is off.
+   */
   mcpUrl?: string;
   maxSeconds: number;
 };

@@ -3,8 +3,12 @@ import { DEFAULT_WAIT_TICK_MS } from './config';
 import type { VerifyResult } from './config';
 import { truncateHeadTail } from './truncate';
 
-/** Why a run is waiting for a person. `write_approval` is a write-tool request, not a question. */
-export type AskHumanReason = 'verify_failed' | 'revision_limit' | 'agent_question' | 'write_approval';
+/**
+ * Why a run is waiting for a person.
+ * `write_approval` is a write-tool request, not a question.
+ * `repo_access` is a read-only repository request, or a mix is still `write_approval` when a write call is included.
+ */
+export type AskHumanReason = 'verify_failed' | 'revision_limit' | 'agent_question' | 'write_approval' | 'repo_access';
 
 export type PendingQuestion = {
   reason: AskHumanReason;

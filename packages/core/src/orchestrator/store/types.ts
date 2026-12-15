@@ -113,8 +113,11 @@ export type RunWaitState = {
  * Run-level state: MCP context, token usage across keys, waiting metadata.
  * Key material and per-key used live on {@link RunKeyRecord}. `extra` holds the
  * encrypted user ticket (`extra.ticket`), the re-login mark
- * (`extra.reauthRequired`), and write-approval requests (`extra.writeApprovals`).
- * It never holds a plaintext token. Arguments on a write approval are redacted.
+ * (`extra.reauthRequired`), write-approval and repository-access requests
+ * (`extra.writeApprovals`), and the run's readable repositories (`extra.repos`,
+ * a list of `{repo, branch}`). It never holds a plaintext token. Arguments on
+ * a write approval are redacted. A missing `repos` array means the run was
+ * created before repository access was enabled.
  */
 export type RunRecord = {
   runId: string;
@@ -258,6 +261,56 @@ export interface McpCallLogStore extends ExpiringStore {
   listByRun(runId: string): Promise<McpCallLogRecord[]>;
 }
 
+export type RepoGrantDecision = 'granted' | 'rejected';
+export type RepoGrantRequester = 'dispatch' | 'agent';
+
+/** One grant or rejection. Never a key or a token. */
+export type RepoGrantRecord = {
+  id: string;
+  runId: string;
+  repo: string;
+  branch: string;
+  requester: RepoGrantRequester;
+  /** Set for a dispatch grant. Null when the requester is the agent. */
+  initiator: string | null;
+  /** `allowlist`, the self-reported `answeredBy`, or `timeout`. */
+  approver: string;
+  decision: RepoGrantDecision;
+  reason: string | null;
+  createdAt: number;
+};
+
+export type RepoGrantDraft = {
+  runId: string;
+  repo: string;
+  branch: string;
+  requester: RepoGrantRequester;
+  initiator: string | null;
+  approver: string;
+  decision: RepoGrantDecision;
+  reason: string | null;
+  expiresAt: number;
+};
+
+export interface RepoGrantStore extends ExpiringStore {
+  record(input: RepoGrantDraft): Promise<RepoGrantRecord>;
+  listRepoGrantsByRun(runId: string): Promise<RepoGrantRecord[]>;
+}
+
+/** One successful bundle download. Never a key or a token. */
+export type BundleDownloadRecord = {
+  id: string;
+  runId: string;
+  repo: string;
+  branch: string;
+  createdAt: number;
+};
+
+export interface BundleDownloadStore extends ExpiringStore {
+  record(input: { runId: string; repo: string; branch: string; expiresAt: number }): Promise<BundleDownloadRecord>;
+  listBundleDownloadsByRun(runId: string): Promise<BundleDownloadRecord[]>;
+}
+
 export type SweepExpiredResult = {
   runKeys: number;
   patches: number;
@@ -265,6 +318,8 @@ export type SweepExpiredResult = {
   mcpRuns: number;
   mcpCalls: number;
   runs: number;
+  repoGrants: number;
+  bundleDownloads: number;
 };
 
 export type OrchestratorStores = {
@@ -275,6 +330,8 @@ export type OrchestratorStores = {
   readonly mcpRuns: McpRunStore;
   readonly mcpCalls: McpCallLogStore;
   readonly runs: RunStore;
+  readonly repoGrants: RepoGrantStore;
+  readonly bundleDownloads: BundleDownloadStore;
   sweepExpired(nowMs?: number): Promise<SweepExpiredResult>;
   close(): Promise<void>;
 };

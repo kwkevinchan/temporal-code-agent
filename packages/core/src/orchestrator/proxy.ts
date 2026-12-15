@@ -25,9 +25,22 @@ export type ProxyOptions = {
   maxPatchBytes?: number;
   /**
    * MCP gateway. Absent means the gateway is disabled: `/mcp` returns 404 and
-   * sandboxes are not given an `mcpUrl`.
+   * sandboxes are not given an `mcpUrl`. Present when MCP upstreams are
+   * configured, or when repository access is on and only the built-in tool is served.
    */
   mcp?: McpGateway;
+  /**
+   * Repository-access checks. Absent keeps today's bundle rule: any live run
+   * key may download any repository the bundle function accepts.
+   */
+  repoAccess?: {
+    /** An error message refuses the download with 403. Undefined allows it. */
+    authorizeBundle(runId: string, repo: string, branch: string): Promise<string | undefined>;
+    /** Called after a successful body. Must not fail the response. */
+    recordDownload?(runId: string, repo: string, branch: string): Promise<void>;
+    /** Granted repositories for GET /repos. An empty list is still 200. */
+    listRepos(runId: string): Promise<Array<{ repo: string; branch: string; bundleUrl: string }>>;
+  };
 };
 
 export class LlmProxy {
@@ -93,14 +106,34 @@ export class LlmProxy {
         },
       });
     }
+    if (req.method === 'GET' && req.url?.split('?')[0] === '/repos' && this.options.repoAccess) {
+      const holder = await this.runFromBearer(req);
+      if (!holder || holder.revoked || this.now() > holder.expiresAt) return this.deny(res, 401, 'unknown or expired key');
+      const repos = await this.options.repoAccess.listRepos(holder.runId);
+      const body = JSON.stringify({ repos });
+      res.writeHead(200, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) });
+      return void res.end(body);
+    }
     const bundle = req.method === 'GET' ? /^\/bundle\/(.+)\/([^/]+)$/.exec(req.url ?? '') : null;
     if (bundle && this.options.bundle) {
       const holder = await this.runFromBearer(req);
       if (!holder || holder.revoked || this.now() > holder.expiresAt) return this.deny(res, 401, 'unknown or expired key');
+      const repo = bundle[1];
+      const branch = decodeURIComponent(bundle[2]);
+      if (this.options.repoAccess) {
+        const denial = await this.options.repoAccess.authorizeBundle(holder.runId, repo, branch);
+        if (denial) return this.deny(res, 403, denial);
+      }
       try {
-        const data = await this.options.bundle(bundle[1], decodeURIComponent(bundle[2]));
+        const data = await this.options.bundle(repo, branch);
         res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': data.length });
-        return void res.end(data);
+        res.end(data);
+        if (this.options.repoAccess?.recordDownload) {
+          await this.options.repoAccess.recordDownload(holder.runId, repo, branch).catch(error => {
+            console.error('bundle download audit failed', error instanceof Error ? error.message : error);
+          });
+        }
+        return;
       } catch (error) {
         return this.deny(res, 403, (error as Error).message);
       }

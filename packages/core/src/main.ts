@@ -6,11 +6,17 @@ import {
   createGrantVerifierFromEnv,
   type GrantVerifierFromEnvOptions,
 } from './orchestrator/grant';
-import { deriveMcpPublicUrl, loadMcpGatewayConfig } from './orchestrator/mcp/config';
+import { deriveMcpPublicUrl, emptyMcpGatewayConfig, loadMcpGatewayConfig } from './orchestrator/mcp/config';
 import { McpGateway } from './orchestrator/mcp/gateway';
 import { runContextFromStore } from './orchestrator/mcp/runContext';
 import { loadTokenExchangeConfig, TokenExchangeService } from './orchestrator/mcp/tokenExchange';
 import { LlmProxy } from './orchestrator/proxy';
+import {
+  authorizeBundleDownload,
+  listGrantedBundleRepos,
+  recordBundleDownload,
+  repoAccessEnabled,
+} from './orchestrator/repoAccess';
 import { createOrchestratorStoresFromEnv } from './orchestrator/store';
 
 export type StartOrchestratorOptions = {
@@ -46,33 +52,50 @@ export async function startOrchestrator(options: StartOrchestratorOptions = {}):
     ? new TokenExchangeService({ config: tokenExchangeConfig, runs: stores.runs })
     : undefined;
   const llmPublicUrl = env.LLM_PUBLIC_URL ?? 'http://orchestrator:8080/v1';
+  const repoOn = repoAccessEnabled(env);
   const loadedMcp = loadMcpGatewayConfig(env);
   let mcpGateway: McpGateway | undefined;
   let mcpRuntime: McpRuntime | undefined;
-  if (loadedMcp) {
-    for (const warning of loadedMcp.warnings) console.warn(warning);
+  if (loadedMcp || repoOn) {
+    if (loadedMcp) {
+      for (const warning of loadedMcp.warnings) console.warn(warning);
+    }
+    const mcpConfig = loadedMcp?.config ?? emptyMcpGatewayConfig();
     const publicMcpUrl = deriveMcpPublicUrl(llmPublicUrl, env.MCP_PUBLIC_URL);
     mcpGateway = new McpGateway({
-      config: loadedMcp.config,
+      config: mcpConfig,
       runs: runContextFromStore(stores.runs, stores.mcpRuns),
       calls: stores.mcpCalls,
       env,
       runStore: stores.runs,
       exchange,
+      repoGrants: stores.repoGrants,
     });
-    mcpRuntime = { config: loadedMcp.config, publicUrl: publicMcpUrl };
-    const names = loadedMcp.config.upstreams.map(upstream => upstream.name);
+    mcpRuntime = { config: mcpConfig, publicUrl: publicMcpUrl };
+    const names = mcpConfig.upstreams.map(upstream => upstream.name);
     console.log(`MCP gateway enabled (${names.length ? names.join(', ') : 'no upstreams'})`);
   }
+  const bundleBase = llmPublicUrl.replace(/\/v1\/?$/, '');
   const proxy = new LlmProxy({
     upstreamBaseUrl: llm.baseUrl,
     upstreamKey: llm.apiKey,
     model: llm.model,
     runKeyStore: stores.runKeys,
-    bundle,
+    bundle: repoOn ? (repo, branch) => bundle(repo, branch, { skipReadableCheck: true }) : bundle,
     savePatch: data => stores.patches.save(data),
     maxPatchBytes: stores.patches.maxBytes,
     mcp: mcpGateway,
+    ...(repoOn
+      ? {
+          repoAccess: {
+            authorizeBundle: (runId: string, repo: string, branch: string) =>
+              authorizeBundleDownload(stores.runs, runId, repo, branch),
+            recordDownload: (runId: string, repo: string, branch: string) =>
+              recordBundleDownload(stores.bundleDownloads, stores.runs, runId, repo, branch),
+            listRepos: (runId: string) => listGrantedBundleRepos(stores.runs, bundleBase, runId),
+          },
+        }
+      : {}),
   });
   const grantVerifier = await createGrantVerifierFromEnv(env, {
     jtiStore: stores.jtis,
@@ -99,6 +122,7 @@ export async function startOrchestrator(options: StartOrchestratorOptions = {}):
       mcpRuntime,
       stores.runs,
       exchange,
+      { grants: stores.repoGrants, downloads: stores.bundleDownloads },
     ),
   });
   try {

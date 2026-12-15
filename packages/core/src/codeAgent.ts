@@ -45,6 +45,12 @@ export const TOKEN_EXCHANGE_PATCH = 'token-exchange-ticket';
  * marker do not read pending write calls and do not wait for them.
  */
 export const WRITE_APPROVAL_PATCH = 'mcp-write-approval';
+/**
+ * Replay marker for the run repository list, the repository-access wait, and
+ * passing the target repository into `issueRunKey`. Histories recorded before
+ * this marker keep the previous command sequence.
+ */
+export const REPO_ACCESS_PATCH = 'repo-access';
 
 const WRITE_APPROVAL_TIMEOUT_REASON = 'timed out waiting for approval';
 
@@ -242,6 +248,55 @@ function writeReplyDecision(answer: string): { decision: 'approve' } | { decisio
   return { decision: 'reject', reason: trimmed };
 }
 
+type RepoCallView = { id: string; repo: string; branch: string; reason?: string };
+
+function formatCombinedQuestion(writes: readonly WriteCallView[], repos: readonly RepoCallView[]): string {
+  const lines: string[] = [];
+  if (writes.length > 0) {
+    lines.push('These write calls need approval before they run:', ...writeCallLines(writes), '');
+  }
+  if (repos.length > 0) {
+    lines.push(
+      'These repositories need read-only access approval:',
+      ...repos.map(item => `- ${item.repo} (${item.branch})${item.reason ? `: ${item.reason}` : ''}`),
+      '',
+    );
+  }
+  lines.push(
+    'To approve all of them, start the reply with "approve", "approved", "yes", or "ok", or with 「核准」 or 「同意」.',
+    'Any other reply rejects them and continues the run; the reply is the reason.',
+    'The approval drawer reject button sends stop, which ends the run.',
+  );
+  return lines.join('\n');
+}
+
+function referenceNotePath(workspaceKey: string, taskId: string, repo: string): string {
+  return `refs/${workspaceKey}/${taskId}/${repo.replace(/\//g, '__')}`;
+}
+
+function appendRepoNote(
+  spec: string,
+  decision: 'approve' | 'reject',
+  pending: readonly RepoCallView[],
+  reason: string | undefined,
+  answeredBy: string | undefined,
+  workspaceKey: string,
+  taskId: string,
+): string {
+  const who = answeredBy ? ` (${answeredBy})` : '';
+  const lines =
+    decision === 'approve'
+      ? pending.map(item => `${item.repo} (${item.branch}) at ${referenceNotePath(workspaceKey, taskId, item.repo)}`)
+      : pending.map(item => `- ${item.repo} (${item.branch})`);
+  const lead =
+    decision === 'approve'
+      ? 'These repositories were added. Read them under the reference directory. Do not modify them or copy them into this repository.'
+      : 'These repository requests were not approved.';
+  const reasonLine = decision === 'reject' && reason ? `Reason: ${reason}` : undefined;
+  const body = [`## Repository access${who}`, lead, ...(reasonLine ? [reasonLine] : []), ...lines].join('\n');
+  return truncateHeadTail(`${spec}\n\n${body}`, MAX_SPEC_CHARS);
+}
+
 function appendWriteNote(
   spec: string,
   decision: 'approve' | 'reject',
@@ -329,6 +384,7 @@ export async function runCodeAgentWorkflow(
   // Set once patched() has been called, before the sandbox loop. Early returns
   // above that call keep the previous command sequence.
   let writeApprovalsOn = false;
+  let repoAccessOn = false;
 
   const execAgent = (agentHandle: SandboxHandle, roundSpec: string) =>
     deps.sandboxProvider.exec(agentHandle, {
@@ -347,6 +403,7 @@ export async function runCodeAgentWorkflow(
       ttlSeconds,
       maxTokens,
       mcp,
+      ...(repoAccessOn ? { repo: input.repo, branch: checkoutBranch } : {}),
     });
   }
 
@@ -510,6 +567,53 @@ export async function runCodeAgentWorkflow(
   async function maybeWriteApproval(): Promise<WriteRound> {
     if (!writeApprovalsOn) return { kind: 'none' };
     const listed = await deps.orchestrator.pendingWriteApprovals({ runId });
+    const repoPending = repoAccessOn ? (listed.repoAccess ?? []) : [];
+    if (repoAccessOn && repoPending.length > 0) {
+      const question: PendingQuestion = {
+        reason: listed.pending.length > 0 ? 'write_approval' : 'repo_access',
+        question: formatCombinedQuestion(listed.pending, repoPending),
+      };
+      const wait = await waitForHuman(question);
+      if (wait.status === 'stopped') return { kind: 'stopped', wait, pending: question };
+      const decided =
+        wait.status === 'timeout'
+          ? { decision: 'reject' as const, reason: WRITE_APPROVAL_TIMEOUT_REASON }
+          : writeReplyDecision(wait.answer.answer);
+      const answeredBy = wait.status === 'answered' ? wait.answer.answeredBy : undefined;
+      await deps.orchestrator.decideWriteApprovals({
+        runId,
+        ids: listed.pending.map(item => item.id),
+        repoAccessIds: repoPending.map(item => item.id),
+        decision: decided.decision,
+        ...(decided.decision === 'reject' && decided.reason ? { reason: decided.reason } : {}),
+        ...(answeredBy ? { answeredBy } : {}),
+      });
+      if (listed.pending.length > 0) {
+        spec = appendWriteNote(
+          spec,
+          decided.decision,
+          listed.pending,
+          decided.decision === 'reject' ? decided.reason : undefined,
+          answeredBy,
+        );
+      }
+      spec = appendRepoNote(
+        spec,
+        decided.decision,
+        repoPending,
+        decided.decision === 'reject' ? decided.reason : undefined,
+        answeredBy,
+        input.workspaceKey,
+        taskId,
+      );
+      await issueKey(Math.max(0, originalMaxTokens - usedTokens));
+      resumedFromWait = true;
+      verifyPassed = false;
+      lastVerify = undefined;
+      completedRounds = 0;
+      session.answer = undefined;
+      return { kind: 'round' };
+    }
     if (listed.pending.length === 0) return { kind: 'none' };
     const question: PendingQuestion = {
       reason: 'write_approval',
@@ -590,6 +694,9 @@ export async function runCodeAgentWorkflow(
   // One call per run, after the paths that return before the sandbox. Old
   // histories have no marker, so they do not read or wait for write approvals.
   writeApprovalsOn = runtime.patched(WRITE_APPROVAL_PATCH);
+  // Immediately after the write-approval marker. Old histories return false
+  // and do not pass the target repository or read repository requests.
+  repoAccessOn = runtime.patched(REPO_ACCESS_PATCH);
 
   try {
     // Size TTL across failover attempts (which reset coder verify rounds from 1: up to

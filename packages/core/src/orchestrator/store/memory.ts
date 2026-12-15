@@ -2,6 +2,8 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { callCountsTowardLimit, limitRejection } from '../mcp/limits';
 import { PatchStore, type PatchStoreOptions } from '../patchStore';
 import type {
+  BundleDownloadRecord,
+  BundleDownloadStore,
   JtiStore,
   McpCallDraft,
   McpCallLogRecord,
@@ -12,6 +14,9 @@ import type {
   McpRunRegister,
   McpRunStore,
   OrchestratorStores,
+  RepoGrantDraft,
+  RepoGrantRecord,
+  RepoGrantStore,
   RunKeyRecord,
   RunKeyStore,
   RunLockUpdate,
@@ -146,8 +151,14 @@ export class MemoryMcpRunStore implements McpRunStore {
 export class MemoryRunStore implements RunStore {
   private readonly runs = new Map<string, RunRecord>();
   private readonly chains = new Map<string, Promise<unknown>>();
+  private readonly extended: Array<(runId: string, expiresAt: number) => void> = [];
 
   constructor(private readonly now: () => number = Date.now) {}
+
+  /** Notified after expiry is extended, so child rows can follow the run. */
+  onExtended(listener: (runId: string, expiresAt: number) => void): void {
+    this.extended.push(listener);
+  }
 
   async register(input: RunRegister): Promise<RunRecord> {
     const existing = this.runs.get(input.runId);
@@ -181,6 +192,7 @@ export class MemoryRunStore implements RunStore {
     const record = this.runs.get(runId);
     if (!record) return;
     record.expiresAt = Math.max(record.expiresAt, this.now() + ttlMs);
+    for (const listener of this.extended) listener(runId, record.expiresAt);
   }
 
   async accumulateUsage(runId: string, key: string, used: number): Promise<{ usedTokens: number } | undefined> {
@@ -236,6 +248,115 @@ export class MemoryRunStore implements RunStore {
     });
     return run;
   }
+}
+
+type StoredGrant = RepoGrantRecord & { expiresAt: number };
+type StoredDownload = BundleDownloadRecord & { expiresAt: number };
+
+export class MemoryRepoGrantStore implements RepoGrantStore {
+  private readonly rows: StoredGrant[] = [];
+  private nextId = 1;
+
+  constructor(private readonly now: () => number = Date.now) {}
+
+  alignExpiry(runId: string, expiresAt: number): void {
+    for (const row of this.rows) {
+      if (row.runId === runId && row.expiresAt < expiresAt) row.expiresAt = expiresAt;
+    }
+  }
+
+  async record(input: RepoGrantDraft): Promise<RepoGrantRecord> {
+    const row: StoredGrant = {
+      id: String(this.nextId++),
+      runId: input.runId,
+      repo: input.repo,
+      branch: input.branch,
+      requester: input.requester,
+      initiator: input.initiator,
+      approver: input.approver,
+      decision: input.decision,
+      reason: input.reason,
+      createdAt: this.now(),
+      expiresAt: input.expiresAt,
+    };
+    this.rows.push(row);
+    return publicGrant(row);
+  }
+
+  async listRepoGrantsByRun(runId: string): Promise<RepoGrantRecord[]> {
+    return this.rows.filter(row => row.runId === runId).map(publicGrant);
+  }
+
+  async sweepExpired(nowMs = this.now()): Promise<number> {
+    const before = this.rows.length;
+    const kept = this.rows.filter(row => row.expiresAt > nowMs);
+    this.rows.length = 0;
+    this.rows.push(...kept);
+    return before - this.rows.length;
+  }
+}
+
+export class MemoryBundleDownloadStore implements BundleDownloadStore {
+  private readonly rows: StoredDownload[] = [];
+  private nextId = 1;
+
+  constructor(private readonly now: () => number = Date.now) {}
+
+  alignExpiry(runId: string, expiresAt: number): void {
+    for (const row of this.rows) {
+      if (row.runId === runId && row.expiresAt < expiresAt) row.expiresAt = expiresAt;
+    }
+  }
+
+  async record(input: { runId: string; repo: string; branch: string; expiresAt: number }): Promise<BundleDownloadRecord> {
+    const row: StoredDownload = {
+      id: String(this.nextId++),
+      runId: input.runId,
+      repo: input.repo,
+      branch: input.branch,
+      createdAt: this.now(),
+      expiresAt: input.expiresAt,
+    };
+    this.rows.push(row);
+    return publicDownload(row);
+  }
+
+  async listBundleDownloadsByRun(runId: string): Promise<BundleDownloadRecord[]> {
+    return this.rows.filter(row => row.runId === runId).map(publicDownload);
+  }
+
+  async sweepExpired(nowMs = this.now()): Promise<number> {
+    const before = this.rows.length;
+    const kept = this.rows.filter(row => row.expiresAt > nowMs);
+    this.rows.length = 0;
+    this.rows.push(...kept);
+    return before - this.rows.length;
+  }
+}
+
+function publicGrant(row: StoredGrant): RepoGrantRecord {
+  return {
+    id: row.id,
+    runId: row.runId,
+    repo: row.repo,
+    branch: row.branch,
+    requester: row.requester,
+    initiator: row.initiator,
+    approver: row.approver,
+    decision: row.decision,
+    reason: row.reason,
+    createdAt: row.createdAt,
+  };
+}
+
+function publicDownload(row: StoredDownload): BundleDownloadRecord {
+  return {
+    id: row.id,
+    runId: row.runId,
+    repo: row.repo,
+    branch: row.branch,
+    createdAt: row.createdAt,
+  };
 }
 
 function applyRunUpdate(record: RunRecord, update: RunLockUpdate) {
@@ -375,6 +496,12 @@ export function createMemoryOrchestratorStores(
   const mcpRuns = new MemoryMcpRunStore(now);
   const mcpCalls = new MemoryMcpCallLogStore(now);
   const runs = new MemoryRunStore(now);
+  const repoGrants = new MemoryRepoGrantStore(now);
+  const bundleDownloads = new MemoryBundleDownloadStore(now);
+  runs.onExtended((runId, expiresAt) => {
+    repoGrants.alignExpiry(runId, expiresAt);
+    bundleDownloads.alignExpiry(runId, expiresAt);
+  });
 
   return {
     kind: 'memory',
@@ -384,16 +511,29 @@ export function createMemoryOrchestratorStores(
     mcpRuns,
     mcpCalls,
     runs,
+    repoGrants,
+    bundleDownloads,
     async sweepExpired(nowMs = now()) {
-      const [rk, p, j, mcp, calls, runRows] = await Promise.all([
+      const [rk, p, j, mcp, calls, runRows, grants, downloads] = await Promise.all([
         runKeys.sweepExpired(nowMs),
         patches.sweep(undefined, nowMs).then(r => r.length),
         jtis.sweepExpired(nowMs),
         mcpRuns.sweepExpired(nowMs),
         mcpCalls.sweepExpired(nowMs),
         runs.sweepExpired(nowMs),
+        repoGrants.sweepExpired(nowMs),
+        bundleDownloads.sweepExpired(nowMs),
       ]);
-      return { runKeys: rk, patches: p, jtis: j, mcpRuns: mcp, mcpCalls: calls, runs: runRows };
+      return {
+        runKeys: rk,
+        patches: p,
+        jtis: j,
+        mcpRuns: mcp,
+        mcpCalls: calls,
+        runs: runRows,
+        repoGrants: grants,
+        bundleDownloads: downloads,
+      };
     },
     async close() {},
   };

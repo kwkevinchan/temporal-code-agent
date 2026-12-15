@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
-import { buildOpenCodeConfig, PROMPTS } from './openCodeRunner';
+import { buildOpenCodeConfig, PROMPTS, promptFor } from './openCodeRunner';
 
 const runKey = 'rk-test-key-value';
 const base = { llmBaseUrl: 'http://orchestrator:8080/v1', runKey };
@@ -16,6 +16,8 @@ test('OpenCode config omits mcp and the gateway tool rule when mcpUrl is absent'
   assert.equal(coder.permission.bash, 'allow');
   for (const config of [researcher, coder]) {
     assert.equal('code-agent_*' in config.permission, false);
+    assert.equal('request_repo_access' in config.permission, false);
+    assert.equal(config.permission.external_directory, 'deny');
     assert.equal(config.permission.webfetch, 'deny');
     assert.equal(config.provider.orchestrator.options.apiKey, '{env:LLM_RUN_KEY}');
     assert.equal(JSON.stringify(config).includes(runKey), false);
@@ -38,11 +40,36 @@ test('OpenCode config adds a remote MCP block that substitutes the run key from 
     assert.equal(json.includes(runKey), false);
     assert.equal(json.includes('{env:LLM_RUN_KEY}'), true);
     assert.equal(config.permission['code-agent_*'], 'allow');
+    assert.equal(config.permission.request_repo_access, 'allow');
+    assert.equal(config.permission.external_directory, 'deny');
   }
   assert.throws(
     () => buildOpenCodeConfig({ ...base, role: 'coder', mcpUrl: `http://orchestrator.example/mcp/${runKey}` }),
     /must not inline the run key/,
   );
+});
+
+test('a reference directory is readable and not writable, and the prompt names it', () => {
+  const refsDir = '/workspace/refs/billing/abcdef123456';
+  const spec = 'look at the helper';
+  assert.equal(promptFor('researcher', spec), PROMPTS.researcher + spec);
+  assert.match(promptFor('coder', spec, refsDir), new RegExp(refsDir.replace(/\//g, '\\/')));
+  assert.match(promptFor('researcher', spec, refsDir), /Do not modify them/);
+
+  const researcher = buildOpenCodeConfig({ ...base, role: 'researcher', refsDir });
+  assert.equal(researcher.permission.edit, 'deny');
+  assert.equal(researcher.permission.bash, 'deny');
+  assert.deepEqual(researcher.permission.external_directory, { '*': 'deny', [`${refsDir}/**`]: 'allow' });
+  assert.deepEqual(researcher.permission.read, { [`${refsDir}/**`]: 'allow' });
+  assert.deepEqual(researcher.permission.grep, { [`${refsDir}/**`]: 'allow' });
+  assert.deepEqual(researcher.permission.glob, { [`${refsDir}/**`]: 'allow' });
+  assert.deepEqual(researcher.permission.list, { [`${refsDir}/**`]: 'allow' });
+
+  const coder = buildOpenCodeConfig({ ...base, role: 'coder', refsDir, mcpUrl: 'http://orchestrator:8080/mcp' });
+  assert.deepEqual(coder.permission.edit, { '*': 'allow', [`${refsDir}/**`]: 'deny' });
+  assert.deepEqual(coder.permission.bash, { '*': 'allow', [`*${refsDir}*`]: 'deny' });
+  assert.equal(coder.permission.request_repo_access, 'allow');
+  assert.equal(coder.permission.external_directory && typeof coder.permission.external_directory === 'object', true);
 });
 
 test('coder prompt tells the agent to write .code-agent/question.md only when stuck', () => {

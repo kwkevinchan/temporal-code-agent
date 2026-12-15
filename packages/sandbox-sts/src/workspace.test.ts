@@ -43,9 +43,19 @@ test('only workspaces idle for 24 hours are collected', async () => {
   };
   await age('old', 25);
   await age('fresh', 23);
+  await mkdir(join(root, 'refs', 'old', 'task'), { recursive: true });
+  await writeFile(join(root, 'refs', 'old', 'task', 'keep.txt'), 'old-ref\n');
+  await run('chmod', ['-R', 'a-w', join(root, 'refs', 'old')]);
+  await mkdir(join(root, 'refs', 'fresh', 'task'), { recursive: true });
+  await writeFile(join(root, 'refs', 'fresh', 'task', 'keep.txt'), 'fresh-ref\n');
+  await mkdir(join(root, 'refs', 'orphan', 'task'), { recursive: true });
+  await writeFile(join(root, 'refs', 'orphan', 'task', 'keep.txt'), 'orphan-ref\n');
   assert.deepEqual(await collectGarbage(), ['old']);
   await stat(join(root, 'sessions', 'fresh'));
   await assert.rejects(stat(join(root, 'sessions', 'old')));
+  await assert.rejects(stat(join(root, 'refs', 'old')));
+  assert.equal(await readFile(join(root, 'refs', 'fresh', 'task', 'keep.txt'), 'utf8'), 'fresh-ref\n');
+  await assert.rejects(stat(join(root, 'refs', 'orphan')));
 });
 
 test('writePatchFile streams >2 MB patches with sha256 and enforces maxBytes', async () => {
@@ -162,6 +172,160 @@ test('prepare checks out checkoutBranch from a private-repo bundle instead of ba
       assert.equal(headFile, 'on-target-branch\n');
       const subject = (await run('git', ['log', '-1', '--format=%s'], { cwd: prepared.path })).stdout.trim();
       assert.equal(subject, 'on target');
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close(err => (err ? reject(err) : resolve())));
+    }
+  } finally {
+    await rm(seedDir, { recursive: true, force: true });
+  }
+});
+
+test('reference repositories are checked out read-only outside the worktree and stay out of the patch', async () => {
+  const { syncReferenceRepos, writePatchFile } = await import('./workspace');
+  const root = process.env.WORKSPACE_ROOT!;
+  const seedDir = mkdtempSync(join(tmpdir(), 'ws-ref-seed-'));
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'test',
+    GIT_AUTHOR_EMAIL: 'test@example.com',
+    GIT_COMMITTER_NAME: 'test',
+    GIT_COMMITTER_EMAIL: 'test@example.com',
+  };
+  const workspaceKey = 'refkey';
+  const taskId = 'taskref01';
+  const worktree = join(root, 'sessions', workspaceKey, taskId);
+  try {
+    await run('git', ['init', '-q', '-b', 'main'], { cwd: seedDir, env: gitEnv });
+    await writeFile(join(seedDir, 'README.md'), 'from-main\n');
+    await run('git', ['add', '-A'], { cwd: seedDir, env: gitEnv });
+    await run('git', ['commit', '-q', '-m', 'main'], { cwd: seedDir, env: gitEnv });
+    await run('git', ['bundle', 'create', join(seedDir, 'main.bundle'), 'main'], { cwd: seedDir, env: gitEnv });
+    await run('git', ['checkout', '-q', '-b', 'dev'], { cwd: seedDir, env: gitEnv });
+    await writeFile(join(seedDir, 'README.md'), 'from-dev\n');
+    await writeFile(join(seedDir, 'REF_ONLY.txt'), 'reference-only-marker\n');
+    await run('git', ['add', '-A'], { cwd: seedDir, env: gitEnv });
+    await run('git', ['commit', '-q', '-m', 'dev'], { cwd: seedDir, env: gitEnv });
+    await run('git', ['bundle', 'create', join(seedDir, 'dev.bundle'), 'dev'], { cwd: seedDir, env: gitEnv });
+    const mainBundle = await readFile(join(seedDir, 'main.bundle'));
+    const devBundle = await readFile(join(seedDir, 'dev.bundle'));
+
+    let reposStatus = 200;
+    let repos: Array<{ repo: string; branch: string; bundleUrl: string }> = [];
+    const bundleHits: string[] = [];
+    const server = createServer((req, res) => {
+      const path = req.url?.split('?')[0] ?? '';
+      if (path === '/repos') {
+        res.writeHead(reposStatus, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ repos }));
+        return;
+      }
+      if (path.startsWith('/bundle/')) {
+        bundleHits.push(path);
+        if (path.includes('owner/bad')) {
+          res.writeHead(500);
+          res.end('no');
+          return;
+        }
+        const body = path.endsWith('/dev') ? devBundle : mainBundle;
+        res.writeHead(200);
+        res.end(body);
+        return;
+      }
+      res.writeHead(404);
+      res.end('missing');
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as { port: number };
+    const base = `http://127.0.0.1:${port}`;
+    const bundleUrl = (repo: string, branch: string) => `${base}/bundle/${repo}/${encodeURIComponent(branch)}`;
+    try {
+      reposStatus = 404;
+      const off = await syncReferenceRepos({
+        workspaceKey,
+        taskId,
+        llmBaseUrl: `${base}/v1`,
+        runKey: 'rk',
+      });
+      assert.deepEqual(off, { enabled: false, checkedOut: [] });
+      await assert.rejects(stat(join(root, 'refs', workspaceKey)));
+
+      const down = await syncReferenceRepos({
+        workspaceKey: 'refdown',
+        taskId: 'taskdown01',
+        llmBaseUrl: 'http://127.0.0.1:1/v1',
+        runKey: 'rk',
+      });
+      assert.equal(down.enabled, false);
+
+      await mkdir(join(root, 'sessions', workspaceKey), { recursive: true });
+      await writeFile(
+        join(root, 'sessions', workspaceKey, `${taskId}.source.json`),
+        JSON.stringify({ repo: 'owner/name', branch: 'main' }),
+      );
+      await run('git', ['init', '-q', '-b', 'main', worktree], { env: gitEnv });
+      await writeFile(join(worktree, 'README.md'), 'worktree\n');
+      await run('git', ['add', '-A'], { cwd: worktree, env: gitEnv });
+      await run('git', ['commit', '-q', '-m', 'init'], { cwd: worktree, env: gitEnv });
+
+      reposStatus = 200;
+      repos = [
+        { repo: 'owner/name', branch: 'main', bundleUrl: bundleUrl('owner/name', 'main') },
+        { repo: 'owner/lib', branch: 'main', bundleUrl: bundleUrl('owner/lib', 'main') },
+        { repo: 'owner/bad', branch: 'main', bundleUrl: bundleUrl('owner/bad', 'main') },
+      ];
+      const first = await syncReferenceRepos({
+        workspaceKey,
+        taskId,
+        llmBaseUrl: `${base}/v1`,
+        runKey: 'rk',
+      });
+      const dest = join(root, 'refs', workspaceKey, taskId, 'owner__lib');
+      assert.equal(first.enabled, true);
+      assert.equal(first.dir, join(root, 'refs', workspaceKey, taskId));
+      assert.deepEqual(first.checkedOut, ['owner/lib']);
+      assert.equal(bundleHits.some(hit => hit.includes('owner/name')), false);
+      assert.equal(bundleHits.some(hit => hit.includes('owner/bad')), true);
+      await assert.rejects(stat(join(root, 'refs', workspaceKey, taskId, 'owner__name')));
+      await assert.rejects(stat(join(root, 'refs', workspaceKey, taskId, 'owner__bad')));
+      assert.equal(dest.startsWith(worktree), false);
+      assert.equal(await readFile(join(dest, 'README.md'), 'utf8'), 'from-main\n');
+      const mode = (await stat(join(dest, 'README.md'))).mode;
+      assert.equal(mode & 0o222, 0);
+      assert.equal((await stat(dest)).mode & 0o222, 0);
+
+      const libHits = () => bundleHits.filter(hit => hit.includes('owner/lib')).length;
+      const libBefore = libHits();
+      const second = await syncReferenceRepos({
+        workspaceKey,
+        taskId,
+        llmBaseUrl: `${base}/v1`,
+        runKey: 'rk',
+      });
+      assert.deepEqual(second.checkedOut, ['owner/lib']);
+      assert.equal(libHits(), libBefore);
+
+      repos = [{ repo: 'owner/lib', branch: 'dev', bundleUrl: bundleUrl('owner/lib', 'dev') }];
+      const third = await syncReferenceRepos({
+        workspaceKey,
+        taskId,
+        llmBaseUrl: `${base}/v1`,
+        runKey: 'rk',
+      });
+      assert.deepEqual(third.checkedOut, ['owner/lib']);
+      assert.equal(await readFile(join(dest, 'README.md'), 'utf8'), 'from-dev\n');
+      assert.equal(await readFile(join(dest, 'REF_ONLY.txt'), 'utf8'), 'reference-only-marker\n');
+      assert.equal((await stat(join(dest, 'REF_ONLY.txt'))).mode & 0o222, 0);
+
+      await writeFile(join(worktree, 'changed.ts'), 'export const n = 1;\n');
+      const patchPath = join(root, 'locks', 'ref-patch.diff');
+      await mkdir(join(root, 'locks'), { recursive: true });
+      const written = await writePatchFile(worktree, patchPath);
+      assert.ok(written);
+      const patch = await readFile(written.filePath, 'utf8');
+      assert.match(patch, /changed\.ts/);
+      assert.equal(patch.includes('reference-only-marker'), false);
+      assert.equal(patch.includes('from-dev'), false);
+      assert.equal(patch.includes('REF_ONLY'), false);
     } finally {
       await new Promise<void>((resolve, reject) => server.close(err => (err ? reject(err) : resolve())));
     }

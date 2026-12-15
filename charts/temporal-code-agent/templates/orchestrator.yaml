@@ -52,6 +52,15 @@ spec:
               valueFrom: { secretKeyRef: { name: {{ include "tca.llmSecret" $ }}, key: {{ $key }} } }
             {{- end }}
             - { name: GIT_ALLOWED_REPOS, value: {{ join "," $git.allowedRepos | quote }} }
+            {{- with $git.writableRepos }}
+            - { name: GIT_WRITABLE_REPOS, value: {{ join "," . | quote }} }
+            {{- end }}
+            {{- with $git.readableRepos }}
+            - { name: GIT_READABLE_REPOS, value: {{ join "," . | quote }} }
+            {{- end }}
+            {{- if ((.Values.repoAccess).enabled) }}
+            - { name: REPO_ACCESS_ENABLED, value: "true" }
+            {{- end }}
             {{- with $git.blockedPaths }}
             - { name: GIT_BLOCKED_PATHS, value: {{ join "," . | quote }} }
             {{- end }}

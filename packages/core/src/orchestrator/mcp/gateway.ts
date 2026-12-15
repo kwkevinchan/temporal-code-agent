@@ -1,8 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import type { RunKeyRecord } from '../store/types';
-import type { McpCallLogStore, McpCallOutcome } from '../store/types';
-import type { RunStore } from '../store/types';
+import type { McpCallLogStore, McpCallOutcome, RepoGrantStore, RunKeyRecord, RunStore } from '../store/types';
 import { createAuthProvider, type AuthHeadersResult, type McpRunAuthContext, type UpstreamAuthProvider } from './auth';
 import type { McpGatewayConfig, McpUpstreamConfig } from './config';
 import type { RunContextSource } from './runContext';
@@ -18,6 +16,7 @@ import {
   findOrRecordWriteApproval,
 } from './writeApproval';
 import { renderToolContent, UNTRUSTED_NOTICE } from './wrap';
+import { REPO_ACCESS_TOOL, REQUEST_REPO_ACCESS_TOOL, repoAccessEnabled, requestRepoAccess } from '../repoAccess';
 
 export type McpGatewayOptions = {
   config: McpGatewayConfig;
@@ -32,6 +31,8 @@ export type McpGatewayOptions = {
   /** Shared with activities so refresh and the gateway use one cache and one lock. */
   exchange?: TokenExchangeService;
   now?: () => number;
+  /** Audit rows for `request_repo_access`. Optional: the tool still updates the run list. */
+  repoGrants?: RepoGrantStore;
 };
 
 export type McpHandleAuth = {
@@ -47,8 +48,8 @@ const REQUEST_METHODS = new Set(['initialize', 'ping', 'tools/list', 'tools/call
  * Stateless MCP Streamable HTTP endpoint. No Mcp-Session-Id is issued.
  * JSON responses only. The sandbox run key is checked here and never sent upstream.
  *
- * When the process has no upstream config, the proxy does not mount this handler
- * and POST /mcp returns 404.
+ * When the process has no upstream config and repository access is off, the
+ * proxy does not mount this handler and POST /mcp returns 404.
  */
 export class McpGateway {
   private readonly providers: Map<string, UpstreamAuthProvider>;
@@ -174,7 +175,9 @@ export class McpGateway {
         }
       }),
     );
-    return listed.flat();
+    const tools = listed.flat();
+    if (!repoAccessEnabled(this.options.env ?? process.env)) return tools;
+    return [REQUEST_REPO_ACCESS_TOOL, ...tools];
   }
 
   private publishedTool(upstream: McpUpstreamConfig, tool: { name: string; description?: string; inputSchema?: unknown; annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean } }) {
@@ -212,6 +215,9 @@ export class McpGateway {
       return toolError(name ? 'Tool arguments must be an object.' : 'Tool name is required.');
     }
     const args = record?.arguments ?? {};
+    if (name === REPO_ACCESS_TOOL && repoAccessEnabled(this.options.env ?? process.env)) {
+      return this.callRepoAccess(run, ctx, args, started);
+    }
     const split = splitPrefixedToolName(name);
     const upstream = split ? this.options.config.upstreams.find(item => item.name === split.upstream) : undefined;
     const baseOf = (secrets: string[]) => ({
@@ -365,6 +371,47 @@ export class McpGateway {
     const provider = this.providers.get(upstream.name);
     if (!provider) return { ok: false, message: `no auth provider for upstream ${upstream.name}` };
     return provider.headers(ctx);
+  }
+
+  private async callRepoAccess(
+    run: RunKeyRecord,
+    ctx: McpRunAuthContext,
+    args: unknown,
+    started: number,
+  ) {
+    const secrets = this.secretsFor(run.key);
+    const base = {
+      runId: run.runId,
+      initiator: ctx.initiator,
+      upstream: null as string | null,
+      tool: REPO_ACCESS_TOOL,
+      params: redactForLog(args, secrets),
+    };
+    const runs = this.options.runStore;
+    if (!runs) {
+      await this.options.calls.append({
+        ...base,
+        resultCount: 0,
+        bytes: 0,
+        durationMs: elapsed(started),
+        outcome: 'denied',
+      });
+      return toolError('Repository access cannot be recorded because the run store is not configured.');
+    }
+    const result = await requestRepoAccess(runs, this.options.repoGrants, {
+      runId: run.runId,
+      arguments: args,
+      secrets,
+      now: this.options.now?.() ?? Date.now(),
+    });
+    await this.options.calls.append({
+      ...base,
+      resultCount: 0,
+      bytes: 0,
+      durationMs: elapsed(started),
+      outcome: result.outcome,
+    });
+    return result.isError ? toolError(result.text) : { content: [{ type: 'text', text: result.text }], isError: false };
   }
 
   /**

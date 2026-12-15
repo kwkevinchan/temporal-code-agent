@@ -217,6 +217,61 @@ test('memory lockRun serializes ticket updates and a reissue keeps trigger and t
   }
 });
 
+test('memory repository grants and bundle downloads follow the run expiry and are swept with it', async () => {
+  let clock = 1_000_000;
+  const stores = createMemoryOrchestratorStores({ now: () => clock });
+  await stores.runs.register({
+    runId: 'wf/audit',
+    trigger: 'user',
+    initiator: 'alice',
+    verified: true,
+    upstreams: [],
+    maxTokens: 100,
+    ttlMs: 5_000,
+  });
+  const run = await stores.runs.find('wf/audit');
+  assert.ok(run);
+  const grant = await stores.repoGrants.record({
+    runId: 'wf/audit',
+    repo: 'owner/lib',
+    branch: 'main',
+    requester: 'agent',
+    initiator: null,
+    approver: 'allowlist',
+    decision: 'granted',
+    reason: 'need it',
+    expiresAt: run.expiresAt,
+  });
+  const download = await stores.bundleDownloads.record({
+    runId: 'wf/audit',
+    repo: 'owner/app',
+    branch: 'main',
+    expiresAt: run.expiresAt,
+  });
+  assert.equal(grant.reason, 'need it');
+  assert.equal('expiresAt' in grant, false);
+  assert.equal('expiresAt' in download, false);
+  assert.equal((await stores.repoGrants.listRepoGrantsByRun('wf/audit')).length, 1);
+  assert.equal((await stores.bundleDownloads.listBundleDownloadsByRun('wf/audit'))[0].repo, 'owner/app');
+
+  clock += 4_000;
+  await stores.runs.extendExpiry('wf/audit', 30_000);
+  clock += 10_000;
+  const kept = await stores.sweepExpired(clock);
+  assert.equal(kept.repoGrants, 0);
+  assert.equal(kept.bundleDownloads, 0);
+  assert.equal((await stores.repoGrants.listRepoGrantsByRun('wf/audit')).length, 1);
+
+  clock += 30_000;
+  const swept = await stores.sweepExpired(clock);
+  assert.equal(swept.repoGrants, 1);
+  assert.equal(swept.bundleDownloads, 1);
+  assert.equal(swept.runs, 1);
+  assert.equal((await stores.repoGrants.listRepoGrantsByRun('wf/audit')).length, 0);
+  assert.equal((await stores.bundleDownloads.listBundleDownloadsByRun('wf/audit')).length, 0);
+  await stores.close();
+});
+
 test('createOrchestratorStoresFromEnv validates ORCHESTRATOR_STORE and DATABASE_URL', async () => {
   const mem = await createOrchestratorStoresFromEnv({});
   assert.equal(mem.kind, 'memory');
@@ -395,6 +450,37 @@ test(
         maxTokens: 10_000,
         ttlMs: 10_000,
       });
+      const auditRun = await storeA.runs.find(runId);
+      assert.ok(auditRun);
+      await storeA.repoGrants.record({
+        runId,
+        repo: 'owner/lib',
+        branch: 'main',
+        requester: 'dispatch',
+        initiator: 'alice',
+        approver: 'allowlist',
+        decision: 'granted',
+        reason: null,
+        expiresAt: auditRun.expiresAt,
+      });
+      await storeA.bundleDownloads.record({
+        runId,
+        repo: 'owner/lib',
+        branch: 'main',
+        expiresAt: auditRun.expiresAt,
+      });
+      // A second pool created after the tables exist still sees them: init is idempotent.
+      const storeC = await createPostgresOrchestratorStores({
+        databaseUrl: DATABASE_URL,
+        sweepIntervalMs: 0,
+        now: () => clock,
+      });
+      try {
+        assert.equal((await storeB.repoGrants.listRepoGrantsByRun(runId))[0]?.approver, 'allowlist');
+        assert.equal((await storeC.bundleDownloads.listBundleDownloadsByRun(runId)).length, 1);
+      } finally {
+        await storeC.close();
+      }
       const racedRun = await storeB.runs.register({
         runId,
         trigger: 'user',
@@ -415,6 +501,10 @@ test(
       const revived = await runContextFromStore(storeB.runs, storeB.mcpRuns).get(runId);
       assert.equal(revived?.initiator, 'alice');
       assert.equal((await storeA.runs.find(runId))?.usedTokens, 650);
+      // clock is already past the original run TTL. Grants recorded at that TTL stay.
+      assert.equal(await storeA.repoGrants.sweepExpired?.(clock), 0);
+      assert.equal(await storeA.bundleDownloads.sweepExpired?.(clock), 0);
+      assert.equal((await storeB.repoGrants.listRepoGrantsByRun(runId)).length, 1);
 
       // 7. Expired rows are cleaned up by sweepExpired.
       clock += 120_000;
@@ -424,7 +514,11 @@ test(
       assert.ok(swept.jtis >= 1, `expected >=1 swept jtis, got ${swept.jtis}`);
       assert.ok(swept.mcpRuns >= 1, `expected >=1 swept mcp runs, got ${swept.mcpRuns}`);
       assert.ok(swept.runs >= 1, `expected >=1 swept runs, got ${swept.runs}`);
+      assert.ok(swept.repoGrants >= 1, `expected >=1 swept repo grants, got ${swept.repoGrants}`);
+      assert.ok(swept.bundleDownloads >= 1, `expected >=1 swept bundle downloads, got ${swept.bundleDownloads}`);
       assert.equal(swept.mcpCalls, 0, 'call rows are kept for the retention window');
+      assert.equal((await storeB.repoGrants.listRepoGrantsByRun(runId)).length, 0);
+      assert.equal((await storeB.bundleDownloads.listBundleDownloadsByRun(runId)).length, 0);
       assert.equal(await storeB.mcpRuns.find(mcpRunId), undefined);
       const retained = await storeA.mcpCalls.sweepExpired(clock + 31 * 24 * 60 * 60 * 1000);
       assert.ok(retained >= 2, `expected the mcp call rows to age out, got ${retained}`);

@@ -12,16 +12,27 @@ import { resolveTrigger } from './mcp/runContext';
 import { decryptTicket, TicketError, type TicketHeader, type TicketPayload, type TicketTrigger } from './mcp/ticket';
 import { isReauthMark, type TokenExchangeService } from './mcp/tokenExchange';
 import {
+  applyRepoAccessDecision,
   applyWriteDecision,
+  pendingRepoAccessViews,
   pendingWriteViews,
+  readRepoAccessRecords,
   readWriteApprovals,
+  type RepoAccessView,
   type WriteApprovalDecision,
   type WriteApprovalView,
 } from './mcp/writeApproval';
 import type { LlmProxy } from './proxy';
-import { branchLinksFor, countAgentRevisions as countAgentCommits, isAllowed, pushPatch } from './git';
+import { branchLinksFor, countAgentRevisions as countAgentCommits, pushPatch } from './git';
+import {
+  ensureRunRepoList,
+  isReadable,
+  readRepoList,
+  repoAccessEnabled,
+  upsertGrantedRepos,
+} from './repoAccess';
 import { PatchStore } from './patchStore';
-import type { PatchStoreBackend, RunStore } from './store';
+import type { BundleDownloadStore, PatchStoreBackend, RepoGrantStore, RunStore } from './store';
 
 export type IssueRunKeyArgs = {
   runId: string;
@@ -32,6 +43,13 @@ export type IssueRunKeyArgs = {
    * Omitted for runs already in flight. Never carries an upstream token.
    */
   mcp?: { verified: boolean; requestedBy?: string | null };
+  /**
+   * Target repository, passed only when the `repo-access` patch is present.
+   * The first key of the run records it on `extra.repos` when it is readable.
+   * A reissue passes the same values and does not reset the list.
+   */
+  repo?: string;
+  branch?: string;
 };
 
 export type McpRuntime = {
@@ -72,16 +90,25 @@ export type AcceptReauthArgs = {
 
 export type PendingWriteApprovals = {
   pending: WriteApprovalView[];
+  /** Omitted when this round has no pending repository requests. */
+  repoAccess?: RepoAccessView[];
 };
 
 export type DecideWriteApprovalsArgs = {
   runId: string;
-  /** Pending ids from this wait. A retry that finds them already decided updates nothing. */
+  /** Pending write ids from this wait. A retry that finds them already decided updates nothing. */
   ids: string[];
+  /** Pending repository-access ids decided by the same reply. Omitted on a write-only wait. */
+  repoAccessIds?: string[];
   decision: WriteApprovalDecision;
   reason?: string;
   /** Self-reported. Omitted when the signal did not include it, including a timeout. */
   answeredBy?: string;
+};
+
+export type RepoAuditStores = {
+  grants: RepoGrantStore;
+  downloads: BundleDownloadStore;
 };
 
 export type RevokeRunKeyArgs = {
@@ -105,6 +132,7 @@ export function orchestratorActivities(
   mcp?: McpRuntime,
   runStore?: RunStore,
   exchange?: TokenExchangeService,
+  audit?: RepoAuditStores,
 ) {
   return {
     async verifyGrant(args: VerifyGrantInput): Promise<VerifiedGrant & { upsertSearchAttributes?: boolean }> {
@@ -143,8 +171,16 @@ export function orchestratorActivities(
         });
         await runStore.extendExpiry(args.runId, args.ttlSeconds * 1000);
         await runStore.setWaiting(args.runId, null);
+        if (repoAccessEnabled() && args.repo && args.branch) {
+          await ensureRunRepoList(runStore, audit?.grants, {
+            runId: args.runId,
+            repo: args.repo,
+            branch: args.branch,
+          });
+        }
         if (!mcp) return issued;
-        if (servableUpstreams(mcp.config, stored.upstreams).length === 0) return issued;
+        // Repository access serves the built-in tool even when no upstream is configured.
+        if (servableUpstreams(mcp.config, stored.upstreams).length === 0 && !repoAccessEnabled()) return issued;
         return { ...issued, mcpUrl: mcp.publicUrl };
       }
       if (!mcp || !args.mcp) return issued;
@@ -156,7 +192,7 @@ export function orchestratorActivities(
     },
     /** A repo the orchestrator can read with its own credential is handed to the sandbox as a bundle URL. */
     async sourceFor(args: { repo: string; branch: string }): Promise<{ bundleUrl?: string }> {
-      if (!isAllowed(args.repo)) return {};
+      if (!isReadable(args.repo)) return {};
       return { bundleUrl: `${publicUrl.replace(/\/v1\/?$/, '')}/bundle/${args.repo}/${encodeURIComponent(args.branch)}` };
     },
     /** Fetches the patch from the orchestrator store, verifies its SHA-256, applies it, and pushes a new branch. */
@@ -350,7 +386,9 @@ export function orchestratorActivities(
     async pendingWriteApprovals(args: { runId: string }): Promise<PendingWriteApprovals> {
       const record = await runStore?.find(args.runId, { includeExpired: true });
       if (!record) return { pending: [] };
-      return { pending: pendingWriteViews(record.extra) };
+      const pending = pendingWriteViews(record.extra);
+      const repoAccess = pendingRepoAccessViews(record.extra);
+      return repoAccess.length === 0 ? { pending } : { pending, repoAccess };
     },
     /**
      * Approve or reject the pending requests from this wait. Already-decided
@@ -366,10 +404,45 @@ export function orchestratorActivities(
           reason: args.reason,
           answeredBy: args.answeredBy,
         });
-        if (applied.updated === 0) return { result: { updated: 0 } };
+        const repoIds = args.repoAccessIds ?? [];
+        const repoApplied = applyRepoAccessDecision(readRepoAccessRecords(record.extra), repoIds, args.decision, {
+          reason: args.reason,
+          answeredBy: args.answeredBy,
+        });
+        if (applied.updated === 0 && repoApplied.updated === 0) return { result: { updated: 0 } };
+        const answeredBy = args.answeredBy?.trim();
+        const approver =
+          answeredBy ||
+          (args.decision === 'reject' && args.reason === 'timed out waiting for approval' ? 'timeout' : 'unknown');
+        for (const row of repoApplied.changed) {
+          await audit?.grants.record({
+            runId: record.runId,
+            repo: row.repo,
+            branch: row.branch,
+            requester: 'agent',
+            initiator: null,
+            approver,
+            decision: args.decision === 'approve' ? 'granted' : 'rejected',
+            reason: (args.decision === 'approve' ? row.reason : args.reason?.trim()) || null,
+            expiresAt: record.expiresAt,
+          });
+        }
+        let extra: Record<string, unknown> = {
+          ...record.extra,
+          writeApprovals: repoApplied.records.length === 0 ? applied.records : [...applied.records, ...repoApplied.records],
+        };
+        if (args.decision === 'approve' && repoApplied.changed.length > 0) {
+          extra = {
+            ...extra,
+            repos: upsertGrantedRepos(
+              readRepoList(extra),
+              repoApplied.changed.map(row => ({ repo: row.repo, branch: row.branch })),
+            ),
+          };
+        }
         return {
-          result: { updated: applied.updated },
-          update: { extra: { ...record.extra, writeApprovals: applied.records } },
+          result: { updated: applied.updated + repoApplied.updated },
+          update: { extra },
         };
       });
     },
