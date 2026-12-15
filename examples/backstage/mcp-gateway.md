@@ -11,9 +11,10 @@ The sandbox only receives a run key. It calls the orchestrator at `/mcp`. The or
 Knowledge tools (`knowledge.search`, `knowledge.get_doc_outline`, `knowledge.read_section`) enforce per-user Backstage Catalog entity read permissions. Because Backstage's `externalAccess` treats external JWTs as a service principal, calling Backstage as the initiating user requires **two-stage token exchange**:
 
 1. Install `@kwkevinchan/backstage-plugin-ai-chat-backend-module-knowledge` and `@kwkevinchan/backstage-plugin-auth-backend-module-keycloak-bearer-provider` in Backstage.
-2. Configure `auth.providers.keycloak-bearer` in Backstage with `audience` set **strictly** to the dedicated orchestrator client id, and restrict `/api/auth/keycloak-bearer/refresh` via Kubernetes `NetworkPolicy` or ingress rules so only the orchestrator can reach it.
-3. Enable `TOKEN_EXCHANGE_ENABLED=true` (Helm: `tokenExchange.enabled: true`) on the orchestrator and `aiChat.tokenExchange.enabled: true` on `ai-chat`.
-4. **Do not use `static` auth for the knowledge upstream.** Always use `token-exchange` with `twoStageExchange: true`. Automatic runs without a user ticket receive a clear error without aborting the run.
+2. Configure `auth.providers.keycloak-bearer` in Backstage with `audience` set **strictly** to the dedicated orchestrator client id and `authorizedParties` (required) listing only that client, and restrict `/api/auth/keycloak-bearer/refresh` via Kubernetes `NetworkPolicy` or ingress rules so only the orchestrator can reach it.
+3. In Keycloak, add an audience mapper on the orchestrator client that adds the client itself to the access token. Without it, the exchange fails with `Requested audience not available`. See [Token exchange](../../README.md#token-exchange-off-by-default).
+4. Enable `TOKEN_EXCHANGE_ENABLED=true` (Helm: `tokenExchange.enabled: true`) on the orchestrator and `aiChat.tokenExchange.enabled: true` on `ai-chat`.
+5. **Do not use `static` auth for the knowledge upstream.** Always use `token-exchange` with `twoStageExchange: true`. Automatic runs without a user ticket receive a clear error without aborting the run.
 
 ### Backstage app-config
 
@@ -23,6 +24,9 @@ auth:
     keycloak-bearer:
       issuer: https://keycloak.example.com/realms/my-realm
       audience: orchestrator
+      # Required. Only tokens issued to the exchange client (azp) are accepted.
+      authorizedParties:
+        - orchestrator
       signIn:
         resolvers:
           - resolver: emailMatchingUserEntityProfileEmail
