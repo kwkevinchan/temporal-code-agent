@@ -149,11 +149,38 @@ export type RunAgentInput = {
 export const DEFAULT_MAX_VERIFY_ATTEMPTS = 3;
 export const DEFAULT_MAX_REVISIONS = 3;
 
+/** Default wait for a human answer; must stay shorter than the 24h workspace GC. */
+export const DEFAULT_HUMAN_ANSWER_TIMEOUT_HOURS = 12;
+/** Exclusive upper bound for `humanAnswerTimeoutHours` (workspace GC is 24h). */
+export const MAX_HUMAN_ANSWER_TIMEOUT_HOURS = 24;
+/** Truncate `.code-agent/question.md` so it stays a small workflow payload. */
+export const MAX_QUESTION_CHARS = 4_000;
+/** Default interval for the optional wait-loop hook. */
+export const DEFAULT_WAIT_TICK_MS = 10 * 60 * 1000;
+/** Max `approvers` entries on workflow input. */
+export const MAX_APPROVERS = 20;
+
+/**
+ * Worker env `UPSERT_SEARCH_ATTRIBUTES` (default on). When the Temporal
+ * namespace has not registered `ApprovalPending` / `ApprovalGroups`, an upsert
+ * fails the workflow task and retries forever, so operators can turn this off.
+ */
+export function parseUpsertSearchAttributes(raw: string | undefined): boolean {
+  if (raw === undefined || raw.trim() === '') return true;
+  const value = raw.trim().toLowerCase();
+  return value !== 'false' && value !== '0' && value !== 'off' && value !== 'no';
+}
+
 export type AgentResult = {
   summary: string;
   artifacts: { name: string; description?: string }[];
   /** coder: reference to the patch stored out-of-band on the orchestrator (never in workflow history). */
   patchRef?: PatchRef;
+  /**
+   * coder: text of `.code-agent/question.md` when the agent asked a human.
+   * Optional so existing activity results keep replaying.
+   */
+  question?: string;
 };
 
 export type VerifyInput = {

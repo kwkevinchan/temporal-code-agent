@@ -1,12 +1,83 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
-import { ActivityFailure, ApplicationFailure, TimeoutFailure } from '@temporalio/workflow';
+import { ActivityFailure, ApplicationFailure, TimeoutFailure, type SearchAttributes } from '@temporalio/workflow';
 import { MAX_SANDBOX_RETRIES, runCodeAgentWorkflow, type CodeAgentWorkflowDeps } from './codeAgent';
 import type { PatchRef } from './config';
 import { readInput } from './input';
 import type { IssueRunKeyArgs } from './orchestrator/activities';
 import type { VerifiedGrant, VerifyGrantInput } from './orchestrator/grant';
 import { FakeSandboxProvider } from './sandbox/fakeProvider';
+import type { PendingQuestion, WaitRuntime } from './wait';
+
+type WaitAction =
+  | { type: 'timeout' }
+  | { type: 'answer'; answer: string; answeredBy?: string }
+  | { type: 'stop'; reason?: string; stoppedBy?: string }
+  | { type: 'inspect'; onWait: (api: TestWaitHandle) => void; then: WaitAction };
+
+type TestWaitHandle = {
+  pending: () => PendingQuestion | undefined;
+  fireAnswer: (payload: unknown) => void;
+  fireStop: (payload: unknown) => void;
+  upserts: SearchAttributes[];
+  logs: string[];
+};
+
+function createTestRuntime(options: { patched?: boolean; actions?: WaitAction[] } = {}): WaitRuntime & TestWaitHandle {
+  const handlers = new Map<string, (...args: unknown[]) => unknown>();
+  const upserts: SearchAttributes[] = [];
+  const logs: string[] = [];
+  const actions = [...(options.actions ?? [{ type: 'timeout' }])];
+  const handle: TestWaitHandle = {
+    upserts,
+    logs,
+    pending: () => handlers.get('pendingQuestion')?.() as PendingQuestion | undefined,
+    fireAnswer: payload => {
+      handlers.get('humanAnswer')?.(payload);
+    },
+    fireStop: payload => {
+      handlers.get('stopRun')?.(payload);
+    },
+  };
+
+  function apply(action: WaitAction): boolean {
+    if (action.type === 'inspect') {
+      action.onWait(handle);
+      return apply(action.then);
+    }
+    if (action.type === 'answer') {
+      handle.fireAnswer({ answer: action.answer, answeredBy: action.answeredBy });
+      return true;
+    }
+    if (action.type === 'stop') {
+      handle.fireStop({ reason: action.reason, stoppedBy: action.stoppedBy });
+      return true;
+    }
+    return false;
+  }
+
+  const runtime: WaitRuntime & TestWaitHandle = {
+    ...handle,
+    patched: () => options.patched !== false,
+    upsertSearchAttributes: attrs => {
+      upserts.push(attrs);
+    },
+    setHandler: (def, handler) => {
+      handlers.set(def.name, handler);
+    },
+    condition: async fn => {
+      const action = actions.shift() ?? { type: 'timeout' as const };
+      const signaled = apply(action);
+      return signaled && fn();
+    },
+    sleep: async () => {},
+    log: {
+      info: message => logs.push(message),
+      warn: message => logs.push(message),
+    },
+  };
+  return runtime;
+}
 
 const samplePatchRef: PatchRef = {
   id: `patch-${'1'.repeat(32)}`,
@@ -32,12 +103,15 @@ function makeDeps(
   sandboxProvider: CodeAgentWorkflowDeps['sandboxProvider'],
   options: {
     verifyGrantError?: Error;
-    verifyGrantResult?: VerifiedGrant;
+    verifyGrantResult?: (VerifiedGrant & { upsertSearchAttributes?: boolean }) | undefined;
     mcpUrl?: string;
     pushedFiles?: string[];
     changeUrl?: string;
     changeNumber?: number;
     revisionCount?: number;
+    revokeUsedTokens?: number[];
+    wait?: { patched?: boolean; actions?: WaitAction[] };
+    onVerifyGrant?: (runtime: WaitRuntime & TestWaitHandle) => void;
   } = {},
 ) {
   const events: string[] = [];
@@ -76,11 +150,15 @@ function makeDeps(
     },
   };
 
+  const runtime = createTestRuntime(options.wait);
+  let revokeIndex = 0;
+
   const deps: CodeAgentWorkflowDeps = {
     orchestrator: {
       async verifyGrant(args) {
         events.push('verifyGrant');
         calls.verified.push(args);
+        options.onVerifyGrant?.(runtime);
         if (options.verifyGrantError) throw options.verifyGrantError;
         if (options.verifyGrantResult) return options.verifyGrantResult;
         return {
@@ -107,7 +185,10 @@ function makeDeps(
       async revokeRunKey(args) {
         events.push('revokeRunKey');
         calls.revoked.push(args.runId);
-        return { usedTokens: 4321 };
+        const sequence = options.revokeUsedTokens ?? [4321];
+        const usedTokens = sequence[Math.min(revokeIndex, sequence.length - 1)];
+        revokeIndex += 1;
+        return { usedTokens };
       },
     },
     git: {
@@ -135,9 +216,10 @@ function makeDeps(
       runId: '01950000-0000-7000-8000-abcdef123456',
     }),
     nonCancellable: fn => fn(),
+    runtime,
   };
 
-  return { deps, calls, events };
+  return { deps, calls, events, runtime };
 }
 
 function makeTimeoutError(timeoutType: 'HEARTBEAT' | 'SCHEDULE_TO_START') {
@@ -428,7 +510,7 @@ test('coder workflow stops without pushing after exceeding maxVerifyAttempts and
       errorOutput: call === 3 ? longFailure : `TS2322 on round ${call}`,
     }),
   });
-  const { deps, calls, events } = makeDeps(sandbox);
+  const { deps, calls, events, runtime } = makeDeps(sandbox);
 
   const result = await runCodeAgentWorkflow([baseCoderInput], deps);
   assert.equal(sandbox.created.length, 1);
@@ -447,14 +529,18 @@ test('coder workflow stops without pushing after exceeding maxVerifyAttempts and
     'exec',
     'verify',
     'revokeRunKey',
+    'revokeRunKey',
     'kill',
   ]);
+  assert.equal(result.reason, 'human_answer_timeout');
   assert.ok(Array.from(result.summary).length <= 2000);
   assert.ok(result.summary.includes('3/3'));
   assert.ok(result.summary.includes('npm run typecheck'));
   assert.ok(result.summary.includes('FIRST_ERR_'));
   assert.ok(result.summary.includes('TS2322 on round 3'));
   assert.match(result.summary, /省略 \d+ 字/);
+  assert.deepEqual(runtime.upserts[0], { ApprovalPending: [true] });
+  assert.deepEqual(runtime.upserts[runtime.upserts.length - 1], { ApprovalPending: [false] });
 
   const verifyArtifacts = result.artifacts.filter(a => a.name === 'verify');
   assert.equal(verifyArtifacts.length, 3);
@@ -570,6 +656,7 @@ test('coder workflow honors custom maxVerifyAttempts and readInput validates opt
   assert.equal(sandbox.executed.length, 2);
   assert.equal(sandbox.verified.length, 2);
   assert.equal(calls.pushed.length, 0);
+  assert.equal(result.reason, 'human_answer_timeout');
   assert.deepEqual(calls.issued, [
     {
       runId: 'wf-demo-1/01950000-0000-7000-8000-abcdef123456',
@@ -686,19 +773,471 @@ test('coder workflow stops without running the agent when the revision cap is re
   const sandbox = new FakeSandboxProvider({
     execResult: { summary: 'should not run', artifacts: [], patchRef: samplePatchRef },
   });
-  const { deps, calls, events } = makeDeps(sandbox, { revisionCount: 3 });
+  let pending: PendingQuestion | undefined;
+  const { deps, calls, events, runtime } = makeDeps(sandbox, {
+    revisionCount: 3,
+    wait: {
+      actions: [
+        {
+          type: 'inspect',
+          onWait: api => {
+            pending = api.pending();
+          },
+          then: { type: 'timeout' },
+        },
+      ],
+    },
+  });
 
   const result = await runCodeAgentWorkflow(
     [{ ...baseCoderInput, targetBranch: 'code-agent/billing-prev' }],
     deps,
   );
 
+  assert.equal(pending?.reason, 'revision_limit');
+  assert.match(pending?.question ?? '', /來回次數達上限（3\/3）/);
+  assert.match(result.summary, /來回次數達上限（3\/3）/);
+  assert.equal(result.reason, 'human_answer_timeout');
+  assert.equal(sandbox.created.length, 0);
+  assert.equal(sandbox.executed.length, 0);
+  assert.equal(calls.issued.length, 0, 'no run key before the wait: the sandbox does not exist yet');
+  assert.equal(calls.pushed.length, 0);
+  assert.deepEqual(events, ['verifyGrant', 'countAgentRevisions']);
+  assert.deepEqual(runtime.upserts[0], { ApprovalPending: [true] });
+  assert.deepEqual(runtime.upserts[1], { ApprovalPending: [false] });
+});
+
+test('unpatched revision-cap histories still conclude immediately without waiting', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: { summary: 'should not run', artifacts: [], patchRef: samplePatchRef },
+  });
+  const { deps, calls, events, runtime } = makeDeps(sandbox, {
+    revisionCount: 3,
+    wait: { patched: false },
+  });
+  const result = await runCodeAgentWorkflow(
+    [{ ...baseCoderInput, targetBranch: 'code-agent/billing-prev' }],
+    deps,
+  );
   assert.equal(result.reason, 'revision_limit');
   assert.match(result.summary, /來回次數達上限（3\/3）/);
   assert.equal(sandbox.created.length, 0);
-  assert.equal(sandbox.executed.length, 0);
   assert.equal(calls.issued.length, 0);
-  assert.equal(calls.pushed.length, 0);
-  assert.equal(calls.revoked.length, 0);
   assert.deepEqual(events, ['verifyGrant', 'countAgentRevisions']);
+  assert.deepEqual(runtime.upserts, []);
+});
+
+test('humanAnswer after revision cap creates the sandbox and continues in the same worktree', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: { summary: 'fixed after the cap', artifacts: [], patchRef: samplePatchRef },
+    verifyResult: { passed: true, steps: [{ command: 'npm test', ok: true, exitCode: 0, output: 'ok' }] },
+  });
+  const { deps, calls, events, runtime } = makeDeps(sandbox, {
+    revisionCount: 3,
+    wait: { actions: [{ type: 'answer', answer: 'one more try', answeredBy: 'user:alice' }] },
+  });
+
+  const result = await runCodeAgentWorkflow(
+    [{ ...baseCoderInput, targetBranch: 'code-agent/billing-prev' }],
+    deps,
+  );
+
+  assert.equal(sandbox.created.length, 1);
+  assert.equal(sandbox.executed.length, 1);
+  assert.match(sandbox.executed[0].input.spec, /## Human answer \(user:alice\)/);
+  assert.match(sandbox.executed[0].input.spec, /one more try/);
+  assert.equal(calls.issued.length, 1);
+  assert.deepEqual(calls.issued[0].mcp, { verified: true, requestedBy: 'user:default/alice' });
+  assert.equal(calls.pushed.length, 1);
+  assert.equal(sandbox.killed.length, 1);
+  assert.ok(events.indexOf('issueRunKey') > events.indexOf('countAgentRevisions'));
+  assert.deepEqual(runtime.upserts[0], { ApprovalPending: [true] });
+  assert.ok(result.summary.includes('fixed after the cap'));
+});
+
+test('agent_question waits, humanAnswer continues on the same handle, then verifies and pushes', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: (_handle, _input, call) =>
+      call === 1
+        ? { summary: 'stuck', artifacts: [], patchRef: samplePatchRef, question: 'use v2 client?' }
+        : { summary: 'applied the answer', artifacts: [], patchRef: round2PatchRef },
+    verifyResult: (_handle, _input, call) =>
+      call === 1
+        ? { passed: true, steps: [{ command: 'npm test', ok: true, exitCode: 0, output: 'ok' }] }
+        : { passed: true, steps: [{ command: 'npm test', ok: true, exitCode: 0, output: 'ok' }] },
+  });
+  let pending: PendingQuestion | undefined;
+  const { deps, calls, events, runtime } = makeDeps(sandbox, {
+    revokeUsedTokens: [1000, 1500],
+    wait: {
+      actions: [
+        {
+          type: 'inspect',
+          onWait: api => {
+            pending = api.pending();
+          },
+          then: { type: 'answer', answer: 'yes, v2', answeredBy: 'user:bob' },
+        },
+      ],
+    },
+  });
+
+  const result = await runCodeAgentWorkflow([baseCoderInput], deps);
+  assert.equal(pending?.reason, 'agent_question');
+  assert.equal(pending?.question, 'use v2 client?');
+  assert.equal(sandbox.created.length, 1);
+  assert.equal(sandbox.executed.length, 2);
+  assert.equal(sandbox.executed[0].handle.id, sandbox.executed[1].handle.id);
+  assert.match(sandbox.executed[1].input.spec, /## Human answer \(user:bob\)/);
+  assert.match(sandbox.executed[1].input.spec, /yes, v2/);
+  assert.equal(calls.issued.length, 2);
+  assert.equal(calls.issued[1].maxTokens, 599_000);
+  assert.deepEqual(calls.issued[1].mcp, calls.issued[0].mcp);
+  assert.equal(calls.pushed.length, 1);
+  assert.deepEqual(calls.pushed[0].patchRef, round2PatchRef);
+  assert.equal(result.usedTokens, 1500);
+  assert.equal(sandbox.killed.length, 1);
+  assert.ok(events.indexOf('kill') === events.lastIndexOf('kill'));
+  const firstRevoke = events.indexOf('revokeRunKey');
+  const secondIssue = events.indexOf('issueRunKey', events.indexOf('issueRunKey') + 1);
+  assert.ok(firstRevoke > 0 && secondIssue > firstRevoke, 'revoke before wait, reissue after the answer');
+  assert.deepEqual(runtime.upserts[0], { ApprovalPending: [true] });
+  assert.deepEqual(runtime.upserts[1], { ApprovalPending: [false] });
+});
+
+test('verify_failed wait plus humanAnswer re-runs the agent then pushes', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: (_handle, _input, call) => ({
+      summary: `round ${call}`,
+      artifacts: [],
+      patchRef: call === 1 ? samplePatchRef : round2PatchRef,
+    }),
+    verifyResult: (_handle, _input, call) =>
+      call === 1
+        ? {
+            passed: false,
+            steps: [{ command: 'npm test', ok: false, exitCode: 1, output: 'still broken' }],
+            failedCommand: 'npm test',
+            errorOutput: 'still broken',
+          }
+        : { passed: true, steps: [{ command: 'npm test', ok: true, exitCode: 0, output: 'ok' }] },
+  });
+  let pending: PendingQuestion | undefined;
+  const { deps, calls } = makeDeps(sandbox, {
+    wait: {
+      actions: [
+        {
+          type: 'inspect',
+          onWait: api => {
+            pending = api.pending();
+          },
+          then: { type: 'answer', answer: 'skip the flaky test' },
+        },
+      ],
+    },
+  });
+
+  const result = await runCodeAgentWorkflow([{ ...baseCoderInput, maxVerifyAttempts: 1 }], deps);
+  assert.equal(pending?.reason, 'verify_failed');
+  assert.equal(sandbox.executed.length, 2);
+  assert.equal(calls.pushed.length, 1);
+  assert.match(sandbox.executed[1].input.spec, /## Human answer/);
+  assert.match(sandbox.executed[1].input.spec, /skip the flaky test/);
+  assert.ok(result.summary.includes('round 2'));
+});
+
+test('stopRun while waiting names the reason and who stopped, and does not push', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: { summary: 'stuck', artifacts: [], patchRef: samplePatchRef, question: 'which API?' },
+    verifyResult: { passed: true, steps: [{ command: 'npm test', ok: true, exitCode: 0, output: 'ok' }] },
+  });
+  const { deps, calls } = makeDeps(sandbox, {
+    wait: { actions: [{ type: 'stop', reason: 'enough', stoppedBy: 'user:carol' }] },
+  });
+  const result = await runCodeAgentWorkflow([baseCoderInput], deps);
+  assert.equal(result.reason, 'stopped');
+  assert.match(result.summary, /user:carol/);
+  assert.match(result.summary, /enough/);
+  assert.equal(calls.pushed.length, 0);
+  assert.equal(sandbox.killed.length, 1);
+});
+
+test('approvers set ApprovalGroups; toggle off skips upsert', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: { summary: 'stuck', artifacts: [], question: 'pick one' },
+  });
+  const withGroups = makeDeps(sandbox, {
+    wait: { actions: [{ type: 'timeout' }] },
+  });
+  await runCodeAgentWorkflow(
+    [{ ...baseCoderInput, approvers: ['group:platform', 'user:default/alice'] }],
+    withGroups.deps,
+  );
+  assert.deepEqual(withGroups.runtime.upserts[0], {
+    ApprovalPending: [true],
+    ApprovalGroups: ['group:platform', 'user:default/alice'],
+  });
+
+  const offSandbox = new FakeSandboxProvider({
+    execResult: { summary: 'stuck', artifacts: [], question: 'pick one' },
+  });
+  const off = makeDeps(offSandbox, {
+    verifyGrantResult: {
+      verified: true,
+      jti: 'jti-test',
+      requestedBy: 'user:default/alice',
+      approvedBy: 'user:default/alice',
+      expiresAt: '2099-01-01T00:00:00Z',
+      upsertSearchAttributes: false,
+    },
+    wait: { actions: [{ type: 'timeout' }] },
+  });
+  await runCodeAgentWorkflow([baseCoderInput], off.deps);
+  assert.deepEqual(off.runtime.upserts, []);
+});
+
+test('humanAnswer outside the wait is ignored; duplicate answers keep the first', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: (_handle, _input, call) =>
+      call === 1
+        ? { summary: 'stuck', artifacts: [], question: 'which?' }
+        : { summary: 'done', artifacts: [], patchRef: samplePatchRef },
+    verifyResult: { passed: true, steps: [{ command: 'npm test', ok: true, exitCode: 0, output: 'ok' }] },
+  });
+  const { deps, runtime } = makeDeps(sandbox, {
+    wait: {
+      actions: [
+        {
+          type: 'inspect',
+          onWait: api => {
+            api.fireAnswer({ answer: 'first' });
+            api.fireAnswer({ answer: 'second' });
+          },
+          then: { type: 'timeout' },
+        },
+      ],
+    },
+    onVerifyGrant: api => {
+      api.fireAnswer({ answer: 'too early' });
+    },
+  });
+  const result = await runCodeAgentWorkflow([baseCoderInput], deps);
+  assert.ok(runtime.logs.some(line => /humanAnswer ignored: not waiting/.test(line)));
+  assert.ok(runtime.logs.some(line => /already answered/.test(line)));
+  assert.match(result.summary, /done/);
+  assert.equal(sandbox.executed[1].input.spec.includes('first'), true);
+  assert.equal(sandbox.executed[1].input.spec.includes('second'), false);
+  assert.equal(sandbox.executed[1].input.spec.includes('too early'), false);
+});
+
+test('stopRun during the agent round ends after the round without pushing', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: { summary: 'edit', artifacts: [], patchRef: samplePatchRef },
+    verifyResult: { passed: true, steps: [{ command: 'npm test', ok: true, exitCode: 0, output: 'ok' }] },
+  });
+  const { deps, calls, runtime } = makeDeps(sandbox);
+  const originalExec = deps.sandboxProvider.exec.bind(deps.sandboxProvider);
+  deps.sandboxProvider.exec = async (handle, input) => {
+    runtime.fireStop({ stoppedBy: 'user:dave', reason: 'cancel' });
+    return originalExec(handle, input);
+  };
+  const result = await runCodeAgentWorkflow([baseCoderInput], deps);
+  assert.equal(result.reason, 'stopped');
+  assert.match(result.summary, /user:dave/);
+  assert.equal(calls.pushed.length, 0);
+  assert.equal(sandbox.verified.length, 1, 'current round finishes, including verify');
+  assert.equal(sandbox.killed.length, 1);
+});
+
+test('sandbox unavailable after a wait fails with SandboxLostDuringWait', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: (_handle, _input, call) => {
+      if (call === 1) return { summary: 'stuck', artifacts: [], question: 'which?' };
+      throw makeTimeoutError('HEARTBEAT');
+    },
+  });
+  const { deps, calls } = makeDeps(sandbox, {
+    wait: { actions: [{ type: 'answer', answer: 'go' }] },
+  });
+  await assert.rejects(
+    runCodeAgentWorkflow([baseCoderInput], deps),
+    (err: unknown) => {
+      assert.ok(err instanceof ApplicationFailure);
+      assert.equal(err.type, 'SandboxLostDuringWait');
+      assert.equal(err.nonRetryable, true);
+      return true;
+    },
+  );
+  assert.equal(sandbox.created.length, 1, 'must not silently start over on another shard');
+  assert.equal(calls.pushed.length, 0);
+});
+
+test('malformed signals are ignored', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: { summary: 'stuck', artifacts: [], question: 'which?' },
+  });
+  const { deps, runtime } = makeDeps(sandbox, {
+    wait: {
+      actions: [
+        {
+          type: 'inspect',
+          onWait: api => {
+            api.fireAnswer({ nope: true });
+            api.fireStop('bad');
+          },
+          then: { type: 'timeout' },
+        },
+      ],
+    },
+  });
+  const result = await runCodeAgentWorkflow([baseCoderInput], deps);
+  assert.equal(result.reason, 'human_answer_timeout');
+  assert.ok(runtime.logs.some(line => /malformed/.test(line)));
+});
+
+test('readInput rejects invalid approvers used by the wait tests', () => {
+  assert.throws(() => readInput([{ ...baseCoderInput, approvers: ['platform'] }]), /approvers/);
+});
+
+
+test('humanAnswer that arrives while the key is revoked before the wait is kept', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: (_handle, _input, call) =>
+      call === 1
+        ? { summary: 'stuck', artifacts: [], question: 'which?' }
+        : { summary: 'done', artifacts: [], patchRef: samplePatchRef },
+    verifyResult: { passed: true, steps: [{ command: 'npm test', ok: true, exitCode: 0, output: 'ok' }] },
+  });
+  const { deps, calls, runtime } = makeDeps(sandbox, {
+    wait: { actions: [{ type: 'timeout' }] },
+  });
+  const revoke = deps.orchestrator.revokeRunKey.bind(deps.orchestrator);
+  let answeredDuringRevoke = false;
+  deps.orchestrator.revokeRunKey = async args => {
+    if (!answeredDuringRevoke && calls.issued.length === 1) {
+      answeredDuringRevoke = true;
+      runtime.fireAnswer({ answer: 'during revoke' });
+    }
+    return revoke(args);
+  };
+  const result = await runCodeAgentWorkflow([baseCoderInput], deps);
+  assert.equal(answeredDuringRevoke, true);
+  assert.equal(sandbox.executed.length, 2);
+  assert.match(sandbox.executed[1].input.spec, /during revoke/);
+  assert.equal(calls.pushed.length, 1);
+  assert.ok(result.summary.includes('done'));
+});
+
+test('stopRun during a passing round ends with a stopped conclusion that does not claim verify failed', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: { summary: 'edit', artifacts: [], patchRef: samplePatchRef },
+    verifyResult: { passed: true, steps: [{ command: 'npm test', ok: true, exitCode: 0, output: 'ok' }] },
+  });
+  const { deps, runtime } = makeDeps(sandbox);
+  const originalExec = deps.sandboxProvider.exec.bind(deps.sandboxProvider);
+  deps.sandboxProvider.exec = async (handle, input) => {
+    runtime.fireStop({ stoppedBy: 'user:erin' });
+    return originalExec(handle, input);
+  };
+  const result = await runCodeAgentWorkflow([baseCoderInput], deps);
+  assert.equal(result.reason, 'stopped');
+  assert.match(result.summary, /user:erin/);
+  assert.doesNotMatch(result.summary, /驗證失敗/);
+});
+
+test('unpatched histories ignore a returned question and do not wait', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: { summary: 'asked but old history', artifacts: [], patchRef: samplePatchRef, question: 'which?' },
+    verifyResult: { passed: true, steps: [{ command: 'npm test', ok: true, exitCode: 0, output: 'ok' }] },
+  });
+  const { deps, calls, runtime } = makeDeps(sandbox, { wait: { patched: false } });
+  const result = await runCodeAgentWorkflow([baseCoderInput], deps);
+  assert.equal(sandbox.executed.length, 1);
+  assert.equal(calls.pushed.length, 1, 'old behaviour: the run continues and pushes');
+  assert.equal(result.reason, undefined);
+  assert.deepEqual(runtime.upserts, []);
+});
+
+test('pendingQuestion carries the branch and change links of the revised branch', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: { summary: 'should not run', artifacts: [], patchRef: samplePatchRef },
+  });
+  let pending: PendingQuestion | undefined;
+  const { deps } = makeDeps(sandbox, {
+    revisionCount: 3,
+    wait: {
+      actions: [
+        {
+          type: 'inspect',
+          onWait: api => {
+            pending = api.pending();
+          },
+          then: { type: 'timeout' },
+        },
+      ],
+    },
+  });
+  const lookups: Array<{ repo: string; baseBranch: string; branch: string }> = [];
+  deps.git.branchLinks = async args => {
+    lookups.push(args);
+    return {
+      branchUrl: `https://github.com/${args.repo}/tree/${args.branch}`,
+      changeUrl: `https://github.com/${args.repo}/pull/7`,
+    };
+  };
+  await runCodeAgentWorkflow([{ ...baseCoderInput, targetBranch: 'code-agent/billing-prev' }], deps);
+  assert.deepEqual(lookups, [{ repo: 'owner/repo', baseBranch: 'main', branch: 'code-agent/billing-prev' }]);
+  assert.equal(pending?.branchUrl, 'https://github.com/owner/repo/tree/code-agent/billing-prev');
+  assert.equal(pending?.changeUrl, 'https://github.com/owner/repo/pull/7');
+});
+
+test('a failed link lookup does not stop the wait, and runs without targetBranch do not look up links', async () => {
+  const capSandbox = new FakeSandboxProvider({ execResult: { summary: 'x', artifacts: [] } });
+  let pending: PendingQuestion | undefined;
+  const cap = makeDeps(capSandbox, {
+    revisionCount: 3,
+    wait: {
+      actions: [
+        {
+          type: 'inspect',
+          onWait: api => {
+            pending = api.pending();
+          },
+          then: { type: 'timeout' },
+        },
+      ],
+    },
+  });
+  cap.deps.git.branchLinks = async () => {
+    throw new Error('host unavailable');
+  };
+  const capResult = await runCodeAgentWorkflow(
+    [{ ...baseCoderInput, targetBranch: 'code-agent/billing-prev' }],
+    cap.deps,
+  );
+  assert.equal(capResult.reason, 'human_answer_timeout');
+  assert.equal(pending?.reason, 'revision_limit');
+  assert.equal(pending?.branchUrl, undefined);
+
+  const qSandbox = new FakeSandboxProvider({
+    execResult: { summary: 'stuck', artifacts: [], question: 'which?' },
+  });
+  const q = makeDeps(qSandbox, { wait: { actions: [{ type: 'timeout' }] } });
+  let looked = 0;
+  q.deps.git.branchLinks = async () => {
+    looked += 1;
+    return {};
+  };
+  await runCodeAgentWorkflow([baseCoderInput], q.deps);
+  assert.equal(looked, 0);
+});
+
+test('leaving the wait clears ApprovalGroups when approvers were set', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: { summary: 'stuck', artifacts: [], question: 'pick one' },
+  });
+  const { deps, runtime } = makeDeps(sandbox, { wait: { actions: [{ type: 'timeout' }] } });
+  await runCodeAgentWorkflow([{ ...baseCoderInput, approvers: ['group:platform'] }], deps);
+  assert.deepEqual(runtime.upserts[0], { ApprovalPending: [true], ApprovalGroups: ['group:platform'] });
+  assert.deepEqual(runtime.upserts[1], { ApprovalPending: [false], ApprovalGroups: [] });
 });

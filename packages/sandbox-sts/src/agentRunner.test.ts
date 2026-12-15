@@ -157,3 +157,41 @@ test('runAgent serializes same-workspaceKey runs with flock using a fake AgentRu
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('runAgent reads .code-agent/question.md, returns it, and deletes the file', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agent-question-'));
+  try {
+    const workdir = initTempGitRepo(root, 'ws-q', 't1');
+    await mkdir(join(root, 'locks'), { recursive: true });
+    const fakeRunner: AgentRunner = {
+      name: 'fake',
+      async run(input) {
+        await mkdir(join(input.workdir, '.code-agent'), { recursive: true });
+        await writeFile(join(input.workdir, '.code-agent', 'question.md'), 'use v2 client?\n');
+        return { summary: 'asked', bashLog: [] };
+      },
+    };
+    const acts = createSandboxActivities({
+      runner: fakeRunner,
+      heartbeatMs: 500,
+      lockFilePath: key => join(root, 'locks', `${key}.lock`),
+      getContext: () => ({
+        heartbeat: () => {},
+        cancellationSignal: new AbortController().signal,
+      }),
+    });
+    const result = await acts.runAgent({
+      workspaceKey: 'ws-q',
+      subagentType: 'coder',
+      path: workdir,
+      spec: 'change',
+      llmBaseUrl: 'http://orchestrator:8080/v1',
+      runKey: 'rk-1',
+      maxSeconds: 60,
+    });
+    assert.equal(result.question, 'use v2 client?');
+    await assert.rejects(access(join(workdir, '.code-agent', 'question.md')));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

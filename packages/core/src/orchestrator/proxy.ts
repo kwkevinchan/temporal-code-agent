@@ -45,7 +45,7 @@ export class LlmProxy {
     return this.runKeys.issue(runId, ttlMs, maxTokens);
   }
 
-  revoke(runId: string): Promise<{ used: number } | undefined> {
+  revoke(runId: string): Promise<{ used: number; key: string } | undefined> {
     return this.runKeys.revoke(runId);
   }
 

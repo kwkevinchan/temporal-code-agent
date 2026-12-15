@@ -226,7 +226,7 @@ async function startStack(opts: {
   const stores = createMemoryOrchestratorStores(opts.now ? { now: opts.now } : {});
   const gateway = new McpGateway({
     config: loaded.config,
-    runs: runContextFromStore(stores.mcpRuns),
+    runs: runContextFromStore(stores.runs, stores.mcpRuns),
     calls: stores.mcpCalls,
     env,
     maxRequestBytes: opts.maxRequestBytes,
@@ -243,9 +243,8 @@ async function startStack(opts: {
   const mcpUrl = `http://127.0.0.1:${port}/mcp`;
   const acts = orchestratorActivities(proxy, `http://127.0.0.1:${port}/v1`, undefined, undefined, undefined, {}, {
     config: loaded.config,
-    runs: stores.mcpRuns,
     publicUrl: mcpUrl,
-  });
+  }, stores.runs);
   return { stores, proxy, port, mcpUrl, acts, close: () => proxy.close() };
 }
 
@@ -476,7 +475,7 @@ test('expired, revoked and unknown keys are rejected; a disabled gateway is 404'
 
     const tiny = new McpGateway({
       config: parseMcpGatewayConfig({ upstreams: [up('docs', docs.url, ['search'])] }).config,
-      runs: runContextFromStore(stack.stores.mcpRuns),
+      runs: runContextFromStore(stack.stores.runs, stack.stores.mcpRuns),
       calls: stack.stores.mcpCalls,
       maxRequestBytes: 64,
     });
@@ -712,10 +711,11 @@ test('logged params redact the run key and counters survive a reissued key', asy
     });
     assert.notEqual(second.key, first.key);
     assert.equal(second.mcpUrl, stack.mcpUrl);
-    const stored = await stack.stores.mcpRuns.find('run-reissue');
+    const stored = await stack.stores.runs.find('run-reissue');
     assert.equal(stored?.initiator, 'alice');
     assert.equal(stored?.verified, true);
     assert.deepEqual(stored?.upstreams, ['docs']);
+    assert.equal(stored?.trigger, 'automatic');
     const stale = await post(stack.port, first.key, rpc('ping'));
     assert.equal(stale.status, 401);
     docs.mode.current = { kind: 'text', text: 'again' };
@@ -725,6 +725,39 @@ test('logged params redact the run key and counters survive a reissued key', asy
     const record = await stack.stores.runKeys.findByKey(second.key);
     assert.deepEqual(Object.keys(record ?? {}).sort(), ['expiresAt', 'key', 'maxTokens', 'revoked', 'runId', 'used']);
     assert.equal(record?.used, 0);
+  } finally {
+    await stack.close();
+    await docs.close();
+  }
+});
+
+test('after the first key TTL a reissue keeps RunContextSource recognizing the run', async () => {
+  const docs = await startUpstream({ tools: [{ name: 'search', inputSchema: { type: 'object' } }] });
+  let clock = 1_000_000;
+  const stack = await startStack({
+    now: () => clock,
+    access: { default: ['docs'], unverified: [] },
+    upstreams: [up('docs', docs.url, ['search'])],
+  });
+  const source = runContextFromStore(stack.stores.runs, stack.stores.mcpRuns);
+  try {
+    const first = await issue(stack.acts, 'run-ttl', true, 'alice');
+    assert.ok(await source.get('run-ttl'));
+    clock += 61_000;
+    assert.equal(await source.get('run-ttl'), undefined);
+    const second = await stack.acts.issueRunKey({
+      runId: 'run-ttl',
+      ttlSeconds: 60,
+      maxTokens: 1_000,
+      mcp: { verified: true, requestedBy: 'alice' },
+    });
+    assert.notEqual(second.key, first.key);
+    const again = await source.get('run-ttl');
+    assert.equal(again?.initiator, 'alice');
+    assert.equal(again?.verified, true);
+    docs.mode.current = { kind: 'text', text: 'ok' };
+    const listed = await post(stack.port, second.key, rpc('tools/list'));
+    assert.ok((listed.json?.result?.tools ?? []).length > 0);
   } finally {
     await stack.close();
     await docs.close();
@@ -748,15 +781,15 @@ test('issueRunKey returns mcpUrl only when the stored upstream list is non-empty
     assert.equal(verified.mcpUrl, stack.mcpUrl);
     const open = await issue(stack.acts, 'has-notes', false, 'carol');
     assert.equal(open.mcpUrl, stack.mcpUrl);
-    assert.deepEqual((await stack.stores.mcpRuns.find('has-notes'))?.upstreams, ['notes']);
+    assert.deepEqual((await stack.stores.runs.find('has-notes'))?.upstreams, ['notes']);
 
     const none = await issue(closed.acts, 'no-up', false, 'carol');
     assert.equal(none.mcpUrl, undefined);
-    assert.deepEqual((await closed.stores.mcpRuns.find('no-up'))?.upstreams, []);
+    assert.deepEqual((await closed.stores.runs.find('no-up'))?.upstreams, []);
 
     const omitted = await stack.acts.issueRunKey({ runId: 'omitted', ttlSeconds: 30, maxTokens: 10 });
     assert.equal(omitted.mcpUrl, undefined);
-    assert.equal(await stack.stores.mcpRuns.find('omitted'), undefined);
+    assert.equal(await stack.stores.runs.find('omitted'), undefined);
 
     const bare = orchestratorActivities(stack.proxy, `http://127.0.0.1:${stack.port}/v1`);
     const noRuntime = await bare.issueRunKey({
@@ -766,7 +799,7 @@ test('issueRunKey returns mcpUrl only when the stored upstream list is non-empty
       mcp: { verified: true, requestedBy: 'alice' },
     });
     assert.equal(noRuntime.mcpUrl, undefined);
-    assert.equal(await stack.stores.mcpRuns.find('no-runtime'), undefined);
+    assert.equal(await stack.stores.runs.find('no-runtime'), undefined);
   } finally {
     await stack.close();
     await closed.close();
@@ -789,9 +822,10 @@ test('runs without a ticket are automatic: no token-exchange upstream, and no in
     // input.aiChat.requestedBy is caller-supplied; without a verified grant it is never the initiator.
     const auto = await issue(stack.acts, 'run-auto', false, 'user:default/mallory');
     assert.equal(auto.mcpUrl, stack.mcpUrl);
-    const stored = await stack.stores.mcpRuns.find('run-auto');
+    const stored = await stack.stores.runs.find('run-auto');
     assert.equal(stored?.initiator, null);
     assert.equal(stored?.verified, false);
+    assert.equal(stored?.trigger, 'automatic');
 
     const viaAuto = await post(stack.port, auto.key, rpc('tools/call', { name: 'people__lookup', arguments: {} }));
     assert.equal(viaAuto.json?.result?.isError, true);

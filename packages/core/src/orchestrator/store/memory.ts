@@ -14,6 +14,10 @@ import type {
   OrchestratorStores,
   RunKeyRecord,
   RunKeyStore,
+  RunRecord,
+  RunRegister,
+  RunStore,
+  RunWaitState,
 } from './types';
 import { MCP_CALL_RETENTION_MS } from './types';
 
@@ -64,11 +68,11 @@ export class MemoryRunKeyStore implements RunKeyStore {
     return { used: run.used, maxTokens: run.maxTokens };
   }
 
-  async revoke(runId: string): Promise<{ used: number } | undefined> {
+  async revoke(runId: string): Promise<{ used: number; key: string } | undefined> {
     const run = this.runs.get(runId);
     if (!run) return undefined;
     run.revoked = true;
-    return { used: run.used };
+    return { used: run.used, key: run.key };
   }
 
   async sweepExpired(nowMs = this.now()): Promise<number> {
@@ -100,8 +104,12 @@ export class MemoryJtiStore implements JtiStore {
   }
 }
 
-function copyRun(record: McpRunRecord): McpRunRecord {
+function copyMcpRun(record: McpRunRecord): McpRunRecord {
   return { ...record, upstreams: [...record.upstreams] };
+}
+
+function copyRun(record: RunRecord): RunRecord {
+  return { ...record, upstreams: [...record.upstreams], extra: { ...record.extra } };
 }
 
 export class MemoryMcpRunStore implements McpRunStore {
@@ -111,7 +119,7 @@ export class MemoryMcpRunStore implements McpRunStore {
 
   async register(input: McpRunRegister): Promise<McpRunRecord> {
     const existing = this.runs.get(input.runId);
-    if (existing) return copyRun(existing);
+    if (existing) return copyMcpRun(existing);
     const record: McpRunRecord = {
       runId: input.runId,
       initiator: input.initiator,
@@ -120,13 +128,78 @@ export class MemoryMcpRunStore implements McpRunStore {
       expiresAt: this.now() + input.ttlMs,
     };
     this.runs.set(input.runId, record);
-    return copyRun(record);
+    return copyMcpRun(record);
   }
 
   async find(runId: string): Promise<McpRunRecord | undefined> {
     const record = this.runs.get(runId);
     if (!record || record.expiresAt <= this.now()) return undefined;
+    return copyMcpRun(record);
+  }
+
+  async sweepExpired(nowMs = this.now()): Promise<number> {
+    return dropExpired(this.runs, record => record.expiresAt, nowMs);
+  }
+}
+
+export class MemoryRunStore implements RunStore {
+  private readonly runs = new Map<string, RunRecord>();
+
+  constructor(private readonly now: () => number = Date.now) {}
+
+  async register(input: RunRegister): Promise<RunRecord> {
+    const existing = this.runs.get(input.runId);
+    if (existing) return copyRun(existing);
+    const record: RunRecord = {
+      runId: input.runId,
+      trigger: input.trigger,
+      initiator: input.initiator,
+      verified: input.verified,
+      upstreams: [...input.upstreams],
+      maxTokens: input.maxTokens,
+      usedTokens: 0,
+      accumulatedKey: null,
+      waiting: false,
+      waitReason: null,
+      expiresAt: this.now() + input.ttlMs,
+      extra: {},
+    };
+    this.runs.set(input.runId, record);
     return copyRun(record);
+  }
+
+  async find(runId: string, options?: { includeExpired?: boolean }): Promise<RunRecord | undefined> {
+    const record = this.runs.get(runId);
+    if (!record) return undefined;
+    if (!options?.includeExpired && record.expiresAt <= this.now()) return undefined;
+    return copyRun(record);
+  }
+
+  async extendExpiry(runId: string, ttlMs: number): Promise<void> {
+    const record = this.runs.get(runId);
+    if (!record) return;
+    record.expiresAt = Math.max(record.expiresAt, this.now() + ttlMs);
+  }
+
+  async accumulateUsage(runId: string, key: string, used: number): Promise<{ usedTokens: number } | undefined> {
+    const record = this.runs.get(runId);
+    if (!record) return undefined;
+    if (record.accumulatedKey === key) return { usedTokens: record.usedTokens };
+    record.usedTokens += used;
+    record.accumulatedKey = key;
+    return { usedTokens: record.usedTokens };
+  }
+
+  async setWaiting(runId: string, waiting: RunWaitState | null): Promise<void> {
+    const record = this.runs.get(runId);
+    if (!record) return;
+    if (waiting === null) {
+      record.waiting = false;
+      record.waitReason = null;
+      return;
+    }
+    record.waiting = waiting.waiting;
+    record.waitReason = waiting.reason;
   }
 
   async sweepExpired(nowMs = this.now()): Promise<number> {
@@ -263,6 +336,7 @@ export function createMemoryOrchestratorStores(
   const jtis = new MemoryJtiStore(now);
   const mcpRuns = new MemoryMcpRunStore(now);
   const mcpCalls = new MemoryMcpCallLogStore(now);
+  const runs = new MemoryRunStore(now);
 
   return {
     kind: 'memory',
@@ -271,15 +345,17 @@ export function createMemoryOrchestratorStores(
     jtis,
     mcpRuns,
     mcpCalls,
+    runs,
     async sweepExpired(nowMs = now()) {
-      const [rk, p, j, runs, calls] = await Promise.all([
+      const [rk, p, j, mcp, calls, runRows] = await Promise.all([
         runKeys.sweepExpired(nowMs),
         patches.sweep(undefined, nowMs).then(r => r.length),
         jtis.sweepExpired(nowMs),
         mcpRuns.sweepExpired(nowMs),
         mcpCalls.sweepExpired(nowMs),
+        runs.sweepExpired(nowMs),
       ]);
-      return { runKeys: rk, patches: p, jtis: j, mcpRuns: runs, mcpCalls: calls };
+      return { runKeys: rk, patches: p, jtis: j, mcpRuns: mcp, mcpCalls: calls, runs: runRows };
     },
     async close() {},
   };

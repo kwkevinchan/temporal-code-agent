@@ -57,6 +57,12 @@ grant:
   existingSecret: '' # Secret with ASYNC_TASK_GRANT_SECRET (and optionally ASYNC_TASK_GRANT_AUDIENCE)
   allowUnverifiedRuns: false
 
+# Upsert ApprovalPending / ApprovalGroups when a run waits for a human.
+# Default on. Set false when the Temporal namespace has not registered those
+# attributes: an upsert of an unknown attribute fails the workflow task and
+# retries forever.
+upsertSearchAttributes: true
+
 orchestrator:
   # More than one replica needs store.type=postgres.
   replicas: 1

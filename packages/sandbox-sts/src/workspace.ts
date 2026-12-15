@@ -108,6 +108,9 @@ export type WrittenPatch = {
   sha256: string;
 };
 
+/** Question file the coder writes when it needs a human; kept out of the patch. */
+const QUESTION_PATH = '.code-agent/question.md';
+
 /**
  * Stages everything changed since the base commit and streams a binary-safe
  * patch to `patchPath`, computing its byte length and SHA-256 on the fly.
@@ -118,7 +121,8 @@ export async function writePatchFile(
   patchPath: string,
   maxBytes = DEFAULT_MAX_PATCH_BYTES,
 ): Promise<WrittenPatch | undefined> {
-  await git(worktreePath, 'add', '-A');
+  await git(worktreePath, 'add', '-A', '--', '.', `:(exclude)${QUESTION_PATH}`);
+  await git(worktreePath, 'reset', '-q', 'HEAD', '--', QUESTION_PATH).catch(() => undefined);
   const hash = createHash('sha256');
   const out = createWriteStream(patchPath);
   let bytes = 0;

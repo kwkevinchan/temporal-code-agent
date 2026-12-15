@@ -1,4 +1,10 @@
-import { BRANCH_RE, isAgentBranch, MAX_SPEC_CHARS } from './config';
+import {
+  BRANCH_RE,
+  isAgentBranch,
+  MAX_APPROVERS,
+  MAX_HUMAN_ANSWER_TIMEOUT_HOURS,
+  MAX_SPEC_CHARS,
+} from './config';
 import { truncateHeadTail } from './truncate';
 
 export type Envelope = {
@@ -24,6 +30,13 @@ export type CodeAgentInput = Envelope & {
   targetBranch?: string;
   /** Max code-agent commits on `targetBranch` not in `baseBranch` (default 3, max 10). */
   maxRevisions?: number;
+  /**
+   * Who may answer a human wait (`group:` or `user:` refs). Copied to the
+   * `ApprovalGroups` search attribute when the run waits.
+   */
+  approvers?: string[];
+  /** Override the 12h human-answer wait; must be > 0 and < 24. */
+  humanAnswerTimeoutHours?: number;
 };
 
 const FIELDS = ['subagentType', 'workspaceKey', 'repo', 'baseBranch', 'spec'] as const;
@@ -101,6 +114,35 @@ export function readInput(args: unknown[]): CodeAgentInput {
     }
     return value;
   });
+  const approvers = optional(body.approvers, value => {
+    if (!Array.isArray(value) || value.length === 0 || value.length > MAX_APPROVERS) {
+      throw new Error(`approvers must be a non-empty array of at most ${MAX_APPROVERS} group: or user: refs`);
+    }
+    const refs = value.map((entry, index) => {
+      if (typeof entry !== 'string') {
+        throw new Error(`approvers[${index}] must be a string starting with group: or user:`);
+      }
+      const trimmed = entry.trim();
+      if (!/^(group|user):.+$/.test(trimmed)) {
+        throw new Error(`approvers[${index}] must start with group: or user: and have a non-empty name`);
+      }
+      return trimmed;
+    });
+    return refs;
+  });
+  const humanAnswerTimeoutHours = optional(body.humanAnswerTimeoutHours, value => {
+    if (
+      typeof value !== 'number' ||
+      !Number.isFinite(value) ||
+      value <= 0 ||
+      value >= MAX_HUMAN_ANSWER_TIMEOUT_HOURS
+    ) {
+      throw new Error(
+        `humanAnswerTimeoutHours must be a number > 0 and < ${MAX_HUMAN_ANSWER_TIMEOUT_HOURS}`,
+      );
+    }
+    return value;
+  });
   const spec = truncateHeadTail(body.spec as string, MAX_SPEC_CHARS);
 
   return {
@@ -114,5 +156,7 @@ export function readInput(args: unknown[]): CodeAgentInput {
     ...(maxVerifyAttempts !== undefined ? { maxVerifyAttempts } : {}),
     ...(targetBranch ? { targetBranch } : {}),
     ...(maxRevisions !== undefined ? { maxRevisions } : {}),
+    ...(approvers ? { approvers } : {}),
+    ...(humanAnswerTimeoutHours !== undefined ? { humanAnswerTimeoutHours } : {}),
   };
 }

@@ -50,11 +50,11 @@ export async function startOrchestrator(options: StartOrchestratorOptions = {}):
     const publicMcpUrl = deriveMcpPublicUrl(llmPublicUrl, env.MCP_PUBLIC_URL);
     mcpGateway = new McpGateway({
       config: loadedMcp.config,
-      runs: runContextFromStore(stores.mcpRuns),
+      runs: runContextFromStore(stores.runs, stores.mcpRuns),
       calls: stores.mcpCalls,
       env,
     });
-    mcpRuntime = { config: loadedMcp.config, runs: stores.mcpRuns, publicUrl: publicMcpUrl };
+    mcpRuntime = { config: loadedMcp.config, publicUrl: publicMcpUrl };
     const names = loadedMcp.config.upstreams.map(upstream => upstream.name);
     console.log(`MCP gateway enabled (${names.length ? names.join(', ') : 'no upstreams'})`);
   }
@@ -91,6 +91,7 @@ export async function startOrchestrator(options: StartOrchestratorOptions = {}):
         namespace,
       },
       mcpRuntime,
+      stores.runs,
     ),
   });
   try {

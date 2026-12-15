@@ -87,6 +87,40 @@ test('writePatchFile streams >2 MB patches with sha256 and enforces maxBytes', a
   }
 });
 
+test('writePatchFile excludes .code-agent/question.md from the staged diff', async () => {
+  const { writePatchFile } = await import('./workspace');
+  const repoDir = mkdtempSync(join(tmpdir(), 'ws-question-'));
+  const patchPath = `${repoDir}.patch`;
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'test',
+    GIT_AUTHOR_EMAIL: 'test@example.com',
+    GIT_COMMITTER_NAME: 'test',
+    GIT_COMMITTER_EMAIL: 'test@example.com',
+  };
+  try {
+    await run('git', ['init', '-b', 'main'], { cwd: repoDir, env: gitEnv });
+    await writeFile(join(repoDir, 'README.md'), 'hello\n');
+    await run('git', ['add', '-A'], { cwd: repoDir, env: gitEnv });
+    await run('git', ['commit', '-m', 'init'], { cwd: repoDir, env: gitEnv });
+
+    await mkdir(join(repoDir, '.code-agent'), { recursive: true });
+    await writeFile(join(repoDir, '.code-agent', 'question.md'), 'which API?\n');
+    await writeFile(join(repoDir, 'src.ts'), 'export const n = 1;\n');
+    const written = await writePatchFile(repoDir, patchPath);
+    assert.ok(written);
+    const patch = await readFile(written.filePath, 'utf8');
+    assert.match(patch, /src\.ts/);
+    assert.equal(patch.includes('question.md'), false);
+    assert.equal(patch.includes('which API'), false);
+    const question = await readFile(join(repoDir, '.code-agent', 'question.md'), 'utf8');
+    assert.equal(question, 'which API?\n');
+  } finally {
+    await rm(repoDir, { recursive: true, force: true });
+    await rm(patchPath, { force: true });
+  }
+});
+
 test('prepare checks out checkoutBranch from a private-repo bundle instead of baseBranch', async () => {
   const { prepare } = await import('./workspace');
   const seedDir = mkdtempSync(join(tmpdir(), 'ws-prepare-seed-'));

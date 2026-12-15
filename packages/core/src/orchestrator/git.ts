@@ -402,3 +402,27 @@ export async function countAgentRevisions(
     throw error;
   }
 }
+
+/**
+ * Links to `branch` and its open PR/MR, without cloning. Best effort: when the
+ * PR/MR lookup fails, only the branch link is returned.
+ */
+export async function branchLinksFor(
+  input: { repo: string; baseBranch: string; branch: string },
+  options: GitOperationOptions = {},
+): Promise<{ branchUrl?: string; changeUrl?: string }> {
+  const host = options.host ?? hostFromEnv();
+  const links: { branchUrl?: string; changeUrl?: string } = {};
+  try {
+    links.branchUrl = host.branchUrls(input.repo, input.baseBranch, input.branch).branchUrl;
+  } catch {
+    // Keep going: links are informational.
+  }
+  try {
+    const change = await host.findChange(input.repo, input.branch);
+    if (change.changeUrl) links.changeUrl = change.changeUrl;
+  } catch {
+    // Keep going: links are informational.
+  }
+  return links;
+}

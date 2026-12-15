@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
-import { buildOpenCodeConfig } from './openCodeRunner';
+import { buildOpenCodeConfig, PROMPTS } from './openCodeRunner';
 
 const runKey = 'rk-test-key-value';
 const base = { llmBaseUrl: 'http://orchestrator:8080/v1', runKey };
@@ -43,4 +43,9 @@ test('OpenCode config adds a remote MCP block that substitutes the run key from 
     () => buildOpenCodeConfig({ ...base, role: 'coder', mcpUrl: `http://orchestrator.example/mcp/${runKey}` }),
     /must not inline the run key/,
   );
+});
+
+test('coder prompt tells the agent to write .code-agent/question.md only when stuck', () => {
+  assert.match(PROMPTS.coder, /\.code-agent\/question\.md/);
+  assert.match(PROMPTS.coder, /only when you are stuck/);
 });
