@@ -1099,3 +1099,48 @@ test('readInput rejects invalid approvers used by the wait tests', () => {
   assert.throws(() => readInput([{ ...baseCoderInput, approvers: ['platform'] }]), /approvers/);
 });
 
+
+test('humanAnswer that arrives while the key is revoked before the wait is kept', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: (_handle, _input, call) =>
+      call === 1
+        ? { summary: 'stuck', artifacts: [], question: 'which?' }
+        : { summary: 'done', artifacts: [], patchRef: samplePatchRef },
+    verifyResult: { passed: true, steps: [{ command: 'npm test', ok: true, exitCode: 0, output: 'ok' }] },
+  });
+  const { deps, calls, runtime } = makeDeps(sandbox, {
+    wait: { actions: [{ type: 'timeout' }] },
+  });
+  const revoke = deps.orchestrator.revokeRunKey.bind(deps.orchestrator);
+  let answeredDuringRevoke = false;
+  deps.orchestrator.revokeRunKey = async args => {
+    if (!answeredDuringRevoke && calls.issued.length === 1) {
+      answeredDuringRevoke = true;
+      runtime.fireAnswer({ answer: 'during revoke' });
+    }
+    return revoke(args);
+  };
+  const result = await runCodeAgentWorkflow([baseCoderInput], deps);
+  assert.equal(answeredDuringRevoke, true);
+  assert.equal(sandbox.executed.length, 2);
+  assert.match(sandbox.executed[1].input.spec, /during revoke/);
+  assert.equal(calls.pushed.length, 1);
+  assert.ok(result.summary.includes('done'));
+});
+
+test('stopRun during a passing round ends with a stopped conclusion that does not claim verify failed', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: { summary: 'edit', artifacts: [], patchRef: samplePatchRef },
+    verifyResult: { passed: true, steps: [{ command: 'npm test', ok: true, exitCode: 0, output: 'ok' }] },
+  });
+  const { deps, runtime } = makeDeps(sandbox);
+  const originalExec = deps.sandboxProvider.exec.bind(deps.sandboxProvider);
+  deps.sandboxProvider.exec = async (handle, input) => {
+    runtime.fireStop({ stoppedBy: 'user:erin' });
+    return originalExec(handle, input);
+  };
+  const result = await runCodeAgentWorkflow([baseCoderInput], deps);
+  assert.equal(result.reason, 'stopped');
+  assert.match(result.summary, /user:erin/);
+  assert.doesNotMatch(result.summary, /驗證失敗/);
+});

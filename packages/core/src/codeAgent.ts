@@ -147,7 +147,7 @@ function stoppedDuringRun(session: AskHumanSession, artifacts: Artifact[]): Code
   return {
     summary: waitEndedSummary(
       'stopped',
-      { reason: 'verify_failed', question: '' },
+      { reason: 'agent_question', question: '' },
       { stoppedBy: session.stop.stoppedBy, stopReason: session.stop.reason },
     ),
     artifacts,
@@ -263,6 +263,9 @@ export async function runCodeAgentWorkflow(
   async function waitForHuman(pending: PendingQuestion): Promise<SharedWaitOutcome<HumanAnswer>> {
     session.pending = pending;
     session.answer = undefined;
+    // Accept answers from here on: a humanAnswer that arrives while the key is
+    // being revoked must not be dropped as "not waiting".
+    session.waiting = true;
     if (issued) {
       await revokeKey({ waiting: true, reason: pending.reason });
     }
