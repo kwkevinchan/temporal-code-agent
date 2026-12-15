@@ -1,0 +1,26 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [0.1.0] - Unreleased
+
+See [Upgrading from v0.0.1 to v0.1.0](./docs/upgrading.md) before deploying—register `ApprovalPending` (`Bool`) and `ApprovalGroups` (`KeywordList`) on your Temporal namespace, or set `upsertSearchAttributes: false`.
+
+### Added
+
+- Revise mode for `coder` runs (`targetBranch` fast-forward push to existing `code-agent/*` branches, `maxRevisions` cap, and `MAX_SPEC_CHARS` head/tail spec truncation) — [Revise mode](./docs/revise-and-human-wait.md#revise-mode).
+- Stateless MCP Streamable HTTP gateway (`POST /mcp`) on the orchestrator proxy with `none` and `static` upstream authentication, per-action and unverified access lists, call and byte limits, 30-day redacted call logs, and `<untrusted-content>` wrapping — [MCP gateway](./docs/mcp-gateway.md).
+- Human wait states for `coder` runs (`verify_failed`, `revision_limit`, and `.code-agent/question.md` `agent_question`) with the `pendingQuestion` query, `humanAnswer` and `stopRun` signals, `ApprovalPending` / `ApprovalGroups` search attributes, and `UPSERT_SEARCH_ATTRIBUTES` toggle — [Human wait](./docs/revise-and-human-wait.md#human-wait).
+- Revise-mode CI triggers for GitHub Actions and GitLab CI, plus Backstage `TemporalWorkflow` signal and Approval Drawer definitions — [Triggering revise runs](./docs/revise-and-human-wait.md#triggering-revise-runs).
+- OAuth 2.0 user token exchange for MCP upstreams (`TOKEN_EXCHANGE_ENABLED` master switch, encrypted JWE user tickets, wait-loop token refresh, and `ReauthPending` / `reauth` re-login wait) — [Token exchange](./docs/token-exchange.md).
+- Per-call human approval for MCP write tools (`writeApproval: "per-call"`, SHA-256 `argsHash` argument binding, and single-use execution) — [Untrusted results and write tools](./docs/mcp-gateway.md#untrusted-results-and-write-tools).
+- Cross-repository read-only access (`REPO_ACCESS_ENABLED`, `GIT_WRITABLE_REPOS` / `GIT_READABLE_REPOS` allowlists, `request_repo_access` MCP tool, isolated `<WORKSPACE_ROOT>/refs/...` checkouts, and repository grant/download audit tables) — [Read-only repository access](./docs/repository-access.md).
+- Repository memory proposals from finished `coder` runs (`REPO_MEMORY_ENABLED`, `REPO_MEMORY_MODEL`, `.ai-chat/memory/*.md` path-scoped notes, and post-push fast-forward memory commits on `code-agent/*` branches) — [Repository memory](./docs/repository-memory.md).
+- Two-stage Backstage user token exchange (`twoStageExchange`, `backstageAuthUrl`) via Backstage's `keycloak-bearer` auth provider (`authorizedParties` and Keycloak self audience mapper) and Backstage Knowledge MCP upstream sample — [Two-stage Backstage token exchange](./docs/token-exchange.md#two-stage-backstage-token-exchange).
+- Full environment variable and Helm chart reference, `v0.0.1` → `v0.1.0` upgrade guide, and CI documentation checker — [Configuration reference](./docs/configuration.md) and [Upgrading](./docs/upgrading.md).
+
+## [0.0.1] - 2026-12-14
+
+- Initial release.
