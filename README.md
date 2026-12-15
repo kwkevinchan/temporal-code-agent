@@ -144,8 +144,8 @@ While waiting:
   across keys; the new key's `maxTokens` is the remaining budget. The sandbox handle is kept
   while waiting (only the final cleanup kills it). If the shard is gone after the wait, the
   workflow fails with `SandboxLostDuringWait`.
-- A run that has a user ticket refreshes it on a timer during this wait (and during the
-  re-login wait below) so an idle session does not drop the refresh token. The interval is
+- A run that has a user ticket refreshes it on every tick of this wait (and of the
+  re-login wait below) so an idle session does not drop the refresh token. The tick interval is
   `TOKEN_EXCHANGE_REFRESH_INTERVAL` (default 10 minutes).
 
 ## Grant Verification
@@ -257,7 +257,7 @@ If the refresh token is rejected, the tool call returns `Authorization expired; 
 - Query `pendingReauth` returns `{ upstream, at }` while waiting.
 - Signal `reauth` with `{ ticket }` (ciphertext). The signal name has to be allowed by the Temporal plugin signal allow-list (`temporal.control.allowedSignals`). A ticket that does not match this run's workflow id, `requestedBy`, and a `user` or `model` trigger is ignored and logged without its contents. A valid ticket replaces the stored ciphertext, clears the mark, and the same sandbox continues with a note that authorization was renewed.
 - The wait uses `humanAnswerTimeoutHours` (default 12). On timeout the mark and the ticket are cleared and the run continues without user authorization; later token-exchange calls return the no-authorization error. `stopRun` ends the wait the same way it ends a human wait.
-- While a run with a ticket is in the human wait, the write-approval wait, or this wait, the token is refreshed every `TOKEN_EXCHANGE_REFRESH_INTERVAL` (default 10 minutes; Helm `tokenExchange.refreshIntervalSeconds`). A failed refresh marks the run for a sign-in.
+- While a run with a ticket is in the human wait, the write-approval wait, or this wait, the token is refreshed on every tick, spaced by `TOKEN_EXCHANGE_REFRESH_INTERVAL` (default 10 minutes; Helm `tokenExchange.refreshIntervalSeconds`). If the refresh is rejected (`invalid_grant`), the run is marked for a sign-in.
 
 If a re-login and pending write approvals are both due after the same round, the re-login wait runs first, then the write-approval wait.
 
