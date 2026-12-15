@@ -9,8 +9,8 @@ This guide covers `codeAgentWorkflow` inputs, revise mode on existing `code-agen
 | Field | Required | Default / constraint | Description |
 |---|---|---|---|
 | `subagentType` | Yes | `"researcher"` or `"coder"` | `researcher` runs read-only Q&A without modifying files or pushing; `coder` edits files, runs verification, and pushes a `code-agent/*` branch. |
-| `workspaceKey` | Yes | Non-empty string | Routing and locking key; runs sharing a `workspaceKey` map to the same sandbox shard via rendezvous hashing and serialize worktree access. |
-| `repo` | Yes | `owner/name` (or multi-level `group/subgroup/project` on GitLab) | Target repository; must be readable (`researcher`) or writable (`coder`) on the orchestrator. |
+| `workspaceKey` | Yes | `^[a-z0-9][a-z0-9-]{0,62}$` (1–63 chars: lowercase letters, digits, and `-`, starting with a letter or digit) | Routing and locking key; runs sharing a `workspaceKey` map to the same sandbox shard via rendezvous hashing and serialize worktree access. Uppercase letters or underscores (such as `PR-42` or `pr_42`) fail sandbox validation. |
+| `repo` | Yes | `owner/name` (exactly one `/`; segments match `[A-Za-z0-9_.-]+`, not `.` or `..`) | Target repository; must be readable (`researcher`) or writable (`coder`) on the orchestrator. Multi-level nested GitLab groups (such as `group/subgroup/project`) are not supported by sandbox workspace validation. |
 | `baseBranch` | Yes | Valid git branch name | Branch to branch from (new PR/MR) or the PR/MR's target branch (revise mode). Cannot start with `code-agent/` when `targetBranch` is set. |
 | `spec` | Yes | Truncated to `MAX_SPEC_CHARS` (`32000`) | Task instructions, question, or review/CI feedback for the agent. |
 | `verifyCommands` | No | `.code-agent.json` `verify`, or `package.json` auto-detection | Explicit shell commands run after each `coder` edit round. |
@@ -30,7 +30,7 @@ Use revise mode when a `coder` run has already opened a `code-agent/*` branch an
 - Set `baseBranch` to the pull or merge request's **base/target branch** (for example `main`). `readInput` rejects a `code-agent/*` value in `baseBranch` when `targetBranch` is set so the revision counter cannot be bypassed.
 - Set `targetBranch` to the pull or merge request's **`code-agent/*` head/source branch** (matching `^code-agent/[A-Za-z0-9._/-]+$`, without `..`). `targetBranch` is rejected for `researcher` runs.
 - Reuse a consistent `workspaceKey` across revisions of the same change (for example `pr-42` or `mr-17`).
-- During workspace preparation, the sandbox checks out `targetBranch` from the repository bundle instead of `baseBranch`.
+- During workspace preparation, the sandbox checks out `targetBranch` instead of `baseBranch` (from the orchestrator's `/bundle` endpoint when `sourceFor` returns a `bundleUrl`, or directly from `https://github.com/<owner>/<name>.git` when no bundle URL is used).
 - When verification passes, `pushAndOpenPR` commits with the `code-agent` identity (`code-agent <code-agent@users.noreply.github.com>`), performs a **fast-forward push** to `targetBranch`, and looks up the existing open PR/MR (`findChange`) instead of creating a new one. If another push moved `targetBranch` while the run was executing, the non-fast-forward push fails cleanly without force-pushing.
 
 ### Revision cap (`maxRevisions`)
@@ -95,13 +95,13 @@ Instead of failing or exiting immediately, a run pauses in Temporal and waits fo
 
 - **Query `pendingQuestion`**: returns `{ reason, question, lastVerify?, branchUrl?, changeUrl? }` while the run is waiting, or `undefined` when not waiting. When `targetBranch` is set, the orchestrator populates `branchUrl` and `changeUrl` (when an open PR/MR exists) so reviewers can open the branch or PR/MR directly from the prompt.
 - **Signal `humanAnswer` (`{ answer, answeredBy? }`)**:
-  - `answer` must be a non-empty string (`answeredBy`, if present, is trimmed and self-reported). Signals arriving when the workflow is not waiting, or duplicate signals after the first valid answer, are ignored.
+  - `answer` is required and must contain at least one non-whitespace character; if `answeredBy` is supplied, it must also contain at least one non-whitespace character (`answeredBy` is trimmed and self-reported). If either `answer` or `answeredBy` is empty or whitespace-only, **the entire `humanAnswer` signal is ignored as malformed** and the run stays in the wait. Signals arriving when the workflow is not waiting, or duplicate signals after the first valid answer, are also ignored.
   - For `verify_failed`, `revision_limit`, and `agent_question`, the reply is formatted as `## Human answer` (or `## Human answer (<answeredBy>)`) and appended to `spec` in workflow history only—question answer text is never written to the orchestrator database.
   - For `write_approval` and `repo_access`, one reply decides every pending item captured for that wait. A trimmed reply starting with `approve`, `approved`, `yes`, or `ok` (case-insensitive, standing alone or followed by whitespace or punctuation, so `okay` or `yesterday` do not match), or starting with `核准` or `同意`, approves all pending items; anything else rejects all of them using the trimmed reply as the rejection reason. The next round's prompt receives `## Write approval` and/or `## Repository access`.
 - **Signal `stopRun` (`{ reason?, stoppedBy? }`)**:
-  - Ends the run without pushing. An optional `reason` must contain at least one non-whitespace character (a whitespace-only `reason` is ignored as malformed).
-  - If `stopRun` arrives during a wait, the wait exits immediately. For `write_approval` and `repo_access`, `stopRun` aborts the run without marking pending requests approved or rejected.
-  - If `stopRun` arrives while an agent round is actively running, the current round finishes first and the workflow exits without pushing.
+  - Ends the run without pushing. Both `reason` and `stoppedBy` are optional (an empty `{}` or omitted payload is accepted), but if either `reason` or `stoppedBy` is present and is empty or whitespace-only, **the entire `stopRun` signal is ignored as malformed and the run does not stop**.
+  - If a valid `stopRun` arrives during a wait, the wait exits immediately. For `write_approval` and `repo_access`, `stopRun` ends the run without marking pending requests approved or rejected.
+  - If a valid `stopRun` arrives while an agent round is actively running, the current round finishes first and the workflow exits without pushing.
 
 ### Search attributes
 

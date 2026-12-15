@@ -55,7 +55,7 @@ When `REPO_MEMORY_ENABLED` is on for a `coder` run (`researcher` prompts are nev
 After `pushAndOpenPR` succeeds on a `coder` run:
 
 - The workflow schedules a single `proposeRepoMemory` activity (~3-minute timeout, non-fatal: any error is logged and **never fails the workflow run**).
-- The activity is skipped altogether for `researcher` runs, runs that made no code changes, runs that stopped, timed out, or failed verification, runs where the coder wrote no candidate learnings, and reserved `code-agent/memory*` branches (preventing extraction loops).
+- The activity is skipped altogether for `researcher` runs, runs that made no code changes, runs that stopped, timed out, or failed verification, runs where the coder wrote no candidate learnings, and reserved memory branches matching `^code-agent\/memory(?:$|[-/])` (`code-agent/memory`, `code-agent/memory-*`, or `code-agent/memory/*`), preventing extraction loops.
 - `proposeRepoMemory` reads the existing `.ai-chat/memory/*.md` files from the branch that was just pushed, calls the OpenAI-compatible `/chat/completions` endpoint (`REPO_MEMORY_MODEL` or `LLM_MODEL`), and validates the model response as untrusted output:
   - Strict JSON schema, capped at **5 entries** per run and **4000 characters** per entry body.
   - Validates file names (`^[a-z0-9][a-z0-9-]{0,63}\.md$`), path globs, and title length.

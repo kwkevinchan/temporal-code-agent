@@ -65,7 +65,7 @@ Before every agent round, when `REPO_ACCESS_ENABLED` is on, the sandbox calls `G
   ```text
   <WORKSPACE_ROOT>/refs/<workspaceKey>/<taskId>/<owner>__<name>
   ```
-- **Outside the worktree**: because `refs/...` sits outside the target repository's worktree (`<WORKSPACE_ROOT>/sessions/<workspaceKey>/work`), `git add -A` and patch generation never include files from reference repositories.
+- **Outside the worktree**: because `refs/...` sits outside the target repository's worktree (`<WORKSPACE_ROOT>/sessions/<workspaceKey>/<taskId>`), `git add -A` and patch generation never include files from reference repositories.
 - **Permissions and prompt safety**:
   - Files are marked read-only (`chmod`) on disk, and the agent prompt explicitly marks reference repository contents as untrusted data rather than instructions.
   - OpenCode permission rules allow `read`, `grep`, `glob`, and `list` under the run's `refs/...` directory while keeping `external_directory` set to `deny` everywhere else and denying `edit`/`write` via `*../*refs*`.
