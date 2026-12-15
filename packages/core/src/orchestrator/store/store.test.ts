@@ -210,6 +210,7 @@ test('memory lockRun serializes ticket updates and a reissue keeps trigger and t
   const stores = createMemoryOrchestratorStores();
   try {
     await assertTicketLock(stores.runs);
+    await assertWriteApprovalState(stores.runs);
     await assertRunScopeLimits(stores.mcpCalls, 'mem-limits');
   } finally {
     await stores.close();
@@ -431,6 +432,7 @@ test(
       await assert.rejects(storeB.patches.readVerified(ref), (err: NodeJS.ErrnoException) => err.code === 'ENOENT');
 
       await assertTicketLock(storeA.runs, `pg-lock-${Date.now()}`);
+      await assertWriteApprovalState(storeA.runs, `pg-write-${Date.now()}`);
       await assertRunScopeLimits(storeA.mcpCalls, `pg-limits-${Date.now()}`);
     } finally {
       await proxyA.close();
@@ -549,6 +551,66 @@ async function assertTicketLock(runs: RunStore, runId = 'wf/lock') {
   assert.equal(reissued.trigger, 'user');
   assert.equal(reissued.initiator, 'alice');
   assert.equal(reissued.extra.ticket, 'cipher-1');
+}
+
+async function assertWriteApprovalState(runs: RunStore, runId = 'wf/write-approval') {
+  await runs.register({
+    runId,
+    trigger: 'automatic',
+    initiator: 'alice',
+    verified: true,
+    upstreams: ['docs'],
+    maxTokens: 100,
+    ttlMs: 60_000,
+  });
+  const pending = [
+    {
+      id: 'a1',
+      upstream: 'docs',
+      tool: 'publish',
+      arguments: { title: 'notes', n: 1 },
+      requestedAt: '2026-12-15T00:00:00.000Z',
+      status: 'pending',
+    },
+  ];
+  await runs.lockRun(runId, async record => ({
+    result: true,
+    update: { extra: { ...(record?.extra ?? {}), writeApprovals: pending } },
+  }));
+  const stored = await runs.find(runId);
+  assert.deepEqual(stored?.extra.writeApprovals, pending);
+  await runs.lockRun(runId, async record => {
+    const list = Array.isArray(record?.extra.writeApprovals) ? record.extra.writeApprovals : [];
+    return {
+      result: true,
+      update: {
+        extra: {
+          ...(record?.extra ?? {}),
+          ticket: 'cipher-keep',
+          writeApprovals: list.map(item => {
+            const row = item as { id?: string };
+            return row.id === 'a1' ? { ...row, status: 'approved', answeredBy: 'user:erin' } : item;
+          }),
+        },
+      },
+    };
+  });
+  const decided = await runs.find(runId);
+  assert.equal(decided?.extra.ticket, 'cipher-keep');
+  assert.deepEqual(decided?.extra.writeApprovals, [{ ...pending[0], status: 'approved', answeredBy: 'user:erin' }]);
+  const reissued = await runs.register({
+    runId,
+    trigger: 'user',
+    initiator: 'mallory',
+    verified: false,
+    upstreams: ['notes'],
+    maxTokens: 1,
+    ttlMs: 1_000,
+  });
+  assert.equal(reissued.initiator, 'alice');
+  assert.equal(reissued.trigger, 'automatic');
+  assert.equal(reissued.extra.ticket, 'cipher-keep');
+  assert.deepEqual(reissued.extra.writeApprovals, decided?.extra.writeApprovals);
 }
 
 async function assertRunScopeLimits(calls: McpCallLogStore, runId: string) {

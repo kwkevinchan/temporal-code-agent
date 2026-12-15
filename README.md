@@ -127,11 +127,15 @@ A coder run waits in Temporal instead of ending when:
 While waiting:
 
 - Query `pendingQuestion` returns `{ reason, question, lastVerify?, branchUrl?, changeUrl? }`
-  (`reason` is `verify_failed`, `revision_limit`, or `agent_question`) or is empty when not waiting.
+  (`reason` is `verify_failed`, `revision_limit`, `agent_question`, or `write_approval`) or is empty when not waiting.
+  `write_approval` lists MCP write calls that are waiting for a person. See [Write tools](#untrusted-results-and-write-tools).
 - Signal `humanAnswer` `{ answer, answeredBy? }` appends a `## Human answer` section to the spec
-  and continues in the same worktree. The answer is not stored outside workflow history.
+  and continues in the same worktree. That answer text is not stored outside workflow history.
+  For `write_approval`, the same signal approves or rejects the pending calls (see [Write tools](#untrusted-results-and-write-tools)) and the next round is headed `## Write approval`.
 - Signal `stopRun` `{ reason?, stoppedBy? }` ends the run without pushing. If it arrives while
-  the agent is running, the current round finishes first.
+  the agent is running, the current round finishes first. The approval drawer's reject button
+  sends this signal, so it ends the run. It does not reject a pending write call. That rejection
+  is a `humanAnswer` whose text starts with `reject`.
 - Search attributes `ApprovalPending` (Bool) and `ApprovalGroups` (Keyword list, when `approvers`
   is set) are upserted. Turn this off with `UPSERT_SEARCH_ATTRIBUTES=false` when the Temporal
   namespace has not registered those attributes (an upsert of an unknown attribute fails the
@@ -182,6 +186,7 @@ The gateway is off unless `MCP_UPSTREAMS_FILE` (a path, what the chart mounts) o
       "url": "https://mcp.example.com/mcp",
       "tools": ["search"],
       "writeTools": [],
+      "writeApproval": "off",
       "limits": { "timeoutMs": 5000 },
       "auth": { "type": "static", "tokenEnv": "MCP_TOKEN_DOCS" }
     }
@@ -189,7 +194,7 @@ The gateway is off unless `MCP_UPSTREAMS_FILE` (a path, what the chart mounts) o
 }
 ```
 
-`name` matches `^[a-z0-9][a-z0-9-]{0,31}$` so the `__` separator stays unambiguous. `tools` is the allowlist. `limits` on an upstream override the document defaults, which override the built-in defaults (30 calls per run, 16 KiB per response, 256 KiB per run, 10 s per call). The document-level `maxCallsPerRun` and `maxRunBytes` cap the whole run across all upstreams; an upstream's own `maxCallsPerRun` and `maxRunBytes` cap only that upstream's calls within the run. Unknown fields fail startup. A static `tokenEnv` must already be set in the environment; the chart fills it from `mcp.staticTokens`. `auth.type` `none` sends no `Authorization` header.
+`name` matches `^[a-z0-9][a-z0-9-]{0,31}$` so the `__` separator stays unambiguous. `tools` is the allowlist. `writeApproval` is `"off"` (the default) or `"per-call"`; any other value fails startup. `limits` on an upstream override the document defaults, which override the built-in defaults (30 calls per run, 16 KiB per response, 256 KiB per run, 10 s per call). The document-level `maxCallsPerRun` and `maxRunBytes` cap the whole run across all upstreams; an upstream's own `maxCallsPerRun` and `maxRunBytes` cap only that upstream's calls within the run. Unknown fields fail startup. A static `tokenEnv` must already be set in the environment; the chart fills it from `mcp.staticTokens`. `auth.type` `none` sends no `Authorization` header.
 
 `token-exchange` (`audience`, optional `scope`, optional boolean `twoStageExchange` for upstreams that need a second exchange for a user token) is guarded by the master switch `TOKEN_EXCHANGE_ENABLED` (default `false`; Helm `tokenExchange.enabled`). With the switch off, a config that has a `token-exchange` upstream fails startup with an error that names the variable. With it on, a single exchange is served. `twoStageExchange: true` is parsed only: startup logs a warning and a call returns `uses auth type token-exchange, which is not supported yet`. See [Token exchange](#token-exchange-off-by-default).
 
@@ -204,7 +209,7 @@ Two separate things decide what a run may do:
 
 A name that is not a configured upstream fails startup. Omitted `access` means verified runs get every upstream and unverified runs get none.
 
-The gateway reads run-level context only through `RunContextSource.get(runId) -> { initiator, verified, trigger, upstreams }`. That is backed by `orchestrator_runs` (trigger, initiator, verified, upstream list, accumulated token usage, waiting metadata, expiry, and `extra`). `extra.ticket` is the encrypted user ticket (ciphertext only). `extra.reauthRequired` is set when the initiator must sign in again. `issueRunKey` registers the row insert-once (`ON CONFLICT DO NOTHING`), so a later key reissue does not change initiator, verified, the upstream list, the trigger, or the ticket. Reissuing a key extends the row's expiry to cover the new key TTL and never shortens it. Rows written before this table existed may still sit in `orchestrator_mcp_runs`; the gateway reads those as a fallback and the old table is not dropped. Nothing about MCP is stored on the run key. `issueRunKey` adds `mcpUrl` to the activity result only when the run has an upstream the gateway can serve. The human's answer text is not stored on the run table. Plaintext tokens are not stored on the run row, in workflow history, or in the call log.
+The gateway reads run-level context only through `RunContextSource.get(runId) -> { initiator, verified, trigger, upstreams }`. That is backed by `orchestrator_runs` (trigger, initiator, verified, upstream list, accumulated token usage, waiting metadata, expiry, and `extra`). `extra.ticket` is the encrypted user ticket (ciphertext only). `extra.reauthRequired` is set when the initiator must sign in again. `extra.writeApprovals` is the list of write-tool approval requests; the arguments on each request are redacted and are never a plaintext token. `issueRunKey` registers the row insert-once (`ON CONFLICT DO NOTHING`), so a later key reissue does not change initiator, verified, the upstream list, the trigger, the ticket, or the approval list. Reissuing a key extends the row's expiry to cover the new key TTL and never shortens it. Rows written before this table existed may still sit in `orchestrator_mcp_runs`; the gateway reads those as a fallback and the old table is not dropped. Nothing about MCP is stored on the run key. `issueRunKey` adds `mcpUrl` to the activity result only when the run has an upstream the gateway can serve. A question's answer text is not stored on the run table. A write-approval decision stores only the status, an optional reason, and `answeredBy` when the signal included it. Plaintext tokens are not stored on the run row, in workflow history, or in the call log.
 
 ### Limits and the call log
 
@@ -218,7 +223,19 @@ The call log keeps one row per `tools/call`, including denied and blocked calls:
 
 Text from an upstream is wrapped as `<untrusted-content source="<upstream>__<tool>">` with a one-line notice that it is data, not instructions. A marker inside the body is neutralized so it cannot close the wrapper early. Non-text content is dropped and replaced with `[non-text content omitted (<type>)]`.
 
-Write tools are not listed and are not forwarded. A tool is a write when it is named in `writeTools`, or when the upstream annotations set `readOnlyHint: false` or `destructiveHint: true`. Missing annotations are not treated as a write. The call returns `requires human approval, not available yet` and is logged as `blocked`. `classifyTool` is the only function a later approval flow should change.
+Write tools stay off unless that upstream sets `writeApproval` to `"per-call"`. A tool is a write when it is named in `writeTools`, or when the upstream annotations set `readOnlyHint: false` or `destructiveHint: true`. Missing annotations are not treated as a write. A tool is listed or callable only when its name is in `tools` or `writeTools`; an annotation write that is in neither stays hidden.
+
+With `"off"` (the default, including when the field is omitted), write tools are not listed and are not forwarded. The call returns `Tool "<name>" requires human approval, not available yet.` and is logged as `blocked`. It does not count toward the call or byte budget.
+
+With `"per-call"`, that upstream's write tools are listed under the usual `<upstream>__<tool>` name. A call is not forwarded and does not wait inside the tool call. The gateway records one pending request on the run row (`extra.writeApprovals`: id, upstream, tool, arguments, `requestedAt`, status `pending`) and returns `Approval requested for "<upstream>__<tool>". End this round now; the call will run after a person approves it.` The call is logged as `blocked` and does not count toward the budget. Arguments are redacted the same way as call-log params. They are not truncated: a redacted record longer than 4000 characters is refused and not stored. A run keeps at most 16 pending requests; a further distinct call is refused with a message that it was not recorded. The same upstream, tool, and arguments, while a request is still pending, return the approval-requested message again and do not add a second row.
+
+After the agent round (researcher and coder), the workflow reads those pending requests. If any are pending, the run waits on the same human-wait kind as a question: search attribute `ApprovalPending` is true, and `approvers` are copied to `ApprovalGroups`. The run key is revoked for the wait and reissued when it ends. `pendingQuestion` uses reason `write_approval` and lists each call (upstream, tool, redacted arguments) together with how to approve or reject. The timeout is `humanAnswerTimeoutHours` (default 12).
+
+`humanAnswer` approves every pending request captured for that wait. If the answer text, trimmed, starts with `reject` in any case, or with `拒絕`, the requests are rejected and the rest of the text (trimmed) is the reason. A reply that starts with `rejected` is a rejection, because that word starts with `reject`. A reply that only contains the word later, such as `please reject`, approves. `answeredBy` is recorded when the signal includes it (it is self-reported). `stopRun` keeps its meaning and ends the run; it does not mark the rows rejected. The approval drawer's reject button sends `stopRun`, so to reject the calls and continue, reply with text that starts with `reject`. A timeout rejects the pending requests with the reason `timed out waiting for approval` and the run continues.
+
+The next round uses the same sandbox. When the calls were approved, the round input names each one and tells the agent to call it again with the same arguments. The gateway then forwards that exact call once, marks the approval `used`, and counts it toward the limits. The result is still wrapped as untrusted content. A later call with the same arguments needs a new approval. Different arguments need their own approval. When the calls were rejected, the round input includes the reason and says the calls were not approved. The researcher runs this extra round too; without a write-approval wait it still ends after its round (unless a re-login renewed it). A human question in the same round is handled after the write-approval wait. A re-login that is also pending is handled first. A renewed sign-in still skips a question from that round.
+
+`classifyTool` returns `allow` for a write only when the caller has already consumed one unused approval for those exact arguments. `"off"` never does that. Tokens are not written to the approval record, the call log, or the tool result.
 
 ### Chart
 
@@ -240,7 +257,9 @@ If the refresh token is rejected, the tool call returns `Authorization expired; 
 - Query `pendingReauth` returns `{ upstream, at }` while waiting.
 - Signal `reauth` with `{ ticket }` (ciphertext). The signal name has to be allowed by the Temporal plugin signal allow-list (`temporal.control.allowedSignals`). A ticket that does not match this run's workflow id, `requestedBy`, and a `user` or `model` trigger is ignored and logged without its contents. A valid ticket replaces the stored ciphertext, clears the mark, and the same sandbox continues with a note that authorization was renewed.
 - The wait uses `humanAnswerTimeoutHours` (default 12). On timeout the mark and the ticket are cleared and the run continues without user authorization; later token-exchange calls return the no-authorization error. `stopRun` ends the wait the same way it ends a human wait.
-- While a run with a ticket is in the human wait or this wait, the token is refreshed every `TOKEN_EXCHANGE_REFRESH_INTERVAL` (default 10 minutes; Helm `tokenExchange.refreshIntervalSeconds`). A failed refresh marks the run for a sign-in.
+- While a run with a ticket is in the human wait, the write-approval wait, or this wait, the token is refreshed every `TOKEN_EXCHANGE_REFRESH_INTERVAL` (default 10 minutes; Helm `tokenExchange.refreshIntervalSeconds`). A failed refresh marks the run for a sign-in.
+
+If a re-login and pending write approvals are both due after the same round, the re-login wait runs first, then the write-approval wait.
 
 `twoStageExchange: true` stays parsed only. Calls to that upstream return the not-supported error and do not exchange.
 

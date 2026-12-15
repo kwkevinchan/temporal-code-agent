@@ -8,6 +8,8 @@ The sandbox only receives a run key. It calls the orchestrator at `/mcp`. The or
 
 A Backstage upstream that needs a Backstage user token sets `auth: { type: token-exchange, audience: ..., twoStageExchange: true }`. `twoStageExchange` is parsed and validated, and calls to that upstream return an error: the second exchange is not implemented. Token exchange is off by default (`TOKEN_EXCHANGE_ENABLED`). A single exchange (no `twoStageExchange`) is served when the switch is on. See the README.
 
+`writeApproval` defaults to `"off"`. Write tools of that upstream are then hidden and are not forwarded. Set `"per-call"` to list them. Each call is recorded and waits for a person; one approval runs that call once. Quote the value in YAML (`"off"` or `"per-call"`). See the README.
+
 ## App config
 
 Expose two built-in actions on a server named `code-agent`. The ids below are the tool names the upstream lists.

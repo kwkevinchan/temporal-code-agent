@@ -106,6 +106,13 @@ securityContext:
 {{- if not (kindIs "slice" $up.tools) }}
 {{- fail (printf "upstreams[%d].tools must be a list" $i) }}
 {{- end }}
+{{- if hasKey $up "writeApproval" }}
+{{- if not (kindIs "string" $up.writeApproval) }}
+{{- fail (printf "upstreams[%d].writeApproval must be the quoted string off or per-call; unquoted off is a boolean" $i) }}
+{{- else if and (ne $up.writeApproval "off") (ne $up.writeApproval "per-call") }}
+{{- fail (printf "upstreams[%d].writeApproval must be the quoted string off or per-call" $i) }}
+{{- end }}
+{{- end }}
 {{- $auth := $up.auth | default dict }}
 {{- $type := $auth.type | default "" }}
 {{- if eq $type "token-exchange" }}

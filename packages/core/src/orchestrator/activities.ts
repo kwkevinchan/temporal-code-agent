@@ -11,6 +11,13 @@ import { resolveRunUpstreams, servableUpstreams, type McpGatewayConfig } from '.
 import { resolveTrigger } from './mcp/runContext';
 import { decryptTicket, TicketError, type TicketHeader, type TicketPayload, type TicketTrigger } from './mcp/ticket';
 import { isReauthMark, type TokenExchangeService } from './mcp/tokenExchange';
+import {
+  applyWriteDecision,
+  pendingWriteViews,
+  readWriteApprovals,
+  type WriteApprovalDecision,
+  type WriteApprovalView,
+} from './mcp/writeApproval';
 import type { LlmProxy } from './proxy';
 import { branchLinksFor, countAgentRevisions as countAgentCommits, isAllowed, pushPatch } from './git';
 import { PatchStore } from './patchStore';
@@ -61,6 +68,20 @@ export type AcceptReauthArgs = {
   requestedBy: string | null;
   /** Ciphertext from the `reauth` signal. */
   ticket: string;
+};
+
+export type PendingWriteApprovals = {
+  pending: WriteApprovalView[];
+};
+
+export type DecideWriteApprovalsArgs = {
+  runId: string;
+  /** Pending ids from this wait. A retry that finds them already decided updates nothing. */
+  ids: string[];
+  decision: WriteApprovalDecision;
+  reason?: string;
+  /** Self-reported. Omitted when the signal did not include it, including a timeout. */
+  answeredBy?: string;
 };
 
 export type RevokeRunKeyArgs = {
@@ -321,6 +342,36 @@ export function orchestratorActivities(
         return { result: true, update: { extra, trigger: opened.header.trigger } };
       });
       return { accepted: true };
+    },
+    /**
+     * Pending write-tool requests recorded by the gateway. Empty when the run
+     * has none. Arguments are already redacted. No token is returned.
+     */
+    async pendingWriteApprovals(args: { runId: string }): Promise<PendingWriteApprovals> {
+      const record = await runStore?.find(args.runId, { includeExpired: true });
+      if (!record) return { pending: [] };
+      return { pending: pendingWriteViews(record.extra) };
+    },
+    /**
+     * Approve or reject the pending requests from this wait. Already-decided
+     * ids are left alone so an activity retry does not change them again.
+     */
+    async decideWriteApprovals(args: DecideWriteApprovalsArgs): Promise<{ updated: number }> {
+      if (!runStore) return { updated: 0 };
+      if (args.decision !== 'approve' && args.decision !== 'reject') return { updated: 0 };
+      return runStore.lockRun(args.runId, async record => {
+        if (!record) return { result: { updated: 0 } };
+        const current = readWriteApprovals(record.extra);
+        const applied = applyWriteDecision(current, args.ids, args.decision, {
+          reason: args.reason,
+          answeredBy: args.answeredBy,
+        });
+        if (applied.updated === 0) return { result: { updated: 0 } };
+        return {
+          result: { updated: applied.updated },
+          update: { extra: { ...record.extra, writeApprovals: applied.records } },
+        };
+      });
     },
     /** Drop the re-login mark and the stored ticket so the run continues without user authorization. */
     async clearReauth(args: { runId: string }): Promise<void> {

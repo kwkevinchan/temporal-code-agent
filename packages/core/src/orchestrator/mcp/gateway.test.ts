@@ -4,7 +4,17 @@ import type { Socket } from 'node:net';
 import { test } from 'node:test';
 import { orchestratorActivities, type OrchestratorActivities } from '../activities';
 import { LlmProxy } from '../proxy';
-import { createMemoryOrchestratorStores, type OrchestratorStores } from '../store';
+import { createMemoryOrchestratorStores, createPostgresOrchestratorStores, type OrchestratorStores } from '../store';
+import {
+  approvalRequestedMessage,
+  argumentCapMessage,
+  canonicalJson,
+  MAX_PENDING_WRITE_APPROVALS,
+  MAX_WRITE_APPROVAL_ARG_CHARS,
+  pendingCapMessage,
+  readWriteApprovals,
+  type WriteApprovalRecord,
+} from './writeApproval';
 import { MCP_PROTOCOL_VERSION } from './limits';
 import { parseMcpGatewayConfig } from './config';
 import { McpGateway } from './gateway';
@@ -216,6 +226,7 @@ async function startStack(opts: {
   maxRequestBytes?: number;
   mount?: boolean;
   fetchImpl?: typeof fetch;
+  stores?: OrchestratorStores;
 }): Promise<Stack> {
   const env = opts.env ?? {};
   const loaded = parseMcpGatewayConfig(
@@ -226,7 +237,7 @@ async function startStack(opts: {
     },
     env,
   );
-  const stores = createMemoryOrchestratorStores(opts.now ? { now: opts.now } : {});
+  const stores = opts.stores ?? createMemoryOrchestratorStores(opts.now ? { now: opts.now } : {});
   const gateway = new McpGateway({
     config: loaded.config,
     runs: runContextFromStore(stores.runs, stores.mcpRuns),
@@ -1033,6 +1044,191 @@ test('a user run without a ticket is denied, a second exchange is not called, an
     await catalog.close();
   }
 });
+
+const LEAKED_JWT = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhbGljZSJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c';
+
+async function approvalsOf(stores: OrchestratorStores, runId: string): Promise<WriteApprovalRecord[]> {
+  return readWriteApprovals((await stores.runs.find(runId))?.extra);
+}
+
+async function markApproval(
+  stores: OrchestratorStores,
+  runId: string,
+  match: (item: WriteApprovalRecord) => boolean,
+  status: WriteApprovalRecord['status'],
+) {
+  await stores.runs.lockRun(runId, async record => {
+    const list = readWriteApprovals(record?.extra).map(item => (match(item) ? { ...item, status } : item));
+    return { result: true, update: { extra: { ...(record?.extra ?? {}), writeApprovals: list } } };
+  });
+}
+
+async function assertPerCallWriteApprovals(stores: OrchestratorStores, prefix: string) {
+  const docs = await startUpstream({
+    tools: [
+      { name: 'search', inputSchema: { type: 'object' } },
+      { name: 'edit', annotations: { readOnlyHint: false }, inputSchema: { type: 'object' } },
+      { name: 'wipe', annotations: { destructiveHint: true }, inputSchema: { type: 'object' } },
+      { name: 'publish', inputSchema: { type: 'object' } },
+      { name: 'keep', annotations: { readOnlyHint: true }, inputSchema: { type: 'object' } },
+    ],
+  });
+  const notes = await startUpstream({
+    tools: [
+      { name: 'read', inputSchema: { type: 'object' } },
+      { name: 'drop', inputSchema: { type: 'object' } },
+    ],
+  });
+  const stack = await startStack({
+    stores,
+    access: { default: ['docs', 'notes'], unverified: [] },
+    upstreams: [
+      up('docs', docs.url, ['search', 'edit', 'wipe', 'keep'], { writeTools: ['publish'], writeApproval: 'per-call' }),
+      up('notes', notes.url, ['read'], { writeTools: ['drop'] }),
+    ],
+  });
+  const runId = `${prefix}-main`;
+  try {
+    const issued = await issue(stack.acts, runId, true, 'alice');
+    const key = issued.key;
+    const listed = await post(stack.port, key, rpc('tools/list'));
+    assert.deepEqual(
+      listed.json?.result?.tools?.map(tool => tool.name),
+      ['docs__search', 'docs__edit', 'docs__wipe', 'docs__publish', 'docs__keep', 'notes__read'],
+    );
+
+    const args = { b: 1, a: 2, token: key, note: LEAKED_JWT };
+    const first = await post(stack.port, key, rpc('tools/call', { name: 'docs__publish', arguments: args }));
+    assert.equal(toolText(first), approvalRequestedMessage('docs__publish'));
+    assert.equal(first.json?.result?.isError, true);
+    assert.equal(callsOf(docs.hits, 'tools/call', 'publish').length, 0);
+    assert.equal((await approvalsOf(stores, runId)).length, 1);
+    const stored = JSON.stringify((await approvalsOf(stores, runId))[0].arguments);
+    assert.equal(stored.includes(key), false);
+    assert.equal(stored.includes(LEAKED_JWT), false);
+    assert.match(stored, /\[redacted\]/);
+    const blockedRow = (await stores.mcpCalls.listByRun(runId)).find(row => row.tool === 'publish');
+    assert.equal(blockedRow?.outcome, 'blocked');
+    assert.equal(JSON.stringify(blockedRow?.params).includes(key), false);
+    assert.equal((await stores.mcpCalls.usage(runId)).calls, 0);
+
+    const again = await post(stack.port, key, rpc('tools/call', { name: 'docs__publish', arguments: { a: 2, token: key, b: 1, note: LEAKED_JWT } }));
+    assert.equal(toolText(again), approvalRequestedMessage('docs__publish'));
+    assert.equal((await approvalsOf(stores, runId)).length, 1, 'a pending duplicate is not stored again');
+
+    const other = await post(stack.port, key, rpc('tools/call', { name: 'docs__publish', arguments: { a: 1 } }));
+    assert.equal(toolText(other), approvalRequestedMessage('docs__publish'));
+    assert.equal((await approvalsOf(stores, runId)).filter(item => item.status === 'pending').length, 2);
+
+    const hidden = await post(stack.port, key, rpc('tools/call', { name: 'notes__drop', arguments: {} }));
+    assert.match(toolText(hidden), /requires human approval, not available yet/);
+    assert.equal(callsOf(notes.hits, 'tools/call').length, 0);
+
+    const read = await post(stack.port, key, rpc('tools/call', { name: 'docs__search', arguments: { q: 'ok' } }));
+    assert.equal(read.json?.result?.isError, false);
+    assert.match(toolText(read), /untrusted-content/);
+
+    await markApproval(
+      stores,
+      runId,
+      item => item.tool === 'publish' && item.status === 'pending' && canonicalJson(item.arguments).includes('"b":1'),
+      'approved',
+    );
+    const forwarded = await post(stack.port, key, rpc('tools/call', { name: 'docs__publish', arguments: { token: key, note: LEAKED_JWT, b: 1, a: 2 } }));
+    assert.equal(forwarded.json?.result?.isError, false);
+    assert.equal(toolText(forwarded).includes(key), false);
+    assert.equal(toolText(forwarded).includes(LEAKED_JWT), false);
+    assert.match(toolText(forwarded), /untrusted-content/);
+    assert.equal(callsOf(docs.hits, 'tools/call', 'publish').length, 1);
+    assert.equal((await approvalsOf(stores, runId)).some(item => item.tool === 'publish' && item.status === 'used'), true);
+    const callsAfterForward = (await stores.mcpCalls.usage(runId)).calls;
+
+    const usedUp = await post(stack.port, key, rpc('tools/call', { name: 'docs__publish', arguments: args }));
+    assert.equal(toolText(usedUp), approvalRequestedMessage('docs__publish'));
+    assert.equal(callsOf(docs.hits, 'tools/call', 'publish').length, 1, 'a used approval does not forward a second call');
+    assert.equal((await stores.mcpCalls.usage(runId)).calls, callsAfterForward);
+
+    const edit = await post(stack.port, key, rpc('tools/call', { name: 'docs__edit', arguments: { path: 'a.ts' } }));
+    const wipe = await post(stack.port, key, rpc('tools/call', { name: 'docs__wipe', arguments: {} }));
+    assert.equal(toolText(edit), approvalRequestedMessage('docs__edit'));
+    assert.equal(toolText(wipe), approvalRequestedMessage('docs__wipe'));
+    assert.equal(callsOf(docs.hits, 'tools/call', 'edit').length, 0);
+    assert.equal(callsOf(docs.hits, 'tools/call', 'wipe').length, 0);
+    const kinds = (await approvalsOf(stores, runId)).map(item => item.tool);
+    assert.ok(kinds.includes('edit') && kinds.includes('wipe'));
+
+    const capRun = `${prefix}-cap`;
+    const capKey = (await issue(stack.acts, capRun, true, 'alice')).key;
+    for (let i = 0; i < MAX_PENDING_WRITE_APPROVALS; i++) {
+      const created = await post(stack.port, capKey, rpc('tools/call', { name: 'docs__publish', arguments: { n: i } }));
+      assert.equal(toolText(created), approvalRequestedMessage('docs__publish'), `pending ${i}`);
+    }
+    assert.equal((await approvalsOf(stores, capRun)).filter(item => item.status === 'pending').length, MAX_PENDING_WRITE_APPROVALS);
+    const capped = await post(stack.port, capKey, rpc('tools/call', { name: 'docs__publish', arguments: { n: 'overflow' } }));
+    assert.equal(toolText(capped), pendingCapMessage());
+    assert.equal((await approvalsOf(stores, capRun)).length, MAX_PENDING_WRITE_APPROVALS);
+    const duplicateAtCap = await post(stack.port, capKey, rpc('tools/call', { name: 'docs__publish', arguments: { n: 0 } }));
+    assert.equal(toolText(duplicateAtCap), approvalRequestedMessage('docs__publish'));
+    assert.equal((await stores.mcpCalls.usage(capRun)).calls, 0);
+
+    const bigRun = `${prefix}-big`;
+    const bigKey = (await issue(stack.acts, bigRun, true, 'alice')).key;
+    const huge = await post(stack.port, bigKey, rpc('tools/call', { name: 'docs__edit', arguments: { blob: 'x'.repeat(MAX_WRITE_APPROVAL_ARG_CHARS) } }));
+    assert.equal(toolText(huge), argumentCapMessage());
+    assert.equal((await approvalsOf(stores, bigRun)).length, 0);
+    assert.equal((await stores.mcpCalls.listByRun(bigRun))[0].outcome, 'blocked');
+
+    const bare = new McpGateway({
+      config: parseMcpGatewayConfig({
+        upstreams: [up('docs', docs.url, ['search', 'edit', 'wipe', 'keep'], { writeTools: ['publish'], writeApproval: 'per-call' })],
+      }).config,
+      runs: runContextFromStore(stores.runs, stores.mcpRuns),
+      calls: stores.mcpCalls,
+    });
+    const bareProxy = new LlmProxy({
+      upstreamBaseUrl: 'http://127.0.0.1:9/v1',
+      upstreamKey: 'llm-key',
+      model: 'm',
+      runKeyStore: stores.runKeys,
+      mcp: bare,
+    });
+    const barePort = await bareProxy.listen(0, '127.0.0.1');
+    try {
+      const noStore = await post(barePort, key, rpc('tools/call', { name: 'docs__publish', arguments: { a: 9 } }));
+      assert.match(toolText(noStore), /run store is not configured/);
+    } finally {
+      await bareProxy.close();
+    }
+  } finally {
+    await stack.close();
+    await docs.close();
+    await notes.close();
+  }
+}
+
+test('per-call write tools are listed, recorded, and forwarded once (memory)', async () => {
+  const stores = createMemoryOrchestratorStores();
+  try {
+    await assertPerCallWriteApprovals(stores, 'mem-write');
+  } finally {
+    await stores.close();
+  }
+});
+
+const DATABASE_URL = process.env.DATABASE_URL;
+test(
+  'per-call write tools are listed, recorded, and forwarded once (Postgres)',
+  { skip: !DATABASE_URL && process.env.REQUIRE_POSTGRES_TESTS !== 'true' },
+  async () => {
+    assert.ok(DATABASE_URL, 'DATABASE_URL must be set when REQUIRE_POSTGRES_TESTS=true');
+    const stores = await createPostgresOrchestratorStores({ databaseUrl: DATABASE_URL, sweepIntervalMs: 0 });
+    try {
+      await assertPerCallWriteApprovals(stores, `pg-write-${Date.now()}`);
+    } finally {
+      await stores.close();
+    }
+  },
+);
 
 function jwtExp(exp: number): string {
   const header = Buffer.from(JSON.stringify({ alg: 'none', typ: 'JWT' })).toString('base64url');

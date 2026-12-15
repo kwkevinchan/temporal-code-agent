@@ -112,8 +112,9 @@ export type RunWaitState = {
 /**
  * Run-level state: MCP context, token usage across keys, waiting metadata.
  * Key material and per-key used live on {@link RunKeyRecord}. `extra` holds the
- * encrypted user ticket (`extra.ticket`) and, when a sign-in is required,
- * `extra.reauthRequired`. It never holds a plaintext token.
+ * encrypted user ticket (`extra.ticket`), the re-login mark
+ * (`extra.reauthRequired`), and write-approval requests (`extra.writeApprovals`).
+ * It never holds a plaintext token. Arguments on a write approval are redacted.
  */
 export type RunRecord = {
   runId: string;
