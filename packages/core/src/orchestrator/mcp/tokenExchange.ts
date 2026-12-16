@@ -187,16 +187,20 @@ export class TokenExchangeService {
     );
   }
 
+  private userTokenFailure(targetName: string, reason: 'no-auth' | 'reauth' | 'temporary'): UpstreamTokenResult {
+    if (reason === 'temporary') {
+      return { ok: false, message: `Upstream "${targetName}" authorization is temporarily unavailable. Try again later.` };
+    }
+    return { ok: false, message: reason === 'reauth' ? REAUTH_MESSAGE : NO_USER_AUTH_MESSAGE(targetName) };
+  }
+
   /** Bearer header for one upstream, from the in-memory cache or a fresh exchange. */
   async authorizationHeader(runId: string, target: ExchangeTarget): Promise<UpstreamTokenResult> {
     const cached = this.cached(runId, target.name);
     if (cached) return { ok: true, headers: { Authorization: `Bearer ${cached}` } };
     const user = await this.userAccessToken(runId, target.name);
     if (!user.ok) {
-      if (user.reason === 'temporary') {
-        return { ok: false, message: `Upstream "${target.name}" authorization is temporarily unavailable. Try again later.` };
-      }
-      return { ok: false, message: user.reason === 'reauth' ? REAUTH_MESSAGE : NO_USER_AUTH_MESSAGE(target.name) };
+      return this.userTokenFailure(target.name, user.reason);
     }
     try {
       if (target.twoStageExchange) {
@@ -210,7 +214,27 @@ export class TokenExchangeService {
       const exchanged = await this.exchangeGrant(user.accessToken, target);
       this.remember(runId, target.name, exchanged.accessToken, exchanged.expiresAt);
       return { ok: true, headers: { Authorization: `Bearer ${exchanged.accessToken}` } };
-    } catch {
+    } catch (error) {
+      // RFC 8693 token exchange reports a revoked/inactive subject_token as
+      // invalid_grant, invalid_token, or (in Keycloak 26+) invalid_request.
+      // Only a rejected forced refresh marks reauthRequired.
+      if (
+        !target.twoStageExchange &&
+        error instanceof TokenRequestError &&
+        (error.invalidGrant || error.oauthError === 'invalid_request')
+      ) {
+        const refreshed = await this.userAccessToken(runId, target.name, { force: true });
+        if (!refreshed.ok) {
+          return this.userTokenFailure(target.name, refreshed.reason);
+        }
+        try {
+          const retried = await this.exchangeGrant(refreshed.accessToken, target);
+          this.remember(runId, target.name, retried.accessToken, retried.expiresAt);
+          return { ok: true, headers: { Authorization: `Bearer ${retried.accessToken}` } };
+        } catch {
+          return { ok: false, message: `Upstream "${target.name}" token exchange failed.` };
+        }
+      }
       return { ok: false, message: `Upstream "${target.name}" token exchange failed.` };
     }
   }
@@ -434,6 +458,7 @@ export class TokenRequestError extends Error {
   constructor(
     message: string,
     readonly invalidGrant: boolean,
+    readonly oauthError?: string,
   ) {
     super(message);
     this.name = 'TokenRequestError';
@@ -461,10 +486,10 @@ async function postToken(url: string, body: URLSearchParams, fetchImpl: typeof f
     } catch {
       code = undefined;
     }
-    const invalidGrant =
-      (response.status === 400 || response.status === 401) &&
-      (code === 'invalid_grant' || code === 'invalid_token');
-    throw new TokenRequestError(`keycloak token request failed (${response.status})`, invalidGrant);
+    const isClientError = response.status === 400 || response.status === 401;
+    const oauthError = isClientError && typeof code === 'string' && code ? code : undefined;
+    const invalidGrant = oauthError === 'invalid_grant' || oauthError === 'invalid_token';
+    throw new TokenRequestError(`keycloak token request failed (${response.status})`, invalidGrant, oauthError);
   }
   let parsed: unknown;
   try {

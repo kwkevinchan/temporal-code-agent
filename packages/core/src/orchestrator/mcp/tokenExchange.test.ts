@@ -692,3 +692,142 @@ test('the wait tick refreshes on every tick, and ending the run drops its tokens
     await stores.close();
   }
 });
+
+test('exchange rejected with invalid_token, invalid_grant, or invalid_request forces a refresh and marks re-login after logout', async () => {
+  const now = 1_700_000_000_000;
+  const freshAccess = jwt(Math.floor(now / 1000) + 300);
+  const refreshedAccess = jwt(Math.floor(now / 1000) + 600);
+
+  // 1. User session revoked (logged out) while access token is still unexpired:
+  //    exchange fails with invalid_token / invalid_grant / invalid_request -> forced refresh returns invalid_grant -> reauthRequired.
+  for (const errorCode of ['invalid_token', 'invalid_grant', 'invalid_request'] as const) {
+    const stores = createMemoryOrchestratorStores({ now: () => now });
+    const calls: string[] = [];
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      const body = new URLSearchParams(String(init?.body ?? ''));
+      const grant = body.get('grant_type') ?? '';
+      calls.push(grant);
+      if (grant === TOKEN_EXCHANGE_GRANT) {
+        return jsonResponse({ error: errorCode }, 400);
+      }
+      if (grant === 'refresh_token') {
+        return jsonResponse({ error: 'invalid_grant' }, 400);
+      }
+      return jsonResponse({ error: 'unexpected' }, 500);
+    };
+    const exchange = new TokenExchangeService({
+      config: loadTokenExchangeConfig(baseEnv)!,
+      runs: stores.runs,
+      now: () => now,
+      fetchImpl,
+    });
+    const runId = `wf-1/logout-${errorCode}`;
+    await seed(stores.runs, runId, seal(now, { accessToken: freshAccess, refreshToken: REFRESH }));
+    try {
+      const result = await exchange.authorizationHeader(runId, { name: 'b', audience: 'b-api' });
+      assert.deepEqual(result, { ok: false, message: REAUTH_MESSAGE });
+      assert.deepEqual(calls, [TOKEN_EXCHANGE_GRANT, 'refresh_token']);
+      const row = await stores.runs.find(runId);
+      assert.equal((row?.extra.reauthRequired as { upstream: string }).upstream, 'b');
+      assert.equal(typeof (row?.extra.reauthRequired as { at: string }).at, 'string');
+    } finally {
+      await stores.close();
+    }
+  }
+
+  // 2. Access token rejected by exchange, but forced refresh succeeds -> retries exchange with new token.
+  {
+    const stores = createMemoryOrchestratorStores({ now: () => now });
+    const subjects: string[] = [];
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      const body = new URLSearchParams(String(init?.body ?? ''));
+      if (body.get('grant_type') === 'refresh_token') {
+        return jsonResponse({ access_token: refreshedAccess, refresh_token: ROTATED, expires_in: 600 });
+      }
+      const subject = body.get('subject_token') ?? '';
+      subjects.push(subject);
+      if (subject === freshAccess) {
+        return jsonResponse({ error: 'invalid_token' }, 400);
+      }
+      return jsonResponse({ access_token: UPSTREAM_TOKEN, expires_in: 120 });
+    };
+    const exchange = new TokenExchangeService({
+      config: loadTokenExchangeConfig(baseEnv)!,
+      runs: stores.runs,
+      now: () => now,
+      fetchImpl,
+    });
+    const runId = 'wf-1/retry-ok';
+    await seed(stores.runs, runId, seal(now, { accessToken: freshAccess, refreshToken: REFRESH }));
+    try {
+      const result = await exchange.authorizationHeader(runId, { name: 'b', audience: 'b-api' });
+      assert.deepEqual(result, { ok: true, headers: { Authorization: `Bearer ${UPSTREAM_TOKEN}` } });
+      assert.deepEqual(subjects, [freshAccess, refreshedAccess]);
+      assert.equal((await stores.runs.find(runId))?.extra.reauthRequired, undefined);
+      const stored = decryptTicket(KEY, String((await stores.runs.find(runId))?.extra.ticket));
+      assert.equal(stored.payload.accessToken, refreshedAccess);
+      assert.equal(stored.payload.refreshToken, ROTATED);
+    } finally {
+      await stores.close();
+    }
+  }
+
+  // 3. Exchange failure with a non-token error (e.g. invalid_client for unknown audience) does not force refresh or mark reauth.
+  {
+    const stores = createMemoryOrchestratorStores({ now: () => now });
+    const calls: string[] = [];
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      const body = new URLSearchParams(String(init?.body ?? ''));
+      calls.push(body.get('grant_type') ?? '');
+      return jsonResponse({ error: 'invalid_client' }, 400);
+    };
+    const exchange = new TokenExchangeService({
+      config: loadTokenExchangeConfig(baseEnv)!,
+      runs: stores.runs,
+      now: () => now,
+      fetchImpl,
+    });
+    const runId = 'wf-1/bad-audience';
+    await seed(stores.runs, runId, seal(now, { accessToken: freshAccess, refreshToken: REFRESH }));
+    try {
+      const result = await exchange.authorizationHeader(runId, { name: 'b', audience: 'unknown-api' });
+      assert.deepEqual(result, { ok: false, message: 'Upstream "b" token exchange failed.' });
+      assert.deepEqual(calls, [TOKEN_EXCHANGE_GRANT]);
+      assert.equal((await stores.runs.find(runId))?.extra.reauthRequired, undefined);
+    } finally {
+      await stores.close();
+    }
+  }
+
+  // 4. Exchange returns invalid_request for a non-session reason (e.g. unpermitted audience):
+  //    forced refresh succeeds, retry still fails -> returns normal exchange error without marking reauthRequired.
+  {
+    const stores = createMemoryOrchestratorStores({ now: () => now });
+    const calls: string[] = [];
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      const body = new URLSearchParams(String(init?.body ?? ''));
+      const grant = body.get('grant_type') ?? '';
+      calls.push(grant);
+      if (grant === 'refresh_token') {
+        return jsonResponse({ access_token: refreshedAccess, refresh_token: ROTATED, expires_in: 600 });
+      }
+      return jsonResponse({ error: 'invalid_request' }, 400);
+    };
+    const exchange = new TokenExchangeService({
+      config: loadTokenExchangeConfig(baseEnv)!,
+      runs: stores.runs,
+      now: () => now,
+      fetchImpl,
+    });
+    const runId = 'wf-1/bad-scope';
+    await seed(stores.runs, runId, seal(now, { accessToken: freshAccess, refreshToken: REFRESH }));
+    try {
+      const result = await exchange.authorizationHeader(runId, { name: 'b', audience: 'disallowed-api' });
+      assert.deepEqual(result, { ok: false, message: 'Upstream "b" token exchange failed.' });
+      assert.deepEqual(calls, [TOKEN_EXCHANGE_GRANT, 'refresh_token', TOKEN_EXCHANGE_GRANT]);
+      assert.equal((await stores.runs.find(runId))?.extra.reauthRequired, undefined);
+    } finally {
+      await stores.close();
+    }
+  }
+});
