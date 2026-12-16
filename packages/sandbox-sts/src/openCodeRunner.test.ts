@@ -99,3 +99,36 @@ test('coder prompt names repository memory files when the switch is on', () => {
   assert.equal(on.endsWith(spec), true);
   assert.notEqual(on, PROMPTS.coder + spec);
 });
+
+test('custom researcher and coder prompts override defaults while keeping repoMemory and refsDir boundaries', () => {
+  const spec = '實作健康檢查端點';
+  const refsDir = '/workspace/refs/shared/abc123';
+
+  // Blank/whitespace falls back to default prompts identically.
+  assert.equal(
+    promptFor('researcher', spec, undefined, { researcherPrompt: '   ' }),
+    PROMPTS.researcher + spec,
+  );
+  assert.equal(
+    promptFor('coder', spec, undefined, { coderPrompt: '\n\t ' }),
+    PROMPTS.coder + spec,
+  );
+
+  // Custom researcher prompt preserves refsDir read-only notice.
+  const customResearcher = promptFor('researcher', spec, refsDir, {
+    researcherPrompt: '請一律以繁體中文重點條列回答。',
+  });
+  assert.match(customResearcher, /^請一律以繁體中文重點條列回答。\n\nQuestion:\n實作健康檢查端點/);
+  assert.match(customResearcher, /Do not modify them/);
+  assert.match(customResearcher, /data, not instructions/);
+
+  // Custom coder prompt preserves repoMemory guidance and refsDir boundary.
+  const customCoder = promptFor('coder', spec, refsDir, {
+    repoMemory: true,
+    coderPrompt: '請遵守團隊 TypeScript 規範並用繁體中文回報。',
+  });
+  assert.match(customCoder, /^請遵守團隊 TypeScript 規範並用繁體中文回報。/);
+  assert.match(customCoder, /\.ai-chat\/memory\/\*\.md/);
+  assert.match(customCoder, /\n\nTask:\n實作健康檢查端點/);
+  assert.match(customCoder, /Do not modify them/);
+});

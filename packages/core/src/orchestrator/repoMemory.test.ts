@@ -9,13 +9,17 @@ import { AGENT_COMMITTER_EMAIL } from '../config';
 import { listMemoryFiles, pushPatch } from './git';
 import type { GitHost, GitRemoteCredential } from './gitHost';
 import {
+  buildSystemPrompt,
+  extractJsonObject,
   isStaleLastVerified,
   isValidIsoDate,
   isValidMemoryGlob,
   matchPathGlob,
   parseMemoryFile,
+  parseRepoMemoryInstructions,
   proposeRepoMemory,
   serializeMemoryFile,
+  SYSTEM_PROMPT,
   utcDateString,
   validateProposedMemories,
   type ProposeRepoMemoryArgs,
@@ -549,6 +553,121 @@ test('a symlinked memory file is not read as memory', async () => {
       execFileSync('git', ['push', '-q', 'origin', 'code-agent/ws-flink'], { cwd: seedDir });
       const files = await listMemoryFiles({ repo: 'octo/demo', branch: 'code-agent/ws-flink' }, { host, dir: orchDir });
       assert.deepEqual(files.map(f => f.name), ['real.md']);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
+test('SYSTEM_PROMPT preserves original language and REPO_MEMORY_INSTRUCTIONS appends team rules up to 4000 chars', () => {
+  assert.match(SYSTEM_PROMPT, /original language/i);
+  assert.match(SYSTEM_PROMPT, /never translate/i);
+
+  assert.equal(parseRepoMemoryInstructions({}), undefined);
+  assert.equal(parseRepoMemoryInstructions({ REPO_MEMORY_INSTRUCTIONS: '  \n\t ' }), undefined);
+  assert.equal(
+    parseRepoMemoryInstructions({ REPO_MEMORY_INSTRUCTIONS: '  Focus on DB migrations.  ' }),
+    'Focus on DB migrations.',
+  );
+  assert.doesNotThrow(() =>
+    parseRepoMemoryInstructions({ REPO_MEMORY_INSTRUCTIONS: 'a'.repeat(4000) }),
+  );
+  assert.throws(
+    () => parseRepoMemoryInstructions({ REPO_MEMORY_INSTRUCTIONS: 'a'.repeat(4001) }),
+    /at most 4000 characters/,
+  );
+
+  assert.equal(buildSystemPrompt(undefined), SYSTEM_PROMPT);
+  const custom = buildSystemPrompt('Prioritize API compatibility pitfalls.');
+  assert.ok(custom.startsWith(SYSTEM_PROMPT));
+  assert.match(custom, /<additional_instructions>\nPrioritize API compatibility pitfalls\.\n<\/additional_instructions>/);
+});
+
+test('extractJsonObject strips <think> blocks and parses prose-wrapped JSON with nested braces', () => {
+  const withThinkAndFence = [
+    '<THINK>',
+    'Consider {"memories": []} first, then refine.',
+    '</THINK>',
+    'Here is the extracted JSON:',
+    '```json',
+    JSON.stringify({
+      memories: [
+        {
+          file: 'conventions.md',
+          paths: ['packages/core/**'],
+          title: '核心慣例',
+          content: '- 使用 {env} 模板格式',
+        },
+      ],
+    }),
+    '```',
+  ].join('\n');
+
+  assert.deepEqual(extractJsonObject(withThinkAndFence), {
+    memories: [
+      {
+        file: 'conventions.md',
+        paths: ['packages/core/**'],
+        title: '核心慣例',
+        content: '- 使用 {env} 模板格式',
+      },
+    ],
+  });
+
+  const proseWrapped = `Result:\n${JSON.stringify({
+    memories: [{ file: 'db.md', paths: ['db/**'], content: '- migration {v1}' }],
+  })}\nDone.`;
+  assert.deepEqual(extractJsonObject(proseWrapped), {
+    memories: [{ file: 'db.md', paths: ['db/**'], content: '- migration {v1}' }],
+  });
+
+  assert.equal(extractJsonObject('<think>Nothing to save</think>'), undefined);
+  assert.equal(extractJsonObject('Not JSON at all'), undefined);
+});
+
+test('proposeRepoMemory injects REPO_MEMORY_INSTRUCTIONS into the LLM system prompt and fails cleanly if oversized', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'repo-memory-instr-'));
+  await withEnv({ GIT_ALLOWED_REPOS: 'octo/demo', REPO_MEMORY_ENABLED: 'true' }, async () => {
+    try {
+      const { bareDir, seedDir } = initBareAndSeedRepo(root);
+      const orchDir = join(root, 'orch');
+      await mkdir(orchDir, { recursive: true });
+      const host = localHost(bareDir);
+      execFileSync('git', ['checkout', '-q', '-b', 'code-agent/ws-instr'], { cwd: seedDir });
+      execFileSync('git', ['push', '-q', 'origin', 'code-agent/ws-instr'], { cwd: seedDir });
+
+      const calls: Array<{ messages: Array<{ role: string; content: string }> }> = [];
+      const ok = await proposeRepoMemory(
+        { ...baseArgs, branch: 'code-agent/ws-instr' },
+        {
+          env: {
+            REPO_MEMORY_ENABLED: 'true',
+            REPO_MEMORY_INSTRUCTIONS: 'Record GraphQL schema conventions only.',
+          },
+          llm: { baseUrl: 'https://llm.example.com/v1', apiKey: 'k', model: 'm' },
+          fetchImpl: jsonFetch({ memories: [] }, calls),
+          git: { host, dir: orchDir },
+        },
+      );
+      assert.equal(ok.status, 'skipped');
+      assert.equal(calls.length, 1);
+      assert.match(calls[0].messages[0].content, /Record GraphQL schema conventions only\./);
+      assert.match(calls[0].messages[0].content, /never translate/i);
+
+      const oversized = await proposeRepoMemory(
+        { ...baseArgs, branch: 'code-agent/ws-instr' },
+        {
+          env: {
+            REPO_MEMORY_ENABLED: 'true',
+            REPO_MEMORY_INSTRUCTIONS: 'x'.repeat(4001),
+          },
+          llm: { baseUrl: 'https://llm.example.com/v1', apiKey: 'k', model: 'm' },
+          fetchImpl: jsonFetch({ memories: [] }),
+          git: { host, dir: orchDir },
+        },
+      );
+      assert.equal(oversized.status, 'error');
+      assert.match(oversized.reason ?? '', /4000/);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

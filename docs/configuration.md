@@ -54,6 +54,7 @@ Scope and conventions:
 | `REPO_ACCESS_ENABLED` | `orchestrator` | `false` | `repoAccess.enabled` | Enables per-run repository lists, `GET /repos`, and the built-in `request_repo_access` MCP tool (`true`, `1`, `on`, or `yes`). | `v0.1.0` |
 | `REPO_MEMORY_ENABLED` | `orchestrator`, `sandbox` | `false` | `repoMemory.enabled` | Enables `.ai-chat/memory/*.md` coder prompt guidance and post-push memory extraction commits (`true`, `1`, `on`, or `yes`). | `v0.1.0` |
 | `REPO_MEMORY_MODEL` | `orchestrator` | Value of `LLM_MODEL` | Not set by chart | Optional model identifier overriding `LLM_MODEL` for the post-push `proposeRepoMemory` extraction call. | `v0.1.0` |
+| `REPO_MEMORY_INSTRUCTIONS` | `orchestrator` | Unset | `repoMemory.instructions` | Optional additional team instructions (at most 4000 characters) appended to the post-push `proposeRepoMemory` system prompt while preserving built-in JSON format, original-language, and untrusted-data rules. | `v0.2.0` |
 | `MCP_UPSTREAMS_FILE` | `orchestrator` | Unset | Set by chart (do not override) | Path to the MCP gateway JSON configuration file (mounted by the chart at `/etc/mcp/upstreams.json` from `mcp.config` when `mcp.enabled=true`). | `v0.1.0` |
 | `MCP_UPSTREAMS` | `orchestrator` | Unset | Not set by chart | Inline JSON MCP gateway configuration for Docker Compose or local runs only; setting both `MCP_UPSTREAMS` and `MCP_UPSTREAMS_FILE` (`mcp.enabled=true`) fails startup. | `v0.1.0` |
 | `MCP_PUBLIC_URL` | `orchestrator` | `LLM_PUBLIC_URL` with trailing `/v1` replaced by `/mcp` | `mcp.publicUrl` | Sandbox-facing URL for the orchestrator `POST /mcp` endpoint. | `v0.1.0` |
@@ -72,6 +73,8 @@ Scope and conventions:
 | `WORKSPACE_ROOT` | `sandbox` | `/workspace` | Not set by chart | Root directory for sandbox git mirrors, worktrees, locks, and read-only `refs/` checkouts; must match the sandbox `/workspace` volume mount. | `v0.0.1` |
 | `HEARTBEAT_MS` | `sandbox` | `30000` (30 s) | Not set by chart | Interval in milliseconds between Temporal activity heartbeats emitted during workspace preparation, agent execution, and verification. | `v0.0.1` |
 | `AGENT_RUNNER` | `sandbox` | `opencode` | Not set by chart | Selects the sandbox `AgentRunner` implementation (currently only `opencode` is supported). | `v0.0.1` |
+| `AGENT_PROMPT_RESEARCHER` | `sandbox` | Built-in researcher prompt | `sandbox.prompts.researcher` | Optional custom role prompt overriding the built-in read-only researcher instructions (read-only tool permissions and reference-repo boundaries remain enforced). | `v0.2.0` |
+| `AGENT_PROMPT_CODER` | `sandbox` | Built-in coder prompt | `sandbox.prompts.coder` | Optional custom role prompt overriding the built-in coder instructions (`.ai-chat/memory/*.md` guidance when `REPO_MEMORY_ENABLED=true` and reference-repo boundaries remain appended). | `v0.2.0` |
 
 ## Helm Chart Values Mapping
 
@@ -111,12 +114,14 @@ The table below maps [`charts/temporal-code-agent/values.yaml`](../charts/tempor
 | `orchestrator.resources`, `nodeSelector`, `tolerations`, `affinity` | `{}` / `[]` | Pod scheduling and resource limits for `orchestrator`. |
 | `sandbox.replicas` | `1` | Sandbox StatefulSet replica count (`agent-sandbox-0` .. `agent-sandbox-<N-1>`). |
 | `sandbox.persistence.size`, `sandbox.persistence.storageClass` | `10Gi`, `""` | PersistentVolumeClaim template mounted at `/workspace` on each sandbox pod. |
+| `sandbox.prompts.researcher`, `sandbox.prompts.coder` | `""`, `""` | Renders `AGENT_PROMPT_RESEARCHER` and `AGENT_PROMPT_CODER` on `sandbox` when non-empty. |
 | `sandbox.extraEnv` | `[]` | Extra Kubernetes `env` entries appended to the sandbox container. |
 | `sandbox.resources`, `nodeSelector`, `tolerations`, `affinity` | `{ requests: { cpu: '1', memory: 1Gi } }` | Pod scheduling and resource limits for `sandbox`. |
 | `networkPolicy.*` | `enabled: true` | Restricts sandbox egress (DNS, Temporal, orchestrator `:8080`, public HTTPS) and denies all ingress to sandbox pods. The chart sets no NetworkPolicy on the orchestrator. |
 | `admissionPolicy.enabled` | `false` | Optional `ValidatingAdmissionPolicy` (Kubernetes 1.30+) blocking `LoadBalancer`, `NodePort`, and `externalIPs` Services. |
 | `repoAccess.enabled` | `false` | Renders `REPO_ACCESS_ENABLED="true"` on `orchestrator` when `true`. |
 | `repoMemory.enabled` | `false` | Renders `REPO_MEMORY_ENABLED="true"` on both `orchestrator` and `sandbox` when `true`. |
+| `repoMemory.instructions` | `""` | Renders `REPO_MEMORY_INSTRUCTIONS` on `orchestrator` when `repoMemory.enabled=true` and non-empty. |
 | `mcp.enabled` | `false` | Renders `<fullname>-orchestrator-mcp` ConfigMap from `mcp.config` and sets `MCP_UPSTREAMS_FILE=/etc/mcp/upstreams.json`. |
 | `mcp.publicUrl` | `""` | Sets `MCP_PUBLIC_URL` when `mcp.enabled=true` and non-empty. |
 | `mcp.staticTokens` | `{}` | Maps each `<ENV_NAME>` to `{ secretName, key }` as a `secretKeyRef` on `orchestrator` when `mcp.enabled=true`. |
