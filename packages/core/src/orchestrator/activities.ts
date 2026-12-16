@@ -265,7 +265,7 @@ export function orchestratorActivities(
      * branch. Never fails the run: every error is returned as a status.
      */
     async proposeRepoMemory(args: ProposeRepoMemoryArgs): Promise<ProposeRepoMemoryResult> {
-      const result = await proposeRepoMemory(args);
+      const result = await proposeRepoMemory(args, proxy ? { llmAuth: proxy.upstreamAuthProvider } : {});
       if (result.status === 'error') {
         console.warn(`[repo-memory] proposeRepoMemory failed: ${result.reason ?? 'unknown error'}`);
       }

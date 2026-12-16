@@ -21,8 +21,14 @@ Scope and conventions:
 | `TEMPORAL_ADDRESS` | `orchestrator`, `sandbox` | `localhost:7233` | `temporal.address` | Temporal frontend gRPC `host:port` address (required by the Helm chart). | `v0.0.1` |
 | `TEMPORAL_NAMESPACE` | `orchestrator`, `sandbox` | `default` | `temporal.namespace` | Temporal namespace polled by the orchestrator and sandbox workers. | `v0.0.1` |
 | `LLM_BASE_URL` | `orchestrator` | Required (none) | `llm.existingSecret`, `llm.baseUrl` | OpenAI-compatible upstream LLM API base URL (for example `https://llm.example.com/v1`). | `v0.0.1` |
-| `LLM_API_KEY` | `orchestrator` | Required (none) | `llm.existingSecret`, `llm.apiKey` | Upstream LLM API key, held only by the orchestrator and never exposed to sandboxes. | `v0.0.1` |
+| `LLM_API_KEY` | `orchestrator` | Required when not using `LLM_OAUTH_*` | `llm.existingSecret`, `llm.apiKey` | Static upstream LLM API key (mutually exclusive with `LLM_OAUTH_*`), held only by the orchestrator and never exposed to sandboxes. | `v0.0.1` |
 | `LLM_MODEL` | `orchestrator` | Required (none) | `llm.existingSecret`, `llm.model` | Upstream model identifier enforced by the orchestrator LLM proxy on `/v1/chat/completions`. | `v0.0.1` |
+| `LLM_OAUTH_TOKEN_URL` | `orchestrator` | Required when using `LLM_OAUTH_*` | `llm.existingSecret`, `llm.oauth.tokenUrl` | OAuth 2.0 token endpoint URL used to obtain Bearer tokens via `client_credentials` (mutually exclusive with `LLM_API_KEY`). | `v0.2.0` |
+| `LLM_OAUTH_CLIENT_ID` | `orchestrator` | Required when using `LLM_OAUTH_*` | `llm.existingSecret`, `llm.oauth.clientId` | OAuth 2.0 client identifier for the upstream LLM `client_credentials` grant. | `v0.2.0` |
+| `LLM_OAUTH_CLIENT_SECRET` | `orchestrator` | Required when using `LLM_OAUTH_*` | `llm.existingSecret`, `llm.oauth.existingSecret`, `llm.oauth.clientSecret`, `llm.oauth.clientSecretKey` | OAuth 2.0 client secret for the upstream LLM `client_credentials` grant, held only by the orchestrator and never exposed to sandboxes. | `v0.2.0` |
+| `LLM_OAUTH_SCOPE` | `orchestrator` | Unset | `llm.existingSecret`, `llm.oauth.scope` | Optional OAuth 2.0 `scope` parameter sent on the upstream LLM `client_credentials` token request. | `v0.2.0` |
+| `LLM_OAUTH_AUDIENCE` | `orchestrator` | Unset | `llm.existingSecret`, `llm.oauth.audience` | Optional OAuth 2.0 `audience` parameter sent on the upstream LLM `client_credentials` token request. | `v0.2.0` |
+| `LLM_OAUTH_REFRESH_SKEW_SECONDS` | `orchestrator` | `60` | `llm.existingSecret`, `llm.oauth.refreshSkewSeconds` | Non-negative integer seconds before token expiry to proactively refresh the cached LLM Bearer token (clamped to half the token TTL for short-lived tokens). | `v0.2.0` |
 | `LLM_PUBLIC_URL` | `orchestrator` | `http://orchestrator:8080/v1` | Set by chart (do not override) | Sandbox-facing base URL for the orchestrator `/v1` proxy; also used to derive `/bundle` URLs and default `MCP_PUBLIC_URL`. | `v0.0.1` |
 | `PROXY_PORT` | `orchestrator` | `8080` | Not set by chart | TCP port on which the orchestrator listens for `/v1`, `/bundle`, `/repos`, `/patches`, and `/mcp` (keep `8080` in chart deployments to match the orchestrator `Service` and the sandbox `NetworkPolicy` egress rule targeting orchestrator `:8080`). | `v0.0.1` |
 | `ORCHESTRATOR_DIR` | `orchestrator` | `/tmp/orchestrator` | Not set by chart | Local scratch directory on the orchestrator for bare git mirrors, SSH `known_hosts`, and disk-backed patches when `ORCHESTRATOR_STORE=memory`. | `v0.0.1` |
@@ -78,8 +84,12 @@ The table below maps [`charts/temporal-code-agent/values.yaml`](../charts/tempor
 | `image.pullPolicy`, `imagePullSecrets` | `IfNotPresent`, `[]` | Image pull policy and registry pull Secrets on both pods. |
 | `temporal.address` | `""` (required) | Sets `TEMPORAL_ADDRESS` on `orchestrator` and `sandbox`. |
 | `temporal.namespace` | `default` | Sets `TEMPORAL_NAMESPACE` on `orchestrator` and `sandbox`. |
-| `llm.existingSecret` | `""` | Existing Secret supplying `LLM_BASE_URL`, `LLM_API_KEY`, and `LLM_MODEL` to `orchestrator`. |
-| `llm.baseUrl`, `llm.apiKey`, `llm.model` | `""` | Creates `<fullname>-llm` Secret with `LLM_BASE_URL`, `LLM_API_KEY`, and `LLM_MODEL` when `llm.existingSecret` is empty. |
+| `llm.existingSecret` | `""` | Existing Secret supplying `LLM_BASE_URL`, `LLM_MODEL`, and either `LLM_API_KEY` (when `llm.oauth.enabled=false`) or `LLM_OAUTH_CLIENT_SECRET` (when `llm.oauth.enabled=true`; may also provide `LLM_OAUTH_TOKEN_URL`, `LLM_OAUTH_CLIENT_ID`, and optional `LLM_OAUTH_SCOPE`, `LLM_OAUTH_AUDIENCE`, `LLM_OAUTH_REFRESH_SKEW_SECONDS`) to `orchestrator`. |
+| `llm.baseUrl`, `llm.apiKey`, `llm.model` | `""` | Creates `<fullname>-llm` Secret with `LLM_BASE_URL`, `LLM_MODEL`, and `LLM_API_KEY` (static mode) when `llm.existingSecret` is empty. |
+| `llm.oauth.enabled` | `false` | Switches `orchestrator` LLM auth from static `LLM_API_KEY` to OAuth 2.0 `client_credentials` (`LLM_OAUTH_*`); never injected into `sandbox`. |
+| `llm.oauth.tokenUrl`, `llm.oauth.clientId` | `""`, `""` | Sets `LLM_OAUTH_TOKEN_URL` and `LLM_OAUTH_CLIENT_ID` on `orchestrator` when `llm.oauth.enabled=true` (falls back to keys in `llm.existingSecret` when unset). |
+| `llm.oauth.clientSecret`, `llm.oauth.existingSecret`, `llm.oauth.clientSecretKey` | `""`, `""`, `LLM_OAUTH_CLIENT_SECRET` | Supplies `LLM_OAUTH_CLIENT_SECRET` via `secretKeyRef` from `llm.oauth.existingSecret`, `llm.existingSecret`, or the chart-managed `<fullname>-llm` Secret. |
+| `llm.oauth.scope`, `llm.oauth.audience`, `llm.oauth.refreshSkewSeconds` | `""`, `""`, `""` | Optional `LLM_OAUTH_SCOPE`, `LLM_OAUTH_AUDIENCE`, and `LLM_OAUTH_REFRESH_SKEW_SECONDS` on `orchestrator` when `llm.oauth.enabled=true` (optional keys in `llm.existingSecret` when unset). |
 | `git.host` | `ssh` | Selects `ssh` (omits `GIT_HOST`), `github` (`GIT_HOST=github`), or `gitlab` (`GIT_HOST=gitlab`). |
 | `git.allowedRepos` | `[]` (required non-empty) | Comma-joined into `GIT_ALLOWED_REPOS` on `orchestrator`. |
 | `git.writableRepos` | `[]` | Comma-joined into `GIT_WRITABLE_REPOS` when non-empty. |
@@ -154,13 +164,17 @@ Keep these constraints in mind when using `extraEnv`:
 
 ## Required LLM Configuration
 
-The orchestrator has no vendor defaults. All three environment variables are required at startup:
+The orchestrator has no vendor defaults. Every deployment requires `LLM_BASE_URL` and `LLM_MODEL`, plus **one** of two mutually exclusive upstream authentication modes (held only by the orchestrator and never exposed to sandboxes):
 
-- `LLM_BASE_URL` — OpenAI-compatible upstream base URL (for example, `https://api.example.com/v1`)
-- `LLM_API_KEY` — upstream API key (held only by the orchestrator)
-- `LLM_MODEL` — target model identifier
+- **Static API key**:
+  - `LLM_API_KEY` — upstream API key sent as `Authorization: Bearer <LLM_API_KEY>`
+- **OAuth 2.0 `client_credentials`**:
+  - `LLM_OAUTH_TOKEN_URL` — token endpoint URL (`http://` or `https://`)
+  - `LLM_OAUTH_CLIENT_ID` — OAuth client ID
+  - `LLM_OAUTH_CLIENT_SECRET` — OAuth client secret
+  - Optional: `LLM_OAUTH_SCOPE`, `LLM_OAUTH_AUDIENCE`, `LLM_OAUTH_REFRESH_SKEW_SECONDS` (default `60`, clamped to half the token TTL for short-lived tokens)
 
-If any of these variables is unset or blank, the orchestrator exits immediately naming the missing variable(s).
+If any required variable is unset or blank, or if both `LLM_API_KEY` and any `LLM_OAUTH_*` variable are set together, the orchestrator exits immediately at startup without printing secret values.
 
 ## Grant Verification
 

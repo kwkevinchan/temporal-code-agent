@@ -1,20 +1,26 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { DEFAULT_MAX_PATCH_BYTES, type PatchRef } from '../config';
+import { createStaticLlmAuthProvider, type LlmAuthProvider } from './llmAuth';
 import type { McpGateway } from './mcp/gateway';
 import { MemoryRunKeyStore, type RunKeyStore } from './store';
 
 /**
- * The only place that holds the LLM key. The sandbox gets a short-lived key per
+ * The only place that holds the LLM credentials. The sandbox gets a short-lived key per
  * run, good for this proxy only. The proxy picks the model, caps the tokens of
  * one run and refuses a key after it is revoked or expired.
  */
 export type ProxyOptions = {
   /** Upstream OpenAI-compatible base URL, e.g. https://api.example.com/v1 */
   upstreamBaseUrl: string;
-  upstreamKey: string;
+  /** Static upstream API key (mutually exclusive with `upstreamAuth`). */
+  upstreamKey?: string;
+  /** Dynamic upstream bearer token provider (e.g. OAuth 2.0 client_credentials). */
+  upstreamAuth?: LlmAuthProvider;
   /** The model every request is rewritten to, whatever the client asked for. */
   model: string;
   now?: () => number;
+  /** Optional fetch implementation for upstream LLM calls (defaults to global fetch). */
+  fetchImpl?: typeof fetch;
   /** Backing store for run keys and token usage (defaults to in-memory). */
   runKeyStore?: RunKeyStore;
   /** Serves GET /bundle/<repo>/<encoded-branch> (supports multi-level GitLab groups) to a holder of a live run key. */
@@ -47,10 +53,25 @@ export class LlmProxy {
   private readonly runKeys: RunKeyStore;
   private server?: Server;
   private readonly now: () => number;
+  private readonly auth: LlmAuthProvider;
+  private readonly fetchImpl: typeof fetch;
 
   constructor(private readonly options: ProxyOptions) {
+    if (options.upstreamKey && options.upstreamAuth) {
+      throw new Error('LlmProxy accepts either upstreamKey or upstreamAuth, not both');
+    }
+    if (!options.upstreamKey && !options.upstreamAuth) {
+      throw new Error('LlmProxy requires either upstreamKey or upstreamAuth');
+    }
     this.now = options.now ?? Date.now;
     this.runKeys = options.runKeyStore ?? new MemoryRunKeyStore(this.now);
+    this.auth = options.upstreamAuth ?? createStaticLlmAuthProvider(options.upstreamKey!);
+    this.fetchImpl = options.fetchImpl ?? fetch;
+  }
+
+  /** Shared upstream auth provider (reused by orchestrator activities such as repo memory). */
+  get upstreamAuthProvider(): LlmAuthProvider {
+    return this.auth;
   }
 
   /** A new key for one run. `runId` is the Temporal workflow id plus attempt. */
@@ -65,7 +86,7 @@ export class LlmProxy {
   listen(port: number, host = '0.0.0.0'): Promise<number> {
     this.server = createServer((req, res) => {
       this.handle(req, res).catch(error => {
-        console.error('proxy error', error);
+        console.error('proxy error', error instanceof Error ? error.message : 'unknown error');
         if (!res.headersSent) res.writeHead(502, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ error: { message: 'upstream failed' } }));
       });
@@ -92,6 +113,14 @@ export class LlmProxy {
   private payloadTooLarge(res: ServerResponse, limit: number) {
     res.writeHead(413, { 'content-type': 'application/json', connection: 'close' });
     res.end(JSON.stringify({ error: { message: `patch is larger than ${limit} bytes` } }));
+  }
+
+  private async postChatCompletions(bodyJson: string, token: string): Promise<Response> {
+    return this.fetchImpl(`${this.options.upstreamBaseUrl.replace(/\/$/, '')}/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+      body: bodyJson,
+    });
   }
 
   private async handle(req: IncomingMessage, res: ServerResponse) {
@@ -175,18 +204,25 @@ export class LlmProxy {
     // Keep one answer from using the rest of the budget.
     body.max_tokens = Math.min(Number(body.max_tokens) || 8192, Math.max(256, run.maxTokens - run.used));
     if (body.stream) body.stream_options = { ...body.stream_options, include_usage: true };
+    const bodyJson = JSON.stringify(body);
 
-    const upstream = await fetch(`${this.options.upstreamBaseUrl.replace(/\/$/, '')}/chat/completions`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${this.options.upstreamKey}` },
-      body: JSON.stringify(body),
-    });
+    const token = await this.auth.getToken();
+    let upstream = await this.postChatCompletions(bodyJson, token);
+    if (upstream.status === 401 && this.auth.supportsRefresh) {
+      await upstream.body?.cancel().catch(() => undefined);
+      this.auth.invalidate(token);
+      const refreshedToken = await this.auth.getToken();
+      upstream = await this.postChatCompletions(bodyJson, refreshedToken);
+    }
+
     res.writeHead(upstream.status, { 'content-type': upstream.headers.get('content-type') ?? 'application/json' });
     let tail = '';
     const decoder = new TextDecoder();
-    for await (const chunk of upstream.body as unknown as AsyncIterable<Uint8Array>) {
-      res.write(chunk);
-      tail = (tail + decoder.decode(chunk, { stream: true })).slice(-4000);
+    if (upstream.body) {
+      for await (const chunk of upstream.body as unknown as AsyncIterable<Uint8Array>) {
+        res.write(chunk);
+        tail = (tail + decoder.decode(chunk, { stream: true })).slice(-4000);
+      }
     }
     res.end();
     const tokens = usageOf(tail);

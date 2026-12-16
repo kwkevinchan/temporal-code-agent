@@ -17,12 +17,29 @@ temporal:
 
 # Upstream model (OpenAI-compatible API). Only the orchestrator gets these.
 llm:
-  # Existing Secret with keys LLM_BASE_URL, LLM_API_KEY and LLM_MODEL.
+  # Existing Secret supplying LLM_BASE_URL, LLM_MODEL, and either LLM_API_KEY
+  # (default static mode) or LLM_OAUTH_CLIENT_SECRET (when llm.oauth.enabled=true;
+  # may also supply LLM_OAUTH_TOKEN_URL, LLM_OAUTH_CLIENT_ID, and optional
+  # LLM_OAUTH_SCOPE, LLM_OAUTH_AUDIENCE, LLM_OAUTH_REFRESH_SKEW_SECONDS).
   existingSecret: ''
   # Used only when existingSecret is empty; the chart then creates the Secret.
   baseUrl: ''
   apiKey: ''
   model: ''
+  # Optional OAuth 2.0 client_credentials authentication (mutually exclusive with apiKey).
+  oauth:
+    enabled: false
+    tokenUrl: ''
+    clientId: ''
+    # Inline client secret (used only when llm.existingSecret and llm.oauth.existingSecret are empty).
+    clientSecret: ''
+    # Optional existing Secret holding LLM_OAUTH_CLIENT_SECRET (when not using llm.existingSecret).
+    existingSecret: ''
+    clientSecretKey: LLM_OAUTH_CLIENT_SECRET
+    scope: ''
+    audience: ''
+    # Seconds before expiry to proactively refresh the token (empty uses process default 60).
+    refreshSkewSeconds: ''
 
 git:
   # ssh (no PR/MR, returns a compare URL), github (GitHub App) or gitlab (project/group access token).

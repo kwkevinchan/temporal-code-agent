@@ -47,9 +47,53 @@ spec:
               value: {{ printf "http://%s:8080/v1" (include "tca.orchestrator" .) | quote }}
             - name: SANDBOX_DNS_HOST
               value: {{ include "tca.sandbox" . | quote }}
+            {{- $oauth := .Values.llm.oauth | default dict }}
+            {{- $hasOAuthSkew := and (hasKey $oauth "refreshSkewSeconds") (not (kindIs "invalid" $oauth.refreshSkewSeconds)) (ne (toString $oauth.refreshSkewSeconds) "") }}
+            {{- if $oauth.enabled }}
+            {{- range $key := list "LLM_BASE_URL" "LLM_MODEL" }}
+            - name: {{ $key }}
+              valueFrom: { secretKeyRef: { name: {{ include "tca.llmSecret" $ }}, key: {{ $key }} } }
+            {{- end }}
+            {{- if $oauth.tokenUrl }}
+            - { name: LLM_OAUTH_TOKEN_URL, value: {{ $oauth.tokenUrl | quote }} }
+            {{- else if .Values.llm.existingSecret }}
+            - name: LLM_OAUTH_TOKEN_URL
+              valueFrom: { secretKeyRef: { name: {{ include "tca.llmSecret" . }}, key: LLM_OAUTH_TOKEN_URL } }
+            {{- end }}
+            {{- if $oauth.clientId }}
+            - { name: LLM_OAUTH_CLIENT_ID, value: {{ $oauth.clientId | quote }} }
+            {{- else if .Values.llm.existingSecret }}
+            - name: LLM_OAUTH_CLIENT_ID
+              valueFrom: { secretKeyRef: { name: {{ include "tca.llmSecret" . }}, key: LLM_OAUTH_CLIENT_ID } }
+            {{- end }}
+            - name: LLM_OAUTH_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ default (include "tca.llmSecret" .) $oauth.existingSecret }}
+                  key: {{ $oauth.clientSecretKey | default "LLM_OAUTH_CLIENT_SECRET" }}
+            {{- if $oauth.scope }}
+            - { name: LLM_OAUTH_SCOPE, value: {{ $oauth.scope | quote }} }
+            {{- else if .Values.llm.existingSecret }}
+            - name: LLM_OAUTH_SCOPE
+              valueFrom: { secretKeyRef: { name: {{ include "tca.llmSecret" . }}, key: LLM_OAUTH_SCOPE, optional: true } }
+            {{- end }}
+            {{- if $oauth.audience }}
+            - { name: LLM_OAUTH_AUDIENCE, value: {{ $oauth.audience | quote }} }
+            {{- else if .Values.llm.existingSecret }}
+            - name: LLM_OAUTH_AUDIENCE
+              valueFrom: { secretKeyRef: { name: {{ include "tca.llmSecret" . }}, key: LLM_OAUTH_AUDIENCE, optional: true } }
+            {{- end }}
+            {{- if $hasOAuthSkew }}
+            - { name: LLM_OAUTH_REFRESH_SKEW_SECONDS, value: {{ $oauth.refreshSkewSeconds | toString | quote }} }
+            {{- else if .Values.llm.existingSecret }}
+            - name: LLM_OAUTH_REFRESH_SKEW_SECONDS
+              valueFrom: { secretKeyRef: { name: {{ include "tca.llmSecret" . }}, key: LLM_OAUTH_REFRESH_SKEW_SECONDS, optional: true } }
+            {{- end }}
+            {{- else }}
             {{- range $key := list "LLM_BASE_URL" "LLM_API_KEY" "LLM_MODEL" }}
             - name: {{ $key }}
               valueFrom: { secretKeyRef: { name: {{ include "tca.llmSecret" $ }}, key: {{ $key }} } }
+            {{- end }}
             {{- end }}
             - { name: GIT_ALLOWED_REPOS, value: {{ join "," $git.allowedRepos | quote }} }
             {{- with $git.writableRepos }}

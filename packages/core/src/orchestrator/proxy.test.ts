@@ -1,6 +1,7 @@
 import { strict as assert } from 'node:assert';
 import { createServer } from 'node:http';
 import { test } from 'node:test';
+import { OAuthClientCredentialsTokenProvider } from './llmAuth';
 import { LlmProxy, usageOf } from './proxy';
 
 async function upstream() {
@@ -71,4 +72,152 @@ test('usage is read from JSON and from the last SSE chunk', () => {
   assert.equal(usageOf('{"usage":{"total_tokens":42}}'), 42);
   assert.equal(usageOf('data: {"usage":{"total_tokens":7}}\n\ndata: {"usage":{"total_tokens":9}}\n\ndata: [DONE]'), 9);
   assert.equal(usageOf('data: [DONE]'), 0);
+});
+
+test('LlmProxy uses OAuth client_credentials tokens, refreshes before expiry, and retries once on upstream 401', async () => {
+  let now = 1_700_000_000_000;
+  let tokenSeq = 0;
+  let rejectedOnce = false;
+  const seenAuth: Array<string | undefined> = [];
+
+  const server = createServer(async (req, res) => {
+    let raw = '';
+    for await (const part of req) raw += part;
+    void raw;
+    seenAuth.push(req.headers.authorization);
+    // Reject the first request carrying tok-2 with 401 to verify cache clear + single retry.
+    if (req.headers.authorization === 'Bearer tok-2' && !rejectedOnce) {
+      rejectedOnce = true;
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'token revoked' } }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ choices: [{ message: { content: 'ok' } }], usage: { total_tokens: 10 } }));
+  });
+  await new Promise<void>(r => server.listen(0, '127.0.0.1', () => r()));
+  const upstreamUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`;
+
+  const auth = new OAuthClientCredentialsTokenProvider(
+    {
+      tokenUrl: 'https://idp.example.com/token',
+      clientId: 'code-agent',
+      clientSecret: 'proxy-test-secret',
+      refreshSkewSeconds: 60,
+    },
+    {
+      now: () => now,
+      fetchImpl: async () => {
+        tokenSeq += 1;
+        return new Response(JSON.stringify({ access_token: `tok-${tokenSeq}`, expires_in: 300 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      },
+    },
+  );
+
+  const proxy = new LlmProxy({ upstreamBaseUrl: upstreamUrl, upstreamAuth: auth, model: 'm', now: () => now });
+  const port = await proxy.listen(0, '127.0.0.1');
+  const runKey = await proxy.issue('wf-oauth', 600_000, 10_000);
+  try {
+    // 1. Initial call fetches tok-1 and caches it.
+    assert.equal((await call(port, runKey)).status, 200);
+    assert.equal((await call(port, runKey)).status, 200);
+    assert.deepEqual(seenAuth, ['Bearer tok-1', 'Bearer tok-1']);
+    assert.equal(tokenSeq, 1);
+
+    // 2. Advance past skew (240 s) -> proactively fetches tok-2; upstream rejects tok-2 with 401 ->
+    //    proxy clears cache, fetches tok-3, and retries once to succeed with 200.
+    now += 240_000;
+    const retried = await call(port, runKey);
+    assert.equal(retried.status, 200);
+    assert.deepEqual(seenAuth, ['Bearer tok-1', 'Bearer tok-1', 'Bearer tok-2', 'Bearer tok-3']);
+    assert.equal(tokenSeq, 3);
+  } finally {
+    await proxy.close();
+    server.close();
+  }
+});
+
+test('LlmProxy retries at most once on persistent 401 and never logs OAuth secrets on token failure', async () => {
+  const secret = 'very-secret-client-credential';
+  let upstreamCalls = 0;
+  const server = createServer(async (req, res) => {
+    for await (const _ of req) {
+      // drain
+    }
+    upstreamCalls += 1;
+    res.writeHead(401, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: { message: 'still unauthorized' } }));
+  });
+  await new Promise<void>(r => server.listen(0, '127.0.0.1', () => r()));
+  const upstreamUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`;
+
+  let tokenCalls = 0;
+  const auth = new OAuthClientCredentialsTokenProvider(
+    {
+      tokenUrl: 'https://idp.example.com/token',
+      clientId: 'code-agent',
+      clientSecret: secret,
+      refreshSkewSeconds: 60,
+    },
+    {
+      fetchImpl: async () => {
+        tokenCalls += 1;
+        return new Response(JSON.stringify({ access_token: `tok-${tokenCalls}`, expires_in: 300 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      },
+    },
+  );
+  const proxy = new LlmProxy({ upstreamBaseUrl: upstreamUrl, upstreamAuth: auth, model: 'm' });
+  const port = await proxy.listen(0, '127.0.0.1');
+  const runKey = await proxy.issue('wf-401', 60_000, 10_000);
+  try {
+    const res = await call(port, runKey);
+    assert.equal(res.status, 401);
+    assert.equal(upstreamCalls, 2, 'retries exactly once before returning 401');
+    assert.equal(tokenCalls, 2);
+  } finally {
+    await proxy.close();
+    server.close();
+  }
+
+  // Token failure: error response and console.error must not contain clientSecret.
+  const errors: string[] = [];
+  const origError = console.error;
+  console.error = (...args: unknown[]) => {
+    errors.push(args.map(String).join(' '));
+  };
+  const failingAuth = new OAuthClientCredentialsTokenProvider(
+    {
+      tokenUrl: 'https://idp.example.com/token',
+      clientId: 'code-agent',
+      clientSecret: secret,
+      refreshSkewSeconds: 60,
+    },
+    {
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ error: 'invalid_client', error_description: `leaked ${secret}` }), {
+          status: 401,
+          headers: { 'content-type': 'application/json' },
+        }),
+    },
+  );
+  const failingProxy = new LlmProxy({ upstreamBaseUrl: 'http://127.0.0.1:9/v1', upstreamAuth: failingAuth, model: 'm' });
+  const failingPort = await failingProxy.listen(0, '127.0.0.1');
+  const failingKey = await failingProxy.issue('wf-fail', 60_000, 10_000);
+  try {
+    const res = await call(failingPort, failingKey);
+    assert.equal(res.status, 502);
+    const body = await res.text();
+    assert.equal(body.includes(secret), false);
+    assert.ok(errors.length > 0);
+    assert.equal(errors.some(line => line.includes(secret)), false);
+  } finally {
+    console.error = origError;
+    await failingProxy.close();
+  }
 });
