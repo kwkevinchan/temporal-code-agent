@@ -103,6 +103,11 @@ sandbox:
   persistence:
     size: 10Gi
     storageClass: '' # empty means the cluster default
+  # Optional custom role prompts rendered as AGENT_PROMPT_RESEARCHER / AGENT_PROMPT_CODER when non-empty.
+  # Empty strings keep the built-in prompts unchanged.
+  prompts:
+    researcher: ''
+    coder: ''
   extraEnv: []
   nodeSelector: {}
   tolerations: []
@@ -134,6 +139,10 @@ repoAccess:
 # branch). The files take effect only after a human merges that PR/MR.
 repoMemory:
   enabled: false
+  # Optional additional instructions appended to the repo memory extraction
+  # system prompt (up to 4000 chars). Rendered as REPO_MEMORY_INSTRUCTIONS on
+  # orchestrator only when enabled and non-empty.
+  instructions: ''
 
 # MCP gateway on the orchestrator proxy. Off by default: no ConfigMap and no
 # extra env, so a stock render is unchanged. The chart puts no egress policy on

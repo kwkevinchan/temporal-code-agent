@@ -95,6 +95,8 @@ const MEMORY_CODER_INSTRUCTIONS =
 
 export type PromptOptions = {
   repoMemory?: boolean;
+  researcherPrompt?: string;
+  coderPrompt?: string;
 };
 
 export function promptFor(
@@ -103,10 +105,19 @@ export function promptFor(
   refsDir?: string,
   options: PromptOptions = {},
 ): string {
-  const rolePrompt =
-    role === 'coder' && options.repoMemory
-      ? PROMPTS.coder.replace('When finished,', `${MEMORY_CODER_INSTRUCTIONS}When finished,`)
-      : PROMPTS[role];
+  const custom = (role === 'researcher' ? options.researcherPrompt : options.coderPrompt)?.trim();
+  let rolePrompt: string;
+  if (custom) {
+    const memoryPart =
+      role === 'coder' && options.repoMemory ? `\n\n${MEMORY_CODER_INSTRUCTIONS.trim()}` : '';
+    const heading = role === 'researcher' ? 'Question:' : 'Task:';
+    rolePrompt = `${custom}${memoryPart}\n\n${heading}\n`;
+  } else {
+    rolePrompt =
+      role === 'coder' && options.repoMemory
+        ? PROMPTS.coder.replace('When finished,', `${MEMORY_CODER_INSTRUCTIONS}When finished,`)
+        : PROMPTS[role];
+  }
   const base = rolePrompt + spec;
   if (!refsDir) return base;
   return (
@@ -194,6 +205,8 @@ export class OpenCodeRunner implements AgentRunner {
         input.workdir,
         promptFor(input.role, input.spec, input.refsDir, {
           repoMemory: input.role === 'coder' && repoMemoryEnabled(),
+          researcherPrompt: process.env.AGENT_PROMPT_RESEARCHER,
+          coderPrompt: process.env.AGENT_PROMPT_CODER,
         }),
       ],
       env,

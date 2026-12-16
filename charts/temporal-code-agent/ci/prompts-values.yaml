@@ -1,0 +1,20 @@
+# Repo memory instructions and custom sandbox role prompts.
+temporal:
+  address: temporal-frontend.temporal:7233
+llm:
+  baseUrl: https://llm.example.com/v1
+  apiKey: sk-example
+  model: example/model
+git:
+  allowedRepos: [example-org/service]
+  ssh:
+    existingSecret: git-ssh
+grant:
+  allowUnverifiedRuns: true
+repoMemory:
+  enabled: true
+  instructions: 'Focus on service ownership, migration pitfalls, and API conventions.'
+sandbox:
+  prompts:
+    researcher: 'You are a read-only code researcher. Reply concisely in the language of the question.'
+    coder: 'You are a focused coder. Keep diffs minimal and reply in the language of the task.'

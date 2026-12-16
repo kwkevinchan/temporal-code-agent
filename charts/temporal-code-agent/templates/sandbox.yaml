@@ -57,6 +57,12 @@ spec:
             {{- if ((.Values.repoMemory).enabled) }}
             - { name: REPO_MEMORY_ENABLED, value: "true" }
             {{- end }}
+            {{- with ((.Values.sandbox).prompts).researcher }}
+            - { name: AGENT_PROMPT_RESEARCHER, value: {{ . | quote }} }
+            {{- end }}
+            {{- with ((.Values.sandbox).prompts).coder }}
+            - { name: AGENT_PROMPT_CODER, value: {{ . | quote }} }
+            {{- end }}
             {{- with .Values.sandbox.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

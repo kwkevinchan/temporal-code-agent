@@ -107,6 +107,9 @@ spec:
             {{- end }}
             {{- if ((.Values.repoMemory).enabled) }}
             - { name: REPO_MEMORY_ENABLED, value: "true" }
+            {{- with (.Values.repoMemory).instructions }}
+            - { name: REPO_MEMORY_INSTRUCTIONS, value: {{ . | quote }} }
+            {{- end }}
             {{- end }}
             {{- with $git.blockedPaths }}
             - { name: GIT_BLOCKED_PATHS, value: {{ join "," . | quote }} }
