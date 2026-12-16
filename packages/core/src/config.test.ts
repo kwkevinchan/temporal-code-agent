@@ -111,6 +111,121 @@ test('parseLlmConfig requires LLM_BASE_URL, LLM_API_KEY, and LLM_MODEL with no d
   );
 });
 
+test('parseLlmConfig supports OAuth 2.0 client_credentials and rejects conflicts or missing fields without leaking secrets', () => {
+  const secret = 'super-secret-oauth-client-secret-value';
+  const apiKey = 'sk-static-api-key-value';
+
+  assert.deepEqual(
+    parseLlmConfig({
+      LLM_BASE_URL: ' https://llm.example.com/v1 ',
+      LLM_MODEL: ' example/model-1 ',
+      LLM_OAUTH_TOKEN_URL: ' https://idp.example.com/oauth2/token ',
+      LLM_OAUTH_CLIENT_ID: ' code-agent-llm ',
+      LLM_OAUTH_CLIENT_SECRET: ` ${secret} `,
+    }),
+    {
+      baseUrl: 'https://llm.example.com/v1',
+      model: 'example/model-1',
+      oauth: {
+        tokenUrl: 'https://idp.example.com/oauth2/token',
+        clientId: 'code-agent-llm',
+        clientSecret: secret,
+        refreshSkewSeconds: 60,
+      },
+    },
+  );
+
+  assert.deepEqual(
+    parseLlmConfig({
+      LLM_BASE_URL: 'https://llm.example.com/v1',
+      LLM_MODEL: 'example/model-1',
+      LLM_OAUTH_TOKEN_URL: 'https://idp.example.com/oauth2/token',
+      LLM_OAUTH_CLIENT_ID: 'code-agent-llm',
+      LLM_OAUTH_CLIENT_SECRET: secret,
+      LLM_OAUTH_SCOPE: ' llm.invoke ',
+      LLM_OAUTH_AUDIENCE: ' https://llm.example.com ',
+      LLM_OAUTH_REFRESH_SKEW_SECONDS: '0',
+    }),
+    {
+      baseUrl: 'https://llm.example.com/v1',
+      model: 'example/model-1',
+      oauth: {
+        tokenUrl: 'https://idp.example.com/oauth2/token',
+        clientId: 'code-agent-llm',
+        clientSecret: secret,
+        scope: 'llm.invoke',
+        audience: 'https://llm.example.com',
+        refreshSkewSeconds: 0,
+      },
+    },
+  );
+
+  // Mutual exclusion between LLM_API_KEY and any LLM_OAUTH_* variable.
+  assert.throws(
+    () =>
+      parseLlmConfig({
+        LLM_BASE_URL: 'https://llm.example.com/v1',
+        LLM_MODEL: 'm',
+        LLM_API_KEY: apiKey,
+        LLM_OAUTH_TOKEN_URL: 'https://idp.example.com/token',
+        LLM_OAUTH_CLIENT_ID: 'cid',
+        LLM_OAUTH_CLIENT_SECRET: secret,
+      }),
+    error => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, /Cannot set both LLM_API_KEY and LLM_OAUTH_\*/);
+      assert.equal(error.message.includes(secret), false);
+      assert.equal(error.message.includes(apiKey), false);
+      return true;
+    },
+  );
+
+  // Missing required OAuth fields.
+  assert.throws(
+    () =>
+      parseLlmConfig({
+        LLM_BASE_URL: 'https://llm.example.com/v1',
+        LLM_MODEL: 'm',
+        LLM_OAUTH_CLIENT_SECRET: secret,
+      }),
+    error => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, /Missing required LLM environment variable\(s\): LLM_OAUTH_TOKEN_URL, LLM_OAUTH_CLIENT_ID$/);
+      assert.equal(error.message.includes(secret), false);
+      return true;
+    },
+  );
+
+  // Invalid token URL and invalid skew seconds.
+  assert.throws(
+    () =>
+      parseLlmConfig({
+        LLM_BASE_URL: 'https://llm.example.com/v1',
+        LLM_MODEL: 'm',
+        LLM_OAUTH_TOKEN_URL: 'ftp://idp.example.com/token',
+        LLM_OAUTH_CLIENT_ID: 'cid',
+        LLM_OAUTH_CLIENT_SECRET: secret,
+      }),
+    /LLM_OAUTH_TOKEN_URL must be a valid http\(s\) URL/,
+  );
+
+  for (const bad of ['-1', '1.5', 'abc']) {
+    assert.throws(
+      () =>
+        parseLlmConfig({
+          LLM_BASE_URL: 'https://llm.example.com/v1',
+          LLM_MODEL: 'm',
+          LLM_OAUTH_TOKEN_URL: 'https://idp.example.com/token',
+          LLM_OAUTH_CLIENT_ID: 'cid',
+          LLM_OAUTH_CLIENT_SECRET: secret,
+          LLM_OAUTH_REFRESH_SKEW_SECONDS: bad,
+        }),
+      /LLM_OAUTH_REFRESH_SKEW_SECONDS must be a non-negative integer/,
+      bad,
+    );
+  }
+});
+
 test('parseUpsertSearchAttributes defaults on and treats false/off/0/no as off', () => {
   assert.equal(parseUpsertSearchAttributes(undefined), true);
   assert.equal(parseUpsertSearchAttributes(''), true);

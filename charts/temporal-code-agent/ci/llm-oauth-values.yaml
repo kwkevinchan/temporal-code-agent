@@ -1,0 +1,20 @@
+# OAuth 2.0 client_credentials authentication for the upstream LLM (inline values + existing secret).
+temporal:
+  address: temporal-frontend.temporal:7233
+llm:
+  baseUrl: https://llm.example.com/v1
+  model: example/model
+  oauth:
+    enabled: true
+    tokenUrl: https://idp.example.com/oauth2/token
+    clientId: code-agent-llm
+    existingSecret: llm-oauth-secret
+    scope: llm.invoke
+    audience: https://llm.example.com
+    refreshSkewSeconds: 45
+git:
+  allowedRepos: [example-org/service]
+  ssh:
+    existingSecret: git-ssh
+grant:
+  allowUnverifiedRuns: true

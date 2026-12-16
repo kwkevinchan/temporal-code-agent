@@ -17,6 +17,7 @@ import {
   listMemoryFiles,
   type GitOperationOptions,
 } from './git';
+import { createLlmAuthProvider, type LlmAuthProvider } from './llmAuth';
 
 export const MAX_MEMORY_ENTRIES = 5;
 export const MAX_MEMORY_CONTENT_CHARS = 4_000;
@@ -79,6 +80,7 @@ export type ProposeRepoMemoryDeps = {
   now?: () => Date;
   git?: GitOperationOptions;
   llm?: LlmConfig;
+  llmAuth?: LlmAuthProvider;
 };
 
 export function utcDateString(date: Date = new Date()): string {
@@ -378,24 +380,34 @@ async function completeMemories(
   const llm = deps.llm ?? parseLlmConfig(env);
   const model = env.REPO_MEMORY_MODEL?.trim() || llm.model;
   const fetchImpl = deps.fetchImpl ?? fetch;
+  const auth = deps.llmAuth ?? createLlmAuthProvider(llm, { fetchImpl });
   const base = llm.baseUrl.replace(/\/+$/, '');
   const url = `${base}/chat/completions`;
-  const response = await fetchImpl(url, {
-    method: 'POST',
-    headers: {
-      authorization: `Bearer ${llm.apiKey}`,
-      'content-type': 'application/json',
-    },
-    body: JSON.stringify({
-      model,
-      temperature: 0,
-      messages: [
-        { role: 'system', content: SYSTEM_PROMPT },
-        { role: 'user', content: buildUserPrompt(args, existing) },
-      ],
-    }),
-    signal: AbortSignal.timeout(90_000),
+  const payload = JSON.stringify({
+    model,
+    temperature: 0,
+    messages: [
+      { role: 'system', content: SYSTEM_PROMPT },
+      { role: 'user', content: buildUserPrompt(args, existing) },
+    ],
   });
+  const send = (token: string) =>
+    fetchImpl(url, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/json',
+      },
+      body: payload,
+      signal: AbortSignal.timeout(90_000),
+    });
+  const token = await auth.getToken();
+  let response = await send(token);
+  if (response.status === 401 && auth.supportsRefresh) {
+    await response.body?.cancel().catch(() => undefined);
+    auth.invalidate(token);
+    response = await send(await auth.getToken());
+  }
   if (!response.ok) {
     throw new Error(`memory LLM failed: ${response.status} ${truncateHeadTail((await response.text()).trim(), 300)}`);
   }

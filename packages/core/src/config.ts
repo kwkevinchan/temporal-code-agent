@@ -66,20 +66,100 @@ export function parseMaxPatchBytes(raw: string | undefined): number {
   return parsed;
 }
 
+/** Default seconds before expiry to proactively refresh an LLM OAuth access token. */
+export const DEFAULT_LLM_OAUTH_REFRESH_SKEW_SECONDS = 60;
+
+export type LlmOAuthConfig = {
+  tokenUrl: string;
+  clientId: string;
+  clientSecret: string;
+  scope?: string;
+  audience?: string;
+  refreshSkewSeconds: number;
+};
+
 export type LlmConfig = {
   baseUrl: string;
-  apiKey: string;
+  /** Present when using static API key authentication (`LLM_API_KEY`). */
+  apiKey?: string;
+  /** Present when using OAuth 2.0 `client_credentials` (`LLM_OAUTH_*`). */
+  oauth?: LlmOAuthConfig;
   model: string;
 };
 
+function parseHttpUrl(value: string, name: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error(`${name} must be a valid http(s) URL`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`${name} must be a valid http(s) URL`);
+  }
+  return value;
+}
+
+function parseRefreshSkewSeconds(raw: string | undefined): number {
+  if (!raw) return DEFAULT_LLM_OAUTH_REFRESH_SKEW_SECONDS;
+  const parsed = Number(raw);
+  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(parsed)) {
+    throw new Error('LLM_OAUTH_REFRESH_SKEW_SECONDS must be a non-negative integer');
+  }
+  return parsed;
+}
+
 /**
  * Reads required LLM upstream configuration from environment variables.
- * No vendor defaults are provided; missing variables fail fast at startup.
+ * Supports either static `LLM_API_KEY` or OAuth 2.0 `client_credentials`
+ * (`LLM_OAUTH_*`), mutually exclusive. No vendor defaults are provided;
+ * missing or conflicting variables fail fast at startup without echoing secrets.
  */
 export function parseLlmConfig(env: NodeJS.ProcessEnv = process.env): LlmConfig {
   const baseUrl = env.LLM_BASE_URL?.trim();
   const apiKey = env.LLM_API_KEY?.trim();
   const model = env.LLM_MODEL?.trim();
+
+  const oauthTokenUrl = env.LLM_OAUTH_TOKEN_URL?.trim();
+  const oauthClientId = env.LLM_OAUTH_CLIENT_ID?.trim();
+  const oauthClientSecret = env.LLM_OAUTH_CLIENT_SECRET?.trim();
+  const oauthScope = env.LLM_OAUTH_SCOPE?.trim();
+  const oauthAudience = env.LLM_OAUTH_AUDIENCE?.trim();
+  const oauthSkewRaw = env.LLM_OAUTH_REFRESH_SKEW_SECONDS?.trim();
+
+  const hasOAuth = Boolean(
+    oauthTokenUrl || oauthClientId || oauthClientSecret || oauthScope || oauthAudience || oauthSkewRaw,
+  );
+
+  if (apiKey && hasOAuth) {
+    throw new Error(
+      'Cannot set both LLM_API_KEY and LLM_OAUTH_* environment variables; choose one LLM authentication mode',
+    );
+  }
+
+  if (hasOAuth) {
+    const missing: string[] = [];
+    if (!baseUrl) missing.push('LLM_BASE_URL');
+    if (!model) missing.push('LLM_MODEL');
+    if (!oauthTokenUrl) missing.push('LLM_OAUTH_TOKEN_URL');
+    if (!oauthClientId) missing.push('LLM_OAUTH_CLIENT_ID');
+    if (!oauthClientSecret) missing.push('LLM_OAUTH_CLIENT_SECRET');
+    if (missing.length > 0) {
+      throw new Error(`Missing required LLM environment variable(s): ${missing.join(', ')}`);
+    }
+    const tokenUrl = parseHttpUrl(oauthTokenUrl!, 'LLM_OAUTH_TOKEN_URL');
+    const refreshSkewSeconds = parseRefreshSkewSeconds(oauthSkewRaw);
+    const oauth: LlmOAuthConfig = {
+      tokenUrl,
+      clientId: oauthClientId!,
+      clientSecret: oauthClientSecret!,
+      ...(oauthScope ? { scope: oauthScope } : {}),
+      ...(oauthAudience ? { audience: oauthAudience } : {}),
+      refreshSkewSeconds,
+    };
+    return { baseUrl: baseUrl!, model: model!, oauth };
+  }
+
   const missing: string[] = [];
   if (!baseUrl) missing.push('LLM_BASE_URL');
   if (!apiKey) missing.push('LLM_API_KEY');

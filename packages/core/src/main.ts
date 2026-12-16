@@ -10,6 +10,7 @@ import { deriveMcpPublicUrl, emptyMcpGatewayConfig, loadMcpGatewayConfig } from 
 import { McpGateway } from './orchestrator/mcp/gateway';
 import { runContextFromStore } from './orchestrator/mcp/runContext';
 import { loadTokenExchangeConfig, TokenExchangeService } from './orchestrator/mcp/tokenExchange';
+import { createLlmAuthProvider } from './orchestrator/llmAuth';
 import { LlmProxy } from './orchestrator/proxy';
 import {
   authorizeBundleDownload,
@@ -76,9 +77,10 @@ export async function startOrchestrator(options: StartOrchestratorOptions = {}):
     console.log(`MCP gateway enabled (${names.length ? names.join(', ') : 'no upstreams'})`);
   }
   const bundleBase = llmPublicUrl.replace(/\/v1\/?$/, '');
+  const llmAuth = createLlmAuthProvider(llm);
   const proxy = new LlmProxy({
     upstreamBaseUrl: llm.baseUrl,
-    upstreamKey: llm.apiKey,
+    upstreamAuth: llmAuth,
     model: llm.model,
     runKeyStore: stores.runKeys,
     bundle: repoOn ? (repo, branch) => bundle(repo, branch, { skipReadableCheck: true }) : bundle,

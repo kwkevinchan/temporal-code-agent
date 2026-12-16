@@ -57,8 +57,26 @@ securityContext:
 {{- if not $v.temporal.address -}}
 {{- fail "temporal.address is required" -}}
 {{- end -}}
+{{- $oauth := $v.llm.oauth | default dict -}}
+{{- $oauthEnabled := $oauth.enabled | default false -}}
+{{- $hasOAuthSkew := and (hasKey $oauth "refreshSkewSeconds") (not (kindIs "invalid" $oauth.refreshSkewSeconds)) (ne (toString $oauth.refreshSkewSeconds) "") -}}
+{{- if and $oauthEnabled $v.llm.apiKey -}}
+{{- fail "llm.apiKey and llm.oauth.enabled cannot both be set" -}}
+{{- end -}}
+{{- if $oauthEnabled -}}
+{{- if and $oauth.clientSecret $oauth.existingSecret -}}
+{{- fail "set either llm.oauth.clientSecret or llm.oauth.existingSecret, not both" -}}
+{{- end -}}
+{{- if and (not $v.llm.existingSecret) (not (and $v.llm.baseUrl $v.llm.model $oauth.tokenUrl $oauth.clientId (or $oauth.clientSecret $oauth.existingSecret))) -}}
+{{- fail "when llm.oauth.enabled is true without llm.existingSecret, set llm.baseUrl, llm.model, llm.oauth.tokenUrl, llm.oauth.clientId, and either llm.oauth.clientSecret or llm.oauth.existingSecret" -}}
+{{- end -}}
+{{- else -}}
+{{- if or $oauth.tokenUrl $oauth.clientId $oauth.clientSecret $oauth.existingSecret $oauth.scope $oauth.audience $hasOAuthSkew -}}
+{{- fail "llm.oauth.* fields require llm.oauth.enabled=true" -}}
+{{- end -}}
 {{- if and (not $v.llm.existingSecret) (not (and $v.llm.baseUrl $v.llm.apiKey $v.llm.model)) -}}
 {{- fail "set llm.existingSecret, or all of llm.baseUrl, llm.apiKey and llm.model" -}}
+{{- end -}}
 {{- end -}}
 {{- if not (has $v.git.host (list "ssh" "github" "gitlab")) -}}
 {{- fail "git.host must be ssh, github or gitlab" -}}
