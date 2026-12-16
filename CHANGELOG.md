@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.1] - 2026-12-16
+
+### Added
+
+- Support OAuth 2.0 `client_credentials` authentication for upstream LLM calls in the orchestrator proxy (`LLM_OAUTH_TOKEN_URL`, `LLM_OAUTH_CLIENT_ID`, `LLM_OAUTH_CLIENT_SECRET`, optional `LLM_OAUTH_SCOPE`, `LLM_OAUTH_AUDIENCE`, `LLM_OAUTH_REFRESH_SKEW_SECONDS`) with in-memory token caching, single-flight deduplication, proactive refresh, and single HTTP 401 cache-invalidation retry — [Configuration reference](./docs/configuration.md).
+- Share the orchestrator's `LlmAuthProvider` with `proposeRepoMemory` and add `llm.oauth.*` Helm chart support (orchestrator only; zero credentials injected into sandboxes).
+
+### Fixed
+
+- Force-refresh the user ticket once when RFC 8693 token exchange is rejected with HTTP 400/401 `invalid_grant`, `invalid_token`, or `invalid_request`, immediately marking `reauthRequired` when the user's session was revoked instead of waiting for the next scheduled refresh.
+
 ## [0.1.0] - 2026-12-16
 
 See [Upgrading from v0.0.1 to v0.1.0](./docs/upgrading.md) before deploying—register `ApprovalPending` (`Bool`) and `ApprovalGroups` (`KeywordList`) on your Temporal namespace, or set `upsertSearchAttributes: false`.
