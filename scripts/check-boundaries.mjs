@@ -110,8 +110,18 @@ const grantDeps = {
   ...grantPkg.optionalDependencies,
   ...grantPkg.peerDependencies,
 };
-if ('@temporal-code-agent/sandbox-sts' in grantDeps) {
-  fail('packages/grant-backstage/package.json: forbidden dependency "@temporal-code-agent/sandbox-sts"');
+for (const forbidden of [
+  '@temporal-code-agent/sandbox-sts',
+  '@kwkevinchan/backstage-plugin-ai-chat-common',
+]) {
+  if (forbidden in grantDeps) {
+    fail(`packages/grant-backstage/package.json: forbidden dependency "${forbidden}"`);
+  }
+}
+
+const lockfile = readFileSync(join(ROOT, 'package-lock.json'), 'utf8');
+if (lockfile.includes('backstage-plugin-ai-chat-common')) {
+  fail('package-lock.json: forbidden dependency "backstage-plugin-ai-chat-common"');
 }
 
 const coreTsconfig = readJson('packages/core/tsconfig.json');
@@ -146,6 +156,7 @@ scanImports('packages/sandbox-sts/src', [
 
 scanImports('packages/grant-backstage/src', [
   { label: 'sandbox-sts', re: /@temporal-code-agent\/sandbox-sts|\bsandbox-sts\b|statefulSetProvider/ },
+  { label: 'ai-chat-common', re: /backstage-plugin-ai-chat-common/ },
 ]);
 
 // --- 2. Public-repo hygiene checks ---

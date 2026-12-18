@@ -8,7 +8,7 @@ Temporal-based coding agent worker split into an orchestrator (holds LLM credent
 |---|---|
 | [`@temporal-code-agent/core`](./packages/core) | Orchestrator worker, LLM proxy, GitHost integrations (GitHub App / GitLab Token / SSH), pluggable `GrantVerifier` and `SandboxProvider` interfaces, and external store adapters (memory / PostgreSQL). Zero Backstage dependencies. |
 | [`@temporal-code-agent/sandbox-sts`](./packages/sandbox-sts) | StatefulSet `SandboxProvider`, sandbox Temporal activities, workspace locking, verification runner, and `OpenCodeRunner`. |
-| [`@temporal-code-agent/grant-backstage`](./packages/grant-backstage) | Optional `GrantVerifier` adapter for `@kwkevinchan/backstage-plugin-ai-chat-common`. |
+| [`@temporal-code-agent/grant-backstage`](./packages/grant-backstage) | Optional `GrantVerifier` adapter for Backstage AI Chat v1 HMAC-SHA256 grants (standalone `node:crypto`, zero Backstage npm dependencies). |
 
 ## Layout
 

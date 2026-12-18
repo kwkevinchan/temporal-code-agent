@@ -1,5 +1,4 @@
 import { ApplicationFailure } from '@temporalio/activity';
-import { verifyAsyncTaskGrant } from '@kwkevinchan/backstage-plugin-ai-chat-common';
 import {
   DEFAULT_GRANT_ACTION,
   DEFAULT_GRANT_AUDIENCE,
@@ -7,6 +6,7 @@ import {
   type VerifiedGrant,
   type VerifyGrantInput,
 } from '@temporal-code-agent/core/grant';
+import { verifyV1AsyncTaskGrant } from './v1Grant';
 
 export type BackstageGrantVerifierOptions = {
   /** Shared HMAC secret (at least 32 chars). Lives only on the orchestrator. */
@@ -18,8 +18,8 @@ export type BackstageGrantVerifierOptions = {
 
 /**
  * Optional Backstage AI Chat adapter for `GrantVerifier`.
- * Verifies HMAC signatures and claims produced by
- * `@kwkevinchan/backstage-plugin-ai-chat-common`.
+ * Verifies compact v1 HMAC-SHA256 async-task grants (`v1.<payload>.<sig>`)
+ * using Node's built-in `node:crypto` without external Backstage npm packages.
  *
  * Wrap with `withReplayProtection` from `orchestrator/grant` to add
  * `allowWithoutGrant` and `jti` replay protection.
@@ -49,13 +49,13 @@ export class BackstageGrantVerifier implements GrantVerifier {
       );
     }
 
-    // verifyAsyncTaskGrant skips undefined binding fields; require both
+    // verifyV1AsyncTaskGrant skips undefined binding fields; require both
     // envelope identities so args.aiChat cannot be omitted or forged.
     if (!input.requestedBy || !input.approvedBy) {
       throw ApplicationFailure.nonRetryable('grant: binding', 'InvalidGrant');
     }
 
-    const result = await verifyAsyncTaskGrant({
+    const result = verifyV1AsyncTaskGrant({
       token: input.grant,
       secret: this.secret,
       now: this.now(),

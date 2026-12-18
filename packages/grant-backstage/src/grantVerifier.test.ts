@@ -1,10 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import { ApplicationFailure } from '@temporalio/activity';
-import {
-  mintAsyncTaskGrant,
-  type AsyncTaskGrantClaims,
-} from '@kwkevinchan/backstage-plugin-ai-chat-common';
 import { orchestratorActivities } from '@temporal-code-agent/core/activities';
 import {
   createGrantVerifierFromEnv,
@@ -13,6 +9,11 @@ import {
   withReplayProtection,
 } from '@temporal-code-agent/core/grant';
 import { BackstageGrantVerifier } from './grantVerifier';
+import {
+  mintV1AsyncTaskGrant as mintAsyncTaskGrant,
+  verifyV1AsyncTaskGrant,
+  type AsyncTaskGrantClaims,
+} from './v1Grant';
 
 const SECRET = '0123456789abcdef0123456789abcdef';
 const OTHER_SECRET = 'fedcba9876543210fedcba9876543210';
@@ -346,3 +347,119 @@ test('createGrantVerifierFromEnv loads BackstageGrantVerifier via loadVerifier a
   });
   assert.equal(res.verified, true);
 });
+
+test('verifies a golden v1 wire token byte-for-byte compatible with Backstage AI Chat', async () => {
+  const wireSecret = 'test-grant-secret-that-is-at-least-32-chars-long';
+  const wireClaims: AsyncTaskGrantClaims = {
+    jti: 'jti-wire-v1',
+    taskId: 'wf-1',
+    requestedBy: 'user:default/alice',
+    approvedBy: 'user:default/bob',
+    action: 'temporal:start-workflow',
+    audience: 'code-agent',
+    issuedAt: '2026-04-01T00:00:00.000Z',
+    expiresAt: '2026-04-01T00:01:00.000Z',
+    correlationId: 'corr-wire-1',
+  };
+  const goldenToken =
+    'v1.eyJhY3Rpb24iOiJ0ZW1wb3JhbDpzdGFydC13b3JrZmxvdyIsImFwcHJvdmVkQnkiOiJ1c2VyOmRlZmF1bHQvYm9iIiwiYXVkaWVuY2UiOiJjb2RlLWFnZW50IiwiY29ycmVsYXRpb25JZCI6ImNvcnItd2lyZS0xIiwiZXhwaXJlc0F0IjoiMjAyNi0wNC0wMVQwMDowMTowMC4wMDBaIiwiaXNzdWVkQXQiOiIyMDI2LTA0LTAxVDAwOjAwOjAwLjAwMFoiLCJqdGkiOiJqdGktd2lyZS12MSIsInJlcXVlc3RlZEJ5IjoidXNlcjpkZWZhdWx0L2FsaWNlIiwidGFza0lkIjoid2YtMSJ9.8KRyNlq-cK85oVXTuTuEr2aDbcW0CAIvoR1Y6x-Nkig';
+
+  assert.equal(
+    mintAsyncTaskGrant({ secret: wireSecret, claims: wireClaims }),
+    goldenToken,
+  );
+
+  const verifier = makeBackstageVerifier({
+    secret: wireSecret,
+    audience: 'code-agent',
+    now: () => new Date('2026-04-01T00:00:30.000Z'),
+  });
+  const verified = await verifier.verify({
+    grant: goldenToken,
+    workflowId: 'wf-1',
+    runId: 'run-1',
+    requestedBy: 'user:default/alice',
+    approvedBy: 'user:default/bob',
+  });
+  assert.deepEqual(verified, {
+    verified: true,
+    jti: 'jti-wire-v1',
+    requestedBy: 'user:default/alice',
+    approvedBy: 'user:default/bob',
+    expiresAt: '2026-04-01T00:01:00.000Z',
+  });
+});
+
+test('verifyV1AsyncTaskGrant rejects malformed tokens, future issuedAt, excessive TTL, and checks signature before expiry', () => {
+  const validNow = new Date(BASE_TIME.getTime() + 10_000);
+  const binding = {
+    audience: DEFAULT_GRANT_AUDIENCE,
+    action: DEFAULT_GRANT_ACTION,
+    taskId: 'wf-1',
+    requestedBy: 'user:default/alice',
+    approvedBy: 'user:default/bob',
+  };
+
+  // Wrong version / missing segments / invalid base64url
+  assert.deepEqual(
+    verifyV1AsyncTaskGrant({ secret: SECRET, token: 'v2.abc.def', now: validNow, binding }),
+    { ok: false, reason: 'malformed' },
+  );
+  assert.deepEqual(
+    verifyV1AsyncTaskGrant({ secret: SECRET, token: 'v1.onlytwo', now: validNow, binding }),
+    { ok: false, reason: 'malformed' },
+  );
+  assert.deepEqual(
+    verifyV1AsyncTaskGrant({ secret: SECRET, token: 'v1.not+base64.sig', now: validNow, binding }),
+    { ok: false, reason: 'malformed' },
+  );
+
+  // Forged signature on an expired, wrong-audience token still returns 'signature' first
+  const forgedExpired = mintAsyncTaskGrant({
+    secret: OTHER_SECRET,
+    claims: makeClaims({ audience: 'other-worker' }),
+  });
+  assert.deepEqual(
+    verifyV1AsyncTaskGrant({
+      secret: SECRET,
+      token: forgedExpired,
+      now: new Date(BASE_TIME.getTime() + 120_000),
+      binding,
+    }),
+    { ok: false, reason: 'signature' },
+  );
+
+  // Future issuedAt beyond 60s clock skew is rejected as malformed
+  const futureToken = mintAsyncTaskGrant({
+    secret: SECRET,
+    claims: makeClaims({
+      issuedAt: new Date(BASE_TIME.getTime() + 120_000).toISOString(),
+      expiresAt: new Date(BASE_TIME.getTime() + 180_000).toISOString(),
+    }),
+  });
+  assert.deepEqual(
+    verifyV1AsyncTaskGrant({ secret: SECRET, token: futureToken, now: BASE_TIME, binding }),
+    { ok: false, reason: 'malformed' },
+  );
+
+  // Hand-signed token with TTL > 300s is rejected as malformed
+  const { createHmac } = require('node:crypto');
+  const overTtlPayload = Buffer.from(
+    JSON.stringify(
+      makeClaims({
+        expiresAt: new Date(BASE_TIME.getTime() + 301_000).toISOString(),
+      }),
+    ),
+    'utf8',
+  );
+  const overTtlSig = createHmac('sha256', Buffer.from(SECRET, 'utf8'))
+    .update(overTtlPayload)
+    .digest()
+    .toString('base64url');
+  const overTtlToken = `v1.${overTtlPayload.toString('base64url')}.${overTtlSig}`;
+  assert.deepEqual(
+    verifyV1AsyncTaskGrant({ secret: SECRET, token: overTtlToken, now: validNow, binding }),
+    { ok: false, reason: 'malformed' },
+  );
+});
+

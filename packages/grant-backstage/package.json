@@ -12,7 +12,6 @@
     "test": "node --test \"dist/**/*.test.js\""
   },
   "dependencies": {
-    "@kwkevinchan/backstage-plugin-ai-chat-common": "^0.3.0",
     "@temporal-code-agent/core": "0.0.1",
     "@temporalio/activity": "~1.24.0"
   }
