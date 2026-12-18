@@ -100,9 +100,9 @@ export class LlmProxy {
     return new Promise(resolve => (this.server ? this.server.close(() => resolve()) : resolve()));
   }
 
-  private deny(res: ServerResponse, status: number, message: string) {
+  private deny(res: ServerResponse, status: number, message: string, code?: string) {
     res.writeHead(status, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ error: { message } }));
+    res.end(JSON.stringify({ error: { ...(code !== undefined ? { code } : {}), message } }));
   }
 
   private runFromBearer(req: IncomingMessage) {
@@ -195,7 +195,9 @@ export class LlmProxy {
     const run = await this.runFromBearer(req);
     if (!run) return this.deny(res, 401, 'unknown key');
     if (run.revoked || this.now() > run.expiresAt) return this.deny(res, 401, 'key expired or revoked');
-    if (run.used >= run.maxTokens) return this.deny(res, 429, `token limit of ${run.maxTokens} reached for this run`);
+    if (run.used >= run.maxTokens) {
+      return this.deny(res, 403, `token limit of ${run.maxTokens} reached for this run`, 'token_limit_reached');
+    }
 
     let raw = '';
     for await (const part of req) raw += part;

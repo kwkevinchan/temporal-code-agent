@@ -351,7 +351,7 @@ test(
       });
       assert.equal(resB2.status, 401, 'revoked key from A must be refused on B');
 
-      // 2. Concurrent usage increments from A and B sum atomically and enforce maxTokens (429).
+      // 2. Concurrent usage increments from A and B sum atomically and enforce maxTokens (403).
       const runId2 = `pg-run-2-${Date.now()}`;
       const key2 = await proxyA.issue(runId2, 60_000, 1_000);
       await Promise.all([
@@ -368,7 +368,9 @@ test(
         headers: { 'content-type': 'application/json', authorization: `Bearer ${key2}` },
         body: JSON.stringify({ messages: [] }),
       });
-      assert.equal(overLimit.status, 429, 'must reject once atomic total reaches maxTokens');
+      assert.equal(overLimit.status, 403, 'must reject once atomic total reaches maxTokens');
+      const overLimitBody = (await overLimit.json()) as { error?: { code?: string } };
+      assert.equal(overLimitBody.error?.code, 'token_limit_reached');
 
       // 3. Patch saved by A is readable and verified on B; tampered sha256 is rejected.
       const patchBytes = Buffer.from('diff --git a/a.ts b/a.ts\n+export const ok = true;\n');

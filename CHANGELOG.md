@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Changed
+
+- Return HTTP `403` with `error.code: "token_limit_reached"` instead of `429` from the orchestrator proxy when a run reaches `maxTokens`, avoiding unnecessary retry backoff in OpenCode / AI SDK; `OpenCodeRunner` reports this as a non-retryable `TokenLimitReached` `ApplicationFailure`.
+
+### Fixed
+
+- Include parsed `opencode run --format json` `error` events along with `stdout` and `stderr` tails when the agent exits non-zero, and include parsed `error` events when it exits `0` without an answer, clamping total length with `truncateHeadTail`.
+
 ## [0.1.1] - 2026-12-16
 
 ### Added
