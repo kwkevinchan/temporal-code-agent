@@ -2,10 +2,28 @@ import { ApplicationFailure } from '@temporalio/activity';
 import { repoMemoryEnabled } from '@temporal-code-agent/core/config';
 import { truncateHeadTail } from '@temporal-code-agent/core/truncate';
 import type { AgentRunInput, AgentRunResult, AgentRunner } from '@temporal-code-agent/core/agentRunner';
-import { bashLog, parseOpenCode } from './opencode';
-import { runProc } from './proc';
+import {
+  bashLog,
+  formatOpenCodeError,
+  openCodeErrors,
+  parseOpenCode,
+  TOKEN_LIMIT_REACHED_CODE,
+} from './opencode';
+import { runProc, type ProcOptions, type ProcResult } from './proc';
 
 const MAX_STDERR_BUFFER_CHARS = 16_000;
+const MAX_STREAM_TAIL_CHARS = 500;
+const MAX_ERROR_MESSAGE_CHARS = 1500;
+
+function streamTail(text: string, maxChars = MAX_STREAM_TAIL_CHARS): string {
+  const trimmed = text.trim();
+  if (!trimmed) return '';
+  return trimmed.length <= maxChars ? trimmed : trimmed.slice(-maxChars);
+}
+
+function redactSecret(text: string, secret?: string): string {
+  return secret ? text.replaceAll(secret, '[REDACTED]') : text;
+}
 
 export const PROMPTS = {
   researcher:
@@ -175,6 +193,8 @@ export function buildOpenCodeConfig(
 export class OpenCodeRunner implements AgentRunner {
   readonly name = 'opencode';
 
+  constructor(private readonly execProc: (options: ProcOptions) => Promise<ProcResult> = runProc) {}
+
   async run(input: AgentRunInput): Promise<AgentRunResult> {
     if (input.signal?.aborted) {
       throw ApplicationFailure.retryable('sandbox worker shutting down', 'SandboxShutdown');
@@ -193,7 +213,7 @@ export class OpenCodeRunner implements AgentRunner {
       LLM_RUN_KEY: input.runKey,
     };
 
-    const proc = await runProc({
+    const proc = await this.execProc({
       command: 'opencode',
       args: [
         'run',
@@ -217,13 +237,49 @@ export class OpenCodeRunner implements AgentRunner {
     if (proc.aborted) {
       throw ApplicationFailure.retryable('sandbox worker shutting down', 'SandboxShutdown');
     }
+    const stdout = redactSecret(proc.stdout, input.runKey);
+    const stderr = redactSecret(proc.stderr, input.runKey);
+    const errors = openCodeErrors(stdout);
+    const tokenLimit = errors.find(e => e.code === TOKEN_LIMIT_REACHED_CODE);
     if (proc.code !== 0) {
-      throw new Error(`opencode exited ${proc.code}: ${truncateHeadTail(proc.stderr.trim(), 500)}`);
+      if (tokenLimit) {
+        const message = truncateHeadTail(
+          redactSecret(tokenLimit.message || 'token limit reached for this run', input.runKey),
+          MAX_ERROR_MESSAGE_CHARS,
+        );
+        throw ApplicationFailure.nonRetryable(message, 'TokenLimitReached');
+      }
+      const parts: string[] = [];
+      if (errors.length > 0) {
+        parts.push(`errors: ${errors.map(formatOpenCodeError).join(' | ')}`);
+      }
+      const stderrTail = streamTail(stderr);
+      if (stderrTail) parts.push(`stderr: ${stderrTail}`);
+      if (errors.length === 0) {
+        const stdoutTail = streamTail(stdout);
+        if (stdoutTail) parts.push(`stdout: ${stdoutTail}`);
+      }
+      const detail = truncateHeadTail(redactSecret(parts.join('; '), input.runKey), MAX_ERROR_MESSAGE_CHARS);
+      throw new Error(`opencode exited ${proc.code}: ${detail}`);
+    }
+    let answer: string;
+    try {
+      answer = parseOpenCode(stdout);
+    } catch (error) {
+      if (tokenLimit) {
+        const message = truncateHeadTail(
+          redactSecret(tokenLimit.message || 'token limit reached for this run', input.runKey),
+          MAX_ERROR_MESSAGE_CHARS,
+        );
+        throw ApplicationFailure.nonRetryable(message, 'TokenLimitReached');
+      }
+      const message = redactSecret(error instanceof Error ? error.message : String(error), input.runKey);
+      throw new Error(truncateHeadTail(message, MAX_ERROR_MESSAGE_CHARS));
     }
     const writes = input.role === 'coder';
     return {
-      summary: truncateHeadTail(parseOpenCode(proc.stdout), 2000),
-      bashLog: writes ? bashLog(proc.stdout) : [],
+      summary: truncateHeadTail(answer, 2000),
+      bashLog: writes ? bashLog(stdout) : [],
     };
   }
 }

@@ -73,8 +73,8 @@ Scope and conventions:
 | `WORKSPACE_ROOT` | `sandbox` | `/workspace` | Not set by chart | Root directory for sandbox git mirrors, worktrees, locks, and read-only `refs/` checkouts; must match the sandbox `/workspace` volume mount. | `v0.0.1` |
 | `HEARTBEAT_MS` | `sandbox` | `30000` (30 s) | Not set by chart | Interval in milliseconds between Temporal activity heartbeats emitted during workspace preparation, agent execution, and verification. | `v0.0.1` |
 | `AGENT_RUNNER` | `sandbox` | `opencode` | Not set by chart | Selects the sandbox `AgentRunner` implementation (currently only `opencode` is supported). | `v0.0.1` |
-| `AGENT_PROMPT_RESEARCHER` | `sandbox` | Built-in researcher prompt | `sandbox.prompts.researcher` | Optional custom role prompt overriding the built-in read-only researcher instructions (read-only tool permissions and reference-repo boundaries remain enforced). | `v0.2.0` |
-| `AGENT_PROMPT_CODER` | `sandbox` | Built-in coder prompt | `sandbox.prompts.coder` | Optional custom role prompt overriding the built-in coder instructions (`.ai-chat/memory/*.md` guidance when `REPO_MEMORY_ENABLED=true` and reference-repo boundaries remain appended). | `v0.2.0` |
+| `AGENT_PROMPT_RESEARCHER` | `sandbox` | Built-in researcher prompt | `sandbox.prompts.researcher` | Optional custom role prompt that **replaces the entire built-in researcher prompt** (not appended). See [Custom Role Prompts](#custom-role-prompts). | `v0.2.0` |
+| `AGENT_PROMPT_CODER` | `sandbox` | Built-in coder prompt | `sandbox.prompts.coder` | Optional custom role prompt that **replaces the entire built-in coder prompt** (not appended). See [Custom Role Prompts](#custom-role-prompts). | `v0.2.0` |
 
 ## Helm Chart Values Mapping
 
@@ -114,7 +114,7 @@ The table below maps [`charts/temporal-code-agent/values.yaml`](../charts/tempor
 | `orchestrator.resources`, `nodeSelector`, `tolerations`, `affinity` | `{}` / `[]` | Pod scheduling and resource limits for `orchestrator`. |
 | `sandbox.replicas` | `1` | Sandbox StatefulSet replica count (`agent-sandbox-0` .. `agent-sandbox-<N-1>`). |
 | `sandbox.persistence.size`, `sandbox.persistence.storageClass` | `10Gi`, `""` | PersistentVolumeClaim template mounted at `/workspace` on each sandbox pod. |
-| `sandbox.prompts.researcher`, `sandbox.prompts.coder` | `""`, `""` | Renders `AGENT_PROMPT_RESEARCHER` and `AGENT_PROMPT_CODER` on `sandbox` when non-empty. |
+| `sandbox.prompts.researcher`, `sandbox.prompts.coder` | `""`, `""` | Renders `AGENT_PROMPT_RESEARCHER` and `AGENT_PROMPT_CODER` on `sandbox` when non-empty; **replaces the entire built-in role prompt**. See [Custom Role Prompts](#custom-role-prompts). |
 | `sandbox.extraEnv` | `[]` | Extra Kubernetes `env` entries appended to the sandbox container. |
 | `sandbox.resources`, `nodeSelector`, `tolerations`, `affinity` | `{ requests: { cpu: '1', memory: 1Gi } }` | Pod scheduling and resource limits for `sandbox`. |
 | `networkPolicy.*` | `enabled: true` | Restricts sandbox egress (DNS, Temporal, orchestrator `:8080`, public HTTPS) and denies all ingress to sandbox pods. The chart sets no NetworkPolicy on the orchestrator. |
@@ -133,6 +133,17 @@ The table below maps [`charts/temporal-code-agent/values.yaml`](../charts/tempor
 | `tokenExchange.baseUrl`, `tokenExchange.realm` | `""`, `""` | Sets `TOKEN_EXCHANGE_BASE_URL` and `TOKEN_EXCHANGE_REALM` when `tokenExchange.enabled=true` and non-empty. |
 | `tokenExchange.keySecret`, `tokenExchange.keySecretKey` | `""`, `TOKEN_EXCHANGE_KEY` | Populates `TOKEN_EXCHANGE_KEY` from `secretKeyRef` when `tokenExchange.enabled=true` and `tokenExchange.keySecret` is non-empty. |
 | `tokenExchange.refreshIntervalSeconds` | `600` | Sets `TOKEN_EXCHANGE_REFRESH_INTERVAL` when `tokenExchange.enabled=true` and non-zero. |
+
+### Custom Role Prompts
+
+Setting `AGENT_PROMPT_RESEARCHER` / `AGENT_PROMPT_CODER` (or the corresponding Helm values `sandbox.prompts.researcher` / `sandbox.prompts.coder`) **replaces the entire built-in role prompt** rather than appending to it. When set, the following built-in instructions are omitted unless you include them in your custom prompt:
+
+- **Researcher**: read-only code researcher role framing; instruction not to modify files; instruction to be concrete (naming files and functions); and the response format instruction (short answer of at most 1500 characters in the language of the question).
+- **Coder**: keeping changes small and focused; not touching unrelated files, `.git`, or CI workflow files, and not committing build output or `node_modules`; running shell commands to inspect or test changes (noting the workflow runs an automated verify step afterwards); writing `.code-agent/question.md` only when stuck and needing a human decision; and the completion summary instruction (at most 800 characters covering what changed, commands run, and pass/fail status, in the language of the task).
+
+Automatic runtime suffixes remain appended: `.ai-chat/memory/*.md` / `.code-agent/memory.md` guidance for `coder` when `REPO_MEMORY_ENABLED=true`, and the read-only reference-repository notice when reference repositories are attached.
+
+**Security boundaries are not enforced by prompts.** Hard restrictions are enforced by OpenCode tool permissions (`TOOL_RULES` and `referencePermissions` in `packages/sandbox-sts/src/openCodeRunner.ts`), the sandbox `NetworkPolicy`, and the orchestrator proxy's per-run token quota (which returns HTTP `403` with `error.code: "token_limit_reached"`).
 
 ### Setting `Not set by chart` Variables with `extraEnv`
 

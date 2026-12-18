@@ -1,6 +1,7 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
-import { buildOpenCodeConfig, PROMPTS, promptFor } from './openCodeRunner';
+import { ApplicationFailure } from '@temporalio/activity';
+import { buildOpenCodeConfig, OpenCodeRunner, PROMPTS, promptFor } from './openCodeRunner';
 
 const runKey = 'rk-test-key-value';
 const base = { llmBaseUrl: 'http://orchestrator:8080/v1', runKey };
@@ -131,4 +132,153 @@ test('custom researcher and coder prompts override defaults while keeping repoMe
   assert.match(customCoder, /\.ai-chat\/memory\/\*\.md/);
   assert.match(customCoder, /\n\nTask:\n實作健康檢查端點/);
   assert.match(customCoder, /Do not modify them/);
+});
+
+// Captured from `opencode run --format json` (opencode-ai@1.19.6).
+const FIXTURE_403 =
+  '{"type":"error","timestamp":1797588977588,"sessionID":"ses_d7758ff20ffedp8Q51pQpH66Pd","error":{"name":"APIError","data":{"message":"token limit of 1000 reached for this run","statusCode":403,"isRetryable":false,"responseHeaders":{"content-type":"application/json"},"responseBody":"{\\"error\\":{\\"code\\":\\"token_limit_reached\\",\\"message\\":\\"token limit of 1000 reached for this run\\"}}","metadata":{"url":"http://127.0.0.1:44327/v1/chat/completions"}}}}';
+
+const FIXTURE_401 =
+  '{"type":"error","timestamp":1797588981210,"sessionID":"ses_d7758f11bffefSjswYK8dKrlnQ","error":{"name":"APIError","data":{"message":"unknown key","statusCode":401,"isRetryable":false,"responseHeaders":{"content-type":"application/json"},"responseBody":"{\\"error\\":{\\"message\\":\\"unknown key\\"}}","metadata":{"url":"http://127.0.0.1:44327/v1/chat/completions"}}}}';
+
+const runInput = {
+  role: 'researcher' as const,
+  spec: 'Say hi',
+  workdir: '/tmp/work',
+  llmBaseUrl: 'http://orchestrator:8080/v1',
+  runKey,
+  maxSeconds: 60,
+};
+
+test('OpenCodeRunner surfaces stdout error events and omits raw stdout tail when error events are parsed', async () => {
+  const runner = new OpenCodeRunner(async () => ({
+    code: 1,
+    signal: null,
+    stdout: `${FIXTURE_401}\n`,
+    stderr: `minor warning leaking ${runKey}\n`,
+    timedOut: false,
+    aborted: false,
+  }));
+
+  await assert.rejects(
+    () => runner.run(runInput),
+    (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.equal(err instanceof ApplicationFailure, false);
+      assert.match(err.message, /^opencode exited 1:/);
+      assert.match(err.message, /APIError \(401\): unknown key/);
+      assert.match(err.message, /stderr: minor warning leaking \[REDACTED\]/);
+      assert.doesNotMatch(err.message, /stdout:/);
+      assert.doesNotMatch(err.message, /responseHeaders/);
+      assert.doesNotMatch(err.message, /127\.0\.0\.1/);
+      assert.equal(err.message.includes(runKey), false);
+      return true;
+    },
+  );
+});
+
+test('OpenCodeRunner throws non-retryable TokenLimitReached on 403 token_limit_reached', async () => {
+  for (const exitCode of [1, 0]) {
+    const runner = new OpenCodeRunner(async () => ({
+      code: exitCode,
+      signal: null,
+      stdout: `${FIXTURE_403}\n`,
+      stderr: '',
+      timedOut: false,
+      aborted: false,
+    }));
+
+    await assert.rejects(
+      () => runner.run(runInput),
+      (err: unknown) => {
+        assert.ok(err instanceof ApplicationFailure);
+        assert.equal(err.type, 'TokenLimitReached');
+        assert.equal(err.nonRetryable, true);
+        assert.match(err.message, /token limit of 1000 reached for this run/);
+        return true;
+      },
+    );
+  }
+});
+
+test('OpenCodeRunner appends error events when exiting 0 without an answer and clamps very long output', async () => {
+  const runner = new OpenCodeRunner(async () => ({
+    code: 0,
+    signal: null,
+    stdout: `${FIXTURE_401}\n`,
+    stderr: '',
+    timedOut: false,
+    aborted: false,
+  }));
+
+  await assert.rejects(() => runner.run(runInput), /The agent finished without an answer: APIError \(401\): unknown key/);
+
+  const noisyRunner = new OpenCodeRunner(async () => ({
+    code: 2,
+    signal: null,
+    stdout: 'a'.repeat(5000),
+    stderr: 'b'.repeat(5000),
+    timedOut: false,
+    aborted: false,
+  }));
+
+  await assert.rejects(
+    () => noisyRunner.run(runInput),
+    (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.ok(err.message.length <= 1600);
+      assert.match(err.message, /stderr:/);
+      assert.match(err.message, /stdout:/);
+      return true;
+    },
+  );
+});
+
+test('OpenCodeRunner redacts runKey before truncating when it straddles the 500-char tail boundary', async () => {
+  const longKey = 'rk-boundary-secret-0123456789abcdef';
+  const trailingHalf = longKey.slice(-16);
+  const leadingHalf = longKey.slice(0, 16);
+  // Place longKey so the 500-char tail cut slices right through its middle.
+  const tailPadding = 'x'.repeat(500 - 16);
+  const runner = new OpenCodeRunner(async () => ({
+    code: 1,
+    signal: null,
+    stdout: `prefix-${longKey}${tailPadding}`,
+    stderr: `prefix-${longKey}${tailPadding}`,
+    timedOut: false,
+    aborted: false,
+  }));
+
+  await assert.rejects(
+    () => runner.run({ ...runInput, runKey: longKey }),
+    (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.equal(err.message.includes(longKey), false);
+      assert.equal(err.message.includes(trailingHalf), false);
+      assert.equal(err.message.includes(leadingHalf), false);
+      return true;
+    },
+  );
+
+  // Also check exit 0 with an oversized error message where longKey straddles truncation.
+  const bigMsg = `${'m'.repeat(700)}${longKey}${'n'.repeat(1200)}`;
+  const exitZeroRunner = new OpenCodeRunner(async () => ({
+    code: 0,
+    signal: null,
+    stdout: `${JSON.stringify({ type: 'error', error: { name: 'APIError', data: { message: bigMsg, statusCode: 500 } } })}\n`,
+    stderr: '',
+    timedOut: false,
+    aborted: false,
+  }));
+
+  await assert.rejects(
+    () => exitZeroRunner.run({ ...runInput, runKey: longKey }),
+    (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.equal(err.message.includes(longKey), false);
+      assert.equal(err.message.includes(trailingHalf), false);
+      assert.equal(err.message.includes(leadingHalf), false);
+      return true;
+    },
+  );
 });

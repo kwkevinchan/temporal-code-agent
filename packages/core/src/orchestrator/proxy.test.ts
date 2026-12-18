@@ -60,7 +60,11 @@ test('a run stops at its token limit', async () => {
   const key = await proxy.issue('wf-4', 60_000, 1_000); // each answer reports 600 tokens
   assert.equal((await call(port, key)).status, 200);
   assert.equal((await call(port, key)).status, 200); // 600 < 1000, still allowed
-  assert.equal((await call(port, key)).status, 429); // 1200 >= 1000
+  const limited = await call(port, key);
+  assert.equal(limited.status, 403); // 1200 >= 1000
+  const limitedBody = (await limited.json()) as { error?: { code?: string; message?: string } };
+  assert.equal(limitedBody.error?.code, 'token_limit_reached');
+  assert.match(limitedBody.error?.message ?? '', /token limit of 1000 reached/);
   const revoked = await proxy.revoke('wf-4');
   assert.equal(revoked?.used, 1200);
   assert.ok(revoked?.key);
