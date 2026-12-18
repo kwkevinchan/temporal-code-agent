@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { orchestratorActivities } from './activities';
-import { bundle, pushPatch } from './git';
+import { bundle, isAllowed, pushPatch } from './git';
 import type { GitHost } from './gitHost';
 import { emptyMcpGatewayConfig } from './mcp/config';
 import { McpGateway } from './mcp/gateway';
@@ -20,6 +20,8 @@ import {
   bundleDenial,
   isReadable,
   isWritable,
+  matchesRepoAllowlist,
+  matchesRepoPattern,
   needsApprovalMessage,
   pendingRepoCapMessage,
   rejectedRepoMessage,
@@ -784,4 +786,189 @@ test('a download audit failure does not fail the bundle response', async () => {
     await proxy.close();
     await stores.close();
   }
+});
+
+test('matchesRepoPattern supports exact, single-level (*), and recursive (**) wildcards with strict guardrails', () => {
+  // Exact paths
+  assert.equal(matchesRepoPattern('owner/repo', 'owner/repo'), true);
+  assert.equal(matchesRepoPattern('corp/sub/repo', 'corp/sub/repo'), true);
+  assert.equal(matchesRepoPattern('corp-other/app', 'corp/app'), false);
+
+  // Single-level wildcards (/*)
+  assert.equal(matchesRepoPattern('my-org/app', 'my-org/*'), true);
+  assert.equal(matchesRepoPattern('my-org/sub/app', 'my-org/*'), false);
+  assert.equal(matchesRepoPattern('my-org-other/app', 'my-org/*'), false);
+  assert.equal(matchesRepoPattern('corp/team/api', 'corp/team/*'), true);
+  assert.equal(matchesRepoPattern('corp/team/sub/api', 'corp/team/*'), false);
+  assert.equal(matchesRepoPattern('corp/team', 'corp/team/*'), false);
+  assert.equal(matchesRepoPattern('corp/team-other/api', 'corp/team/*'), false);
+
+  // Recursive wildcards (/**)
+  assert.equal(matchesRepoPattern('corp/platform/api', 'corp/platform/**'), true);
+  assert.equal(matchesRepoPattern('corp/platform/team-a/web', 'corp/platform/**'), true);
+  assert.equal(matchesRepoPattern('corp/platform/a/b/c', 'corp/platform/**'), true);
+  assert.equal(matchesRepoPattern('corp/platform', 'corp/platform/**'), false);
+  assert.equal(matchesRepoPattern('corp/platform-other/api', 'corp/platform/**'), false);
+  assert.equal(matchesRepoPattern('corp-other/app', 'corp/**'), false);
+
+  // Bare wildcards, empty prefixes, middle/partial wildcards are always rejected
+  for (const badPattern of [
+    '',
+    ' ',
+    '*',
+    '**',
+    '/*',
+    '/**',
+    '/*/',
+    'org/*/',
+    'org/**/',
+    'a/*/b',
+    'a/**/b',
+    'org/app-*',
+    'org/*-app',
+    'org/../*',
+    'org//sub/*',
+    'org',
+  ]) {
+    assert.equal(matchesRepoPattern('org/app', badPattern), false, `expected pattern "${badPattern}" to reject`);
+    assert.equal(matchesRepoPattern('a/x/b', badPattern), false, `expected pattern "${badPattern}" to reject`);
+    assert.equal(matchesRepoPattern('org/app-1', badPattern), false, `expected pattern "${badPattern}" to reject`);
+  }
+
+  // Invalid candidate repository paths are always rejected
+  for (const badRepo of [
+    '',
+    'single',
+    'my-org/../secret',
+    'my-org/./app',
+    'my-org//app',
+    '/my-org/app',
+    'my-org/app/',
+    'my-org/*',
+    'my-org/**',
+    'my-org/app ',
+  ]) {
+    assert.equal(matchesRepoAllowlist(badRepo, ['my-org/*', 'my-org/**', badRepo]), false, `expected repo "${badRepo}" to reject`);
+  }
+});
+
+test('wildcard patterns work across GIT_ALLOWED_REPOS, GIT_WRITABLE_REPOS, and GIT_READABLE_REPOS while blocking read-only pushes', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'repo-access-wildcard-'));
+  try {
+    const { bare, patch } = seedBare(root);
+    const host = localHost(bare);
+    const dir = join(root, 'orch');
+    await withEnv(
+      {
+        GIT_ALLOWED_REPOS: 'my-org/*,*',
+        GIT_WRITABLE_REPOS: 'corp/platform/**',
+        GIT_READABLE_REPOS: 'shared/libs/**,**,/*',
+        GIT_HOST: undefined,
+      },
+      async () => {
+        // isAllowed checks GIT_ALLOWED_REPOS with wildcards and ignores bare '*'
+        assert.equal(isAllowed('my-org/app'), true);
+        assert.equal(isAllowed('my-org/sub/app'), false);
+        assert.equal(isAllowed('other/app'), false);
+
+        // isWritable / isReadable precedence with wildcards
+        assert.equal(isWritable('my-org/app'), true);
+        assert.equal(isWritable('corp/platform/team-a/web'), true);
+        assert.equal(isWritable('shared/libs/core/utils'), false);
+        assert.equal(isReadable('shared/libs/core/utils'), true);
+        assert.equal(isReadable('other-org/app'), false);
+
+        // Read-only wildcard allows bundle but rejects pushPatch as repo not writable
+        const packed = await bundle('shared/libs/core/utils', 'main', { host, dir });
+        assert.ok(packed.byteLength > 0);
+        await assert.rejects(
+          pushPatch(
+            { repo: 'shared/libs/core/utils', baseBranch: 'main', branch: 'code-agent/ws-wc', patch, title: 'ro' },
+            { host, dir },
+          ),
+          /repo not writable: shared\/libs\/core\/utils/,
+        );
+
+        // Writable wildcard allows pushPatch for matching repo
+        const pushed = await pushPatch(
+          { repo: 'my-org/app', baseBranch: 'main', branch: 'code-agent/ws-wc', patch, title: 'rw' },
+          { host, dir },
+        );
+        assert.equal(pushed.files.includes('README.md'), true);
+
+        // Too-deep path under single-level wildcard is rejected as repo not allowed
+        await assert.rejects(
+          bundle('my-org/sub/app', 'main', { host, dir }),
+          /repo not allowed: my-org\/sub\/app/,
+        );
+      },
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('request_repo_access auto-approves concrete repos matching a GIT_READABLE_REPOS wildcard pattern', async () => {
+  await withEnv(
+    {
+      GIT_ALLOWED_REPOS: 'my-org/app',
+      GIT_WRITABLE_REPOS: undefined,
+      GIT_READABLE_REPOS: 'shared-org/*',
+      REPO_ACCESS_ENABLED: 'true',
+      GIT_HOST: undefined,
+    },
+    async () => {
+      const stores = createMemoryOrchestratorStores();
+      try {
+        await stores.runs.register({
+          runId: 'run/wc',
+          trigger: 'automatic',
+          initiator: 'alice',
+          verified: true,
+          upstreams: [],
+          maxTokens: 100,
+          ttlMs: 60_000,
+        });
+        await stores.runs.lockRun('run/wc', async record => ({
+          result: true,
+          update: { extra: { ...(record?.extra ?? {}), repos: [{ repo: 'my-org/app', branch: 'main' }] } },
+        }));
+
+        // Concrete repo matching GIT_READABLE_REPOS wildcard auto-grants read-only
+        const granted = await requestRepoAccess(stores.runs, stores.repoGrants, {
+          runId: 'run/wc',
+          arguments: { repo: 'shared-org/sdk', branch: 'main', reason: 'read SDK types' },
+          secrets: [],
+          now: Date.now(),
+        });
+        assert.equal(granted.isError, false);
+        assert.equal(granted.outcome, 'success');
+        assert.equal(granted.text, addedRepoMessage('shared-org/sdk'));
+        assert.equal(isWritable('shared-org/sdk'), false);
+
+        // Requesting a literal wildcard string is rejected as invalid
+        const badWildcard = await requestRepoAccess(stores.runs, stores.repoGrants, {
+          runId: 'run/wc',
+          arguments: { repo: 'shared-org/*' },
+          secrets: [],
+          now: Date.now(),
+        });
+        assert.equal(badWildcard.isError, true);
+        assert.equal(badWildcard.outcome, 'denied');
+
+        // Repo outside the wildcard still requires human approval
+        const needsApproval = await requestRepoAccess(stores.runs, stores.repoGrants, {
+          runId: 'run/wc',
+          arguments: { repo: 'other-org/secret' },
+          secrets: [],
+          now: Date.now(),
+        });
+        assert.equal(needsApproval.isError, true);
+        assert.equal(needsApproval.outcome, 'blocked');
+        assert.equal(needsApproval.text, needsApprovalMessage('other-org/secret'));
+      } finally {
+        await stores.close();
+      }
+    },
+  );
 });
