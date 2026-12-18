@@ -19,10 +19,17 @@ const good = { workspaceKey: 'billing', repo: 'owner/name', baseBranch: 'main', 
 test('input that could escape the workspace or inject options is refused', async () => {
   const { check } = await import('./workspace');
   assert.deepEqual(check(good), { owner: 'owner', name: 'name' });
+  assert.deepEqual(check({ ...good, repo: 'corp/sub/app' }), { owner: 'corp/sub', name: 'app' });
+  assert.deepEqual(check({ ...good, repo: 'corp/group/subgroup/team/service/app' }), {
+    owner: 'corp/group/subgroup/team/service',
+    name: 'app',
+  });
   for (const bad of [
     { workspaceKey: '../etc' }, { workspaceKey: 'A' }, { workspaceKey: 'a/b' }, { workspaceKey: '' },
     { taskId: '../x' },
-    { repo: 'owner' }, { repo: '../x' }, { repo: 'a/b/c' }, { repo: 'a/..' }, { repo: 'a/b;rm' },
+    { repo: 'owner' }, { repo: 'only-one' }, { repo: '../x' }, { repo: 'a/..' }, { repo: 'a/./b' },
+    { repo: 'a/b/../c' }, { repo: 'a//b' }, { repo: '/a/b' }, { repo: 'a/b/' }, { repo: 'a/b;rm' },
+    { repo: 'a/*' },
     { baseBranch: '--upload-pack=x' }, { baseBranch: 'a..b' }, { baseBranch: '' }, { baseBranch: 'a b' },
     { checkoutBranch: 'a..b' }, { checkoutBranch: '--upload-pack=x' }, { checkoutBranch: 'a b' },
   ]) {
@@ -360,6 +367,145 @@ test('reference repositories are checked out read-only outside the worktree and 
       assert.equal(patch.includes('reference-only-marker'), false);
       assert.equal(patch.includes('from-dev'), false);
       assert.equal(patch.includes('REF_ONLY'), false);
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close(err => (err ? reject(err) : resolve())));
+    }
+  } finally {
+    await rm(seedDir, { recursive: true, force: true });
+  }
+});
+
+test('prepare handles multi-segment GitLab subgroup repos, colliding __ names, and >240-char paths safely', async () => {
+  const { prepare, referenceRepoDirName, repoMirrorKey } = await import('./workspace');
+  const root = process.env.WORKSPACE_ROOT!;
+  const seedDir = mkdtempSync(join(tmpdir(), 'ws-multi-seed-'));
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'test',
+    GIT_AUTHOR_EMAIL: 'test@example.com',
+    GIT_COMMITTER_NAME: 'test',
+    GIT_COMMITTER_EMAIL: 'test@example.com',
+  };
+
+  async function makeBundle(name: string, content: string): Promise<Buffer> {
+    const dir = join(seedDir, name);
+    await mkdir(dir, { recursive: true });
+    await run('git', ['init', '-q', '-b', 'main'], { cwd: dir, env: gitEnv });
+    await writeFile(join(dir, 'REPO.txt'), `${content}\n`);
+    await run('git', ['add', '-A'], { cwd: dir, env: gitEnv });
+    await run('git', ['commit', '-q', '-m', `init ${name}`], { cwd: dir, env: gitEnv });
+    const out = join(seedDir, `${name}.bundle`);
+    await run('git', ['bundle', 'create', out, 'main'], { cwd: dir, env: gitEnv });
+    return readFile(out);
+  }
+
+  try {
+    const deepRepo = 'corp/group/subgroup/team/service/app';
+    const longRepo = [
+      'corp',
+      'platform-group-segment-alpha-0123456789',
+      'sub-organization-beta-0123456789',
+      'engineering-division-gamma-0123456789',
+      'payments-services-delta-0123456789',
+      'settlement-worker-epsilon-0123456789',
+      'regional-clearing-house-theta-0123456789',
+      'ledger-api-service-zeta-0123456789',
+    ].join('/');
+    assert.ok(longRepo.length > 255, `expected >255 chars, got ${longRepo.length}`);
+
+    const collideA = 'a__b/c';
+    const collideB = 'a/b__c';
+
+    // Mirror keys and lock/git filenames stay well under Linux's 255-byte limit and never collide.
+    for (const repo of [deepRepo, longRepo, collideA, collideB]) {
+      const key = repoMirrorKey(repo);
+      assert.ok(Buffer.byteLength(`${key}.git`) <= 255);
+      assert.ok(Buffer.byteLength(`mirror-${key}.lock`) <= 255);
+      const refDir = referenceRepoDirName(repo);
+      assert.ok(Buffer.byteLength(`${refDir}.branch`) <= 255);
+      assert.ok(Buffer.byteLength(`${refDir}.bundle`) <= 255);
+    }
+    assert.notEqual(repoMirrorKey(collideA), repoMirrorKey(collideB));
+    assert.notEqual(
+      referenceRepoDirName(`${longRepo}-one`),
+      referenceRepoDirName(`${longRepo}-two`),
+    );
+
+    const bundles = new Map<string, Buffer>([
+      ['/deep', await makeBundle('deep', 'deep-repo')],
+      ['/long', await makeBundle('long', 'long-repo')],
+      ['/a', await makeBundle('a', 'collide-a')],
+      ['/b', await makeBundle('b', 'collide-b')],
+    ]);
+
+    const server = createServer((req, res) => {
+      const body = bundles.get(req.url ?? '');
+      if (!body) {
+        res.writeHead(404);
+        res.end('missing');
+        return;
+      }
+      res.writeHead(200);
+      res.end(body);
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as { port: number };
+    const url = (p: string) => `http://127.0.0.1:${port}${p}`;
+
+    try {
+      // Multi-segment repo without bundleUrl is refused instead of cloning from GitHub
+      await assert.rejects(
+        prepare({ workspaceKey: 'multi', repo: deepRepo, baseBranch: 'main', taskId: 'nobundle01' }),
+        /multi-segment repository paths require bundleUrl/,
+      );
+
+      // 6-segment subgroup repo succeeds via bundleUrl and records exact repo in .source.json
+      const deepPrepared = await prepare({
+        workspaceKey: 'multi',
+        repo: deepRepo,
+        baseBranch: 'main',
+        taskId: 'deep01',
+        bundleUrl: url('/deep'),
+        runKey: 'rk',
+      });
+      assert.equal(await readFile(join(deepPrepared.path, 'REPO.txt'), 'utf8'), 'deep-repo\n');
+      const deepSource = JSON.parse(
+        await readFile(join(root, 'sessions', 'multi', 'deep01.source.json'), 'utf8'),
+      );
+      assert.deepEqual(deepSource, { repo: deepRepo, branch: 'main' });
+
+      // >240-char repo succeeds without ENAMETOOLONG
+      const longPrepared = await prepare({
+        workspaceKey: 'multi',
+        repo: longRepo,
+        baseBranch: 'main',
+        taskId: 'long01',
+        bundleUrl: url('/long'),
+        runKey: 'rk',
+      });
+      assert.equal(await readFile(join(longPrepared.path, 'REPO.txt'), 'utf8'), 'long-repo\n');
+
+      // Colliding __ paths maintain separate bare mirrors without overwriting each other
+      const prepA = await prepare({
+        workspaceKey: 'multi',
+        repo: collideA,
+        baseBranch: 'main',
+        taskId: 'cola01',
+        bundleUrl: url('/a'),
+        runKey: 'rk',
+      });
+      const prepB = await prepare({
+        workspaceKey: 'multi',
+        repo: collideB,
+        baseBranch: 'main',
+        taskId: 'colb01',
+        bundleUrl: url('/b'),
+        runKey: 'rk',
+      });
+      assert.equal(await readFile(join(prepA.path, 'REPO.txt'), 'utf8'), 'collide-a\n');
+      assert.equal(await readFile(join(prepB.path, 'REPO.txt'), 'utf8'), 'collide-b\n');
+      await stat(join(root, 'mirrors', `${repoMirrorKey(collideA)}.git`));
+      await stat(join(root, 'mirrors', `${repoMirrorKey(collideB)}.git`));
     } finally {
       await new Promise<void>((resolve, reject) => server.close(err => (err ? reject(err) : resolve())));
     }

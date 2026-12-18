@@ -191,6 +191,19 @@ export type RunKey = {
 
 /** Repo (`owner/name`) and branch checks shared by the orchestrator and the sandbox. Callers also reject `..`. */
 export const REPO_RE = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/;
+const REPO_SEGMENT_RE = /^[A-Za-z0-9_.-]+$/;
+
+/**
+ * Validates a repository path: `owner/name` when `exactSegments` is set (for example `2`),
+ * otherwise any multi-segment path `group/.../name` with at least 2 segments.
+ * Rejects `.`, `..`, empty segments, leading/trailing `/`, and disallowed characters.
+ */
+export function isRepoPath(repo: string, exactSegments?: number): boolean {
+  const parts = repo.split('/');
+  const countOk = exactSegments === undefined || parts.length === exactSegments;
+  return parts.length >= 2 && countOk && parts.every(part => part !== '.' && part !== '..' && REPO_SEGMENT_RE.test(part));
+}
+
 export const BRANCH_RE = /^[A-Za-z0-9_][A-Za-z0-9._/-]{0,99}$/;
 /** Agent-owned branches that `pushPatch` and `targetBranch` may write. Callers also reject `..`. */
 export const AGENT_BRANCH_RE = /^code-agent\/[A-Za-z0-9._/-]+$/;
