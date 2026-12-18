@@ -21,7 +21,7 @@ import {
   type GitHost,
   type GitRemoteCredential,
 } from './gitHost';
-import { isReadable, isWritable } from './repoAccess';
+import { isReadable, isWritable, matchesRepoAllowlist } from './repoAccess';
 import { truncateHeadTail } from '../truncate';
 
 const run = promisify(execFile);
@@ -32,7 +32,8 @@ const DEFAULT_DIR = process.env.ORCHESTRATOR_DIR ?? '/tmp/orchestrator';
  * also honour `GIT_WRITABLE_REPOS` and `GIT_READABLE_REPOS`, live in repoAccess.
  * When those variables are unset, readable and writable are this list.
  */
-export const isAllowed = (repo: string) => parseExtraBlockedPaths(process.env.GIT_ALLOWED_REPOS).includes(repo);
+export const isAllowed = (repo: string) =>
+  matchesRepoAllowlist(repo, parseExtraBlockedPaths(process.env.GIT_ALLOWED_REPOS));
 
 export { validateConfiguredRepo } from './repoAccess';
 

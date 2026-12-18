@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { BRANCH_RE } from '../config';
 import { createGitHostFromEnv, parseExtraBlockedPaths } from './gitHost';
+import { isRepoPath } from './gitHost/common';
 import { redactText } from './mcp/redact';
 import {
   readRepoAccessRecords,
@@ -22,6 +23,7 @@ export const MAX_PENDING_REPO_ACCESS = 8;
 export const MAX_REPO_ACCESS_REASON = 500;
 
 const TRUTHY = new Set(['true', '1', 'on', 'yes']);
+const REPO_SEGMENT_RE = /^[A-Za-z0-9_.-]+$/;
 
 export type GrantedRepo = { repo: string; branch: string };
 
@@ -50,6 +52,53 @@ function unique(items: readonly string[]): string[] {
   return out;
 }
 
+function isValidRepoSegment(segment: string): boolean {
+  return segment !== '.' && segment !== '..' && REPO_SEGMENT_RE.test(segment);
+}
+
+/**
+ * Matches a concrete repository path against one allowlist entry:
+ * - Exact path (`owner/repo`, `corp/sub/repo`)
+ * - Single-level wildcard (`owner/*`, `corp/team/*`): exactly one segment under the prefix
+ * - Recursive wildcard (`corp/platform/**`): one or more segments under the prefix
+ *
+ * Bare wildcards (`*`, `**`, `/*`, `/**`), empty prefixes, middle/partial wildcards
+ * (`a/*\/b`, `org/app-*`), and invalid candidate paths (`..`, `//`, leading/trailing `/`)
+ * never match.
+ */
+export function matchesRepoPattern(repo: string, rawPattern: string): boolean {
+  if (!isRepoPath(repo)) return false;
+  const pattern = rawPattern.trim();
+  if (!pattern) return false;
+  const patternParts = pattern.split('/');
+  if (patternParts.length < 2) return false;
+
+  const last = patternParts[patternParts.length - 1];
+  const repoParts = repo.split('/');
+
+  if (last === '*' || last === '**') {
+    const prefixParts = patternParts.slice(0, -1);
+    if (prefixParts.length === 0 || !prefixParts.every(isValidRepoSegment)) {
+      return false;
+    }
+    const depthOk =
+      last === '*'
+        ? repoParts.length === prefixParts.length + 1
+        : repoParts.length >= prefixParts.length + 1;
+    if (!depthOk) return false;
+    return prefixParts.every((segment, index) => repoParts[index] === segment);
+  }
+
+  if (!patternParts.every(isValidRepoSegment)) return false;
+  return repo === pattern;
+}
+
+/** Returns true when `repo` matches any allowlist entry in `patterns`. */
+export function matchesRepoAllowlist(repo: string, patterns: readonly string[]): boolean {
+  if (!isRepoPath(repo)) return false;
+  return patterns.some(pattern => matchesRepoPattern(repo, pattern));
+}
+
 /**
  * Writable repositories: `GIT_WRITABLE_REPOS` union `GIT_ALLOWED_REPOS`.
  * `GIT_ALLOWED_REPOS` stays an alias of the writable list. When both new
@@ -68,11 +117,11 @@ export function readableRepos(env: NodeJS.ProcessEnv = process.env): string[] {
 }
 
 export function isWritable(repo: string, env: NodeJS.ProcessEnv = process.env): boolean {
-  return writableRepos(env).includes(repo);
+  return matchesRepoAllowlist(repo, writableRepos(env));
 }
 
 export function isReadable(repo: string, env: NodeJS.ProcessEnv = process.env): boolean {
-  return readableRepos(env).includes(repo);
+  return matchesRepoAllowlist(repo, readableRepos(env));
 }
 
 /**

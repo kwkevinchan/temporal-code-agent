@@ -44,13 +44,18 @@ llm:
 git:
   # ssh (no PR/MR, returns a compare URL), github (GitHub App) or gitlab (project/group access token).
   host: ssh
-  # Repositories the orchestrator may read and push, as owner/name.
+  # Repositories the orchestrator may read and push.
+  # Accepts exact paths (`owner/name`, `corp/sub/repo`), single-level org/group
+  # wildcards (`owner/*`, `corp/team/*`), and recursive GitLab group wildcards
+  # (`corp/platform/**`). Bare `*`/`**`, `/*`/`/**`, and middle/partial wildcards
+  # (`a/*/b`, `org/app-*`) are rejected.
   # This is the writable list. `GIT_ALLOWED_REPOS` stays its alias.
   allowedRepos: []
-  # Extra repositories that may be pushed. Empty omits GIT_WRITABLE_REPOS.
-  # The writable list is this union allowedRepos.
+  # Extra writable repositories or wildcard patterns (`owner/*`, `group/**`).
+  # Empty omits GIT_WRITABLE_REPOS. The writable list is this union allowedRepos.
   writableRepos: []
-  # Extra repositories that may be read but not pushed. Empty omits GIT_READABLE_REPOS.
+  # Extra read-only repositories or wildcard patterns (`owner/*`, `group/**`)
+  # that may be read/bundled without allowing pushes. Empty omits GIT_READABLE_REPOS.
   # The readable list is this union the writable list.
   readableRepos: []
   # Extra blocked path globs on top of the built-in CI paths.
