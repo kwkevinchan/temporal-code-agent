@@ -150,7 +150,7 @@ const runInput = {
   maxSeconds: 60,
 };
 
-test('OpenCodeRunner surfaces stdout error events and stream tails on non-zero exit, redacting runKey', async () => {
+test('OpenCodeRunner surfaces stdout error events and omits raw stdout tail when error events are parsed', async () => {
   const runner = new OpenCodeRunner(async () => ({
     code: 1,
     signal: null,
@@ -168,7 +168,9 @@ test('OpenCodeRunner surfaces stdout error events and stream tails on non-zero e
       assert.match(err.message, /^opencode exited 1:/);
       assert.match(err.message, /APIError \(401\): unknown key/);
       assert.match(err.message, /stderr: minor warning leaking \[REDACTED\]/);
-      assert.match(err.message, /stdout:/);
+      assert.doesNotMatch(err.message, /stdout:/);
+      assert.doesNotMatch(err.message, /responseHeaders/);
+      assert.doesNotMatch(err.message, /127\.0\.0\.1/);
       assert.equal(err.message.includes(runKey), false);
       return true;
     },
@@ -227,6 +229,55 @@ test('OpenCodeRunner appends error events when exiting 0 without an answer and c
       assert.ok(err.message.length <= 1600);
       assert.match(err.message, /stderr:/);
       assert.match(err.message, /stdout:/);
+      return true;
+    },
+  );
+});
+
+test('OpenCodeRunner redacts runKey before truncating when it straddles the 500-char tail boundary', async () => {
+  const longKey = 'rk-boundary-secret-0123456789abcdef';
+  const trailingHalf = longKey.slice(-16);
+  const leadingHalf = longKey.slice(0, 16);
+  // Place longKey so the 500-char tail cut slices right through its middle.
+  const tailPadding = 'x'.repeat(500 - 16);
+  const runner = new OpenCodeRunner(async () => ({
+    code: 1,
+    signal: null,
+    stdout: `prefix-${longKey}${tailPadding}`,
+    stderr: `prefix-${longKey}${tailPadding}`,
+    timedOut: false,
+    aborted: false,
+  }));
+
+  await assert.rejects(
+    () => runner.run({ ...runInput, runKey: longKey }),
+    (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.equal(err.message.includes(longKey), false);
+      assert.equal(err.message.includes(trailingHalf), false);
+      assert.equal(err.message.includes(leadingHalf), false);
+      return true;
+    },
+  );
+
+  // Also check exit 0 with an oversized error message where longKey straddles truncation.
+  const bigMsg = `${'m'.repeat(700)}${longKey}${'n'.repeat(1200)}`;
+  const exitZeroRunner = new OpenCodeRunner(async () => ({
+    code: 0,
+    signal: null,
+    stdout: `${JSON.stringify({ type: 'error', error: { name: 'APIError', data: { message: bigMsg, statusCode: 500 } } })}\n`,
+    stderr: '',
+    timedOut: false,
+    aborted: false,
+  }));
+
+  await assert.rejects(
+    () => exitZeroRunner.run({ ...runInput, runKey: longKey }),
+    (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.equal(err.message.includes(longKey), false);
+      assert.equal(err.message.includes(trailingHalf), false);
+      assert.equal(err.message.includes(leadingHalf), false);
       return true;
     },
   );

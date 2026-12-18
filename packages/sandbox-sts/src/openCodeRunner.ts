@@ -237,13 +237,15 @@ export class OpenCodeRunner implements AgentRunner {
     if (proc.aborted) {
       throw ApplicationFailure.retryable('sandbox worker shutting down', 'SandboxShutdown');
     }
-    const errors = openCodeErrors(proc.stdout);
+    const stdout = redactSecret(proc.stdout, input.runKey);
+    const stderr = redactSecret(proc.stderr, input.runKey);
+    const errors = openCodeErrors(stdout);
     const tokenLimit = errors.find(e => e.code === TOKEN_LIMIT_REACHED_CODE);
     if (proc.code !== 0) {
       if (tokenLimit) {
-        const message = redactSecret(
-          truncateHeadTail(tokenLimit.message || 'token limit reached for this run', MAX_ERROR_MESSAGE_CHARS),
-          input.runKey,
+        const message = truncateHeadTail(
+          redactSecret(tokenLimit.message || 'token limit reached for this run', input.runKey),
+          MAX_ERROR_MESSAGE_CHARS,
         );
         throw ApplicationFailure.nonRetryable(message, 'TokenLimitReached');
       }
@@ -251,31 +253,33 @@ export class OpenCodeRunner implements AgentRunner {
       if (errors.length > 0) {
         parts.push(`errors: ${errors.map(formatOpenCodeError).join(' | ')}`);
       }
-      const stderrTail = streamTail(proc.stderr);
+      const stderrTail = streamTail(stderr);
       if (stderrTail) parts.push(`stderr: ${stderrTail}`);
-      const stdoutTail = streamTail(proc.stdout);
-      if (stdoutTail) parts.push(`stdout: ${stdoutTail}`);
-      const detail = redactSecret(truncateHeadTail(parts.join('; '), MAX_ERROR_MESSAGE_CHARS), input.runKey);
+      if (errors.length === 0) {
+        const stdoutTail = streamTail(stdout);
+        if (stdoutTail) parts.push(`stdout: ${stdoutTail}`);
+      }
+      const detail = truncateHeadTail(redactSecret(parts.join('; '), input.runKey), MAX_ERROR_MESSAGE_CHARS);
       throw new Error(`opencode exited ${proc.code}: ${detail}`);
     }
     let answer: string;
     try {
-      answer = parseOpenCode(proc.stdout);
+      answer = parseOpenCode(stdout);
     } catch (error) {
       if (tokenLimit) {
-        const message = redactSecret(
-          truncateHeadTail(tokenLimit.message || 'token limit reached for this run', MAX_ERROR_MESSAGE_CHARS),
-          input.runKey,
+        const message = truncateHeadTail(
+          redactSecret(tokenLimit.message || 'token limit reached for this run', input.runKey),
+          MAX_ERROR_MESSAGE_CHARS,
         );
         throw ApplicationFailure.nonRetryable(message, 'TokenLimitReached');
       }
-      const message = error instanceof Error ? error.message : String(error);
-      throw new Error(redactSecret(truncateHeadTail(message, MAX_ERROR_MESSAGE_CHARS), input.runKey));
+      const message = redactSecret(error instanceof Error ? error.message : String(error), input.runKey);
+      throw new Error(truncateHeadTail(message, MAX_ERROR_MESSAGE_CHARS));
     }
     const writes = input.role === 'coder';
     return {
       summary: truncateHeadTail(answer, 2000),
-      bashLog: writes ? bashLog(proc.stdout) : [],
+      bashLog: writes ? bashLog(stdout) : [],
     };
   }
 }
