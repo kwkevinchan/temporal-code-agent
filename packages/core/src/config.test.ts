@@ -3,9 +3,11 @@ import { test } from 'node:test';
 import {
   isAgentBranch,
   isMemoryBranch,
+  isRepoPath,
   parseLlmConfig,
   parseSandboxShard,
   parseUpsertSearchAttributes,
+  REPO_RE,
   repoMemoryEnabled,
   sandboxQueue,
 } from './config';
@@ -260,4 +262,16 @@ test('repoMemoryEnabled is off unless true/1/on/yes', () => {
   assert.equal(repoMemoryEnabled({ REPO_MEMORY_ENABLED: '1' }), true);
   assert.equal(repoMemoryEnabled({ REPO_MEMORY_ENABLED: 'ON' }), true);
   assert.equal(repoMemoryEnabled({ REPO_MEMORY_ENABLED: ' yes ' }), true);
+});
+
+test('isRepoPath validates multi-segment and exact-segment repository paths while keeping REPO_RE', () => {
+  assert.equal(isRepoPath('owner/repo'), true);
+  assert.equal(isRepoPath('owner/repo', 2), true);
+  assert.equal(isRepoPath('corp/group/subgroup/team/app'), true);
+  assert.equal(isRepoPath('corp/group/subgroup/team/app', 2), false);
+  for (const bad of ['', 'single', '/owner/repo', 'owner/repo/', 'owner//repo', 'owner/..', 'owner/./repo', 'owner/*']) {
+    assert.equal(isRepoPath(bad), false, bad);
+  }
+  assert.equal(REPO_RE.test('owner/repo'), true);
+  assert.equal(REPO_RE.test('corp/sub/repo'), false);
 });

@@ -1,15 +1,10 @@
+import { isRepoPath } from '../../config';
 import { redactSecrets } from './redact';
 import type { BranchUrls, GitRemoteCredential, OpenChangeInput, OpenChangeResult } from './types';
 
-const SEGMENT_RE = /^[A-Za-z0-9_.-]+$/;
 const GITLAB_AUTH = 'access token expired, revoked, or lacks required scopes (write_repository, api)';
 
-/** `owner/name` when `exactSegments` is set; otherwise `group/.../name`. Rejects `.` and `..`. */
-export function isRepoPath(repo: string, exactSegments?: number): boolean {
-  const parts = repo.split('/');
-  const countOk = exactSegments === undefined || parts.length === exactSegments;
-  return parts.length >= 2 && countOk && parts.every(part => part !== '.' && part !== '..' && SEGMENT_RE.test(part));
-}
+export { isRepoPath };
 
 export function branchUrlsFor(
   webBase: string, repo: string, baseBranch: string, branch: string, style: 'github' | 'gitlab',

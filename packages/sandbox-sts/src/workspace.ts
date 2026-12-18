@@ -4,7 +4,7 @@ import { createWriteStream } from 'node:fs';
 import { promisify } from 'node:util';
 import { mkdir, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { BRANCH_RE, DEFAULT_MAX_PATCH_BYTES, REPO_RE } from '@temporal-code-agent/core/config';
+import { BRANCH_RE, DEFAULT_MAX_PATCH_BYTES, isRepoPath } from '@temporal-code-agent/core/config';
 import type { PrepareInput, Prepared } from '@temporal-code-agent/core/config';
 
 const run = promisify(execFile);
@@ -19,6 +19,9 @@ const GIT_ENV = {
 };
 
 const KEY = /^[a-z0-9][a-z0-9-]{0,62}$/;
+const MAX_MIRROR_KEY_PREFIX = 160;
+const MAX_REF_FLAT_LEN = 200;
+const MAX_REF_PREFIX_LEN = 180;
 const mkdirp = (...parts: string[]) => mkdir(join(ROOT, ...parts), { recursive: true });
 
 /** Branch the sandbox worktree should check out (`checkoutBranch` in revise mode). */
@@ -30,16 +33,42 @@ function assertBranch(name: string, label: string) {
   if (!BRANCH_RE.test(name) || name.includes('..')) throw new Error(`bad ${label}`);
 }
 
+/**
+ * Builds a filesystem-safe, collision-resistant key for mirror directories
+ * (`mirrors/<key>.git`) and lock files (`locks/mirror-<key>.lock`).
+ * Bounds the readable prefix and appends a 16-hex SHA-256 digest of the exact
+ * `repo` string so long subgroup paths stay well under Linux's 255-byte
+ * filename limit and `a__b/c` vs `a/b__c` never collide.
+ */
+export function repoMirrorKey(repo: string): string {
+  const digest = createHash('sha256').update(repo).digest('hex').slice(0, 16);
+  const prefix = repo.replace(/\//g, '__').slice(0, MAX_MIRROR_KEY_PREFIX);
+  return `${prefix}-${digest}`;
+}
+
+/**
+ * Builds a filesystem-safe directory name under `refs/<workspaceKey>/<taskId>/`
+ * for a reference repository. Keeps `owner__name` for normal lengths and caps
+ * over-long multi-segment paths with a SHA-256 suffix so `<dir>.branch` and
+ * `<dir>.bundle` never exceed Linux's 255-byte filename limit.
+ */
+export function referenceRepoDirName(repo: string): string {
+  const flat = repo.replace(/\//g, '__');
+  if (flat.length <= MAX_REF_FLAT_LEN) return flat;
+  const digest = createHash('sha256').update(repo).digest('hex').slice(0, 16);
+  return `${flat.slice(0, MAX_REF_PREFIX_LEN)}-${digest}`;
+}
+
 export function check(input: PrepareInput) {
   if (!KEY.test(input.workspaceKey)) throw new Error('workspaceKey: lowercase letters, digits and "-" only');
   if (!KEY.test(input.taskId)) throw new Error('bad taskId');
-  const repo = REPO_RE.exec(input.repo);
-  if (!repo || repo[1] === '.' || repo[1] === '..' || repo[2] === '.' || repo[2] === '..') {
-    throw new Error('repo must look like owner/name');
+  if (!isRepoPath(input.repo)) {
+    throw new Error('repo must look like owner/name or group/.../name');
   }
   assertBranch(input.baseBranch, 'baseBranch');
   if (input.checkoutBranch !== undefined) assertBranch(input.checkoutBranch, 'checkoutBranch');
-  return { owner: repo[1], name: repo[2] };
+  const parts = input.repo.split('/');
+  return { owner: parts.slice(0, -1).join('/'), name: parts[parts.length - 1] };
 }
 
 const git = (cwd: string, ...args: string[]) => run('git', args, { cwd, env: GIT_ENV, maxBuffer: 16 << 20 });
@@ -48,15 +77,19 @@ export const lockFile = (workspaceKey: string) => join(ROOT, 'locks', `${workspa
 /** One bare mirror per repo, one detached worktree per task. */
 export async function prepare(input: PrepareInput): Promise<Prepared> {
   const { owner, name } = check(input);
+  if (!input.bundleUrl && !isRepoPath(input.repo, 2)) {
+    throw new Error('multi-segment repository paths require bundleUrl');
+  }
   const branch = checkoutRef(input);
-  const mirror = join(ROOT, 'mirrors', `${owner}__${name}.git`);
+  const mirrorKey = repoMirrorKey(input.repo);
+  const mirror = join(ROOT, 'mirrors', `${mirrorKey}.git`);
   const path = join(ROOT, 'sessions', input.workspaceKey, input.taskId);
   await mkdirp('mirrors');
   await mkdirp('locks');
   await mkdirp('sessions', input.workspaceKey);
 
   // Concurrent tasks on one repo wait for each other while the mirror updates.
-  await withLock(join(ROOT, 'locks', `mirror-${owner}__${name}.lock`), async () => {
+  await withLock(join(ROOT, 'locks', `mirror-${mirrorKey}.lock`), async () => {
     const exists = await stat(mirror).then(() => true, () => false);
     if (input.bundleUrl) {
       // Private repo: the orchestrator holds the credential and hands over one branch as a bundle.
@@ -142,10 +175,8 @@ export async function syncReferenceRepos(input: {
       continue;
     }
     if (sourceRepo && item.repo === sourceRepo) continue;
-    const safe = item.repo.replace(/\//g, '__');
-    if (!safe || safe === '.' || safe === '..' || safe.includes('..') || safe.includes('/') || safe.includes('\\')) {
-      continue;
-    }
+    if (!isRepoPath(item.repo)) continue;
+    const safe = referenceRepoDirName(item.repo);
     const dest = join(dir, safe);
     const marker = join(dir, `${safe}.branch`);
     try {
