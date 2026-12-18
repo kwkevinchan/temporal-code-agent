@@ -186,8 +186,8 @@ If any required variable is unset or blank, or if both `LLM_API_KEY` and any `LL
 Core depends only on the `GrantVerifier` interface in `@temporal-code-agent/core/grant`:
 
 - **Custom verifier**: implement `GrantVerifier` and wrap it with `withReplayProtection(verifier, { allowWithoutGrant, jtiStore })`.
-- **Backstage AI Chat adapter**: install `@temporal-code-agent/grant-backstage` and set `ASYNC_TASK_GRANT_SECRET` (at least 32 characters; optional `ASYNC_TASK_GRANT_AUDIENCE`).
-- **Without Backstage**: `@temporal-code-agent/core` and `@temporal-code-agent/sandbox-sts` run without `@kwkevinchan/backstage-plugin-ai-chat-common`. Set `ALLOW_UNVERIFIED_RUNS=true` only when starting workflows directly on a trusted network.
+- **Backstage AI Chat adapter**: `@temporal-code-agent/grant-backstage` verifies v1 HMAC-SHA256 async-task grants standalone via `node:crypto` (zero external Backstage npm dependencies); set `ASYNC_TASK_GRANT_SECRET` (at least 32 characters; optional `ASYNC_TASK_GRANT_AUDIENCE`).
+- **Without Backstage**: set `ALLOW_UNVERIFIED_RUNS=true` only when starting workflows directly on a trusted network.
 
 ## Git Host Configuration
 
