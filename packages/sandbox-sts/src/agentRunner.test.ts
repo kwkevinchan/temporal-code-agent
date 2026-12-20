@@ -5,6 +5,7 @@ import { access, constants, mkdir, readFile, rm, writeFile } from 'node:fs/promi
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { ApplicationFailure } from '@temporalio/activity';
 import type { AgentRunInput, AgentRunner } from '@temporal-code-agent/core/agentRunner';
 import { createSandboxActivities } from './activities';
 import { createAgentRunner, OpenCodeRunner } from './openCodeRunner';
@@ -305,7 +306,12 @@ test('withLock aborts queued waiter on cancellationSignal and releases flock cle
     await new Promise(r => setTimeout(r, 40));
     controller.abort();
 
-    await assert.rejects(waiterPromise, /aborted while waiting for workspace lock/);
+    await assert.rejects(waiterPromise, (err: unknown) => {
+      assert.ok(err instanceof ApplicationFailure);
+      assert.equal(err.type, 'SandboxShutdown');
+      assert.equal(err.nonRetryable, false);
+      return true;
+    });
 
     releaseHolder();
     await holderPromise;

@@ -1,3 +1,4 @@
+import { ApplicationFailure } from '@temporalio/activity';
 import { createHash } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { createWriteStream } from 'node:fs';
@@ -242,7 +243,7 @@ async function checkoutReference(dest: string, marker: string, bundleUrl: string
  */
 export async function withLock<T>(file: string, fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
   if (signal?.aborted) {
-    throw new Error('aborted while waiting for workspace lock');
+    throw ApplicationFailure.retryable('aborted while waiting for workspace lock', 'SandboxShutdown');
   }
   // `flock FILE sh -c 'echo held; read'` holds the lock until we close its stdin.
   const holder = spawn('flock', [file, 'sh', '-c', 'echo held; read _'], { stdio: ['pipe', 'pipe', 'inherit'] });
@@ -269,7 +270,7 @@ export async function withLock<T>(file: string, fn: () => Promise<T>, signal?: A
       const onAbort = () => {
         cleanup();
         holder.kill('SIGTERM');
-        reject(new Error('aborted while waiting for workspace lock'));
+        reject(ApplicationFailure.retryable('aborted while waiting for workspace lock', 'SandboxShutdown'));
       };
       holder.once('error', onError);
       holder.once('exit', onExit);

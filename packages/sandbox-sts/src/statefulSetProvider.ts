@@ -144,7 +144,7 @@ export function createStatefulSetSandboxProvider(
     async kill(handle: SandboxHandle): Promise<void> {
       const queue = queueByHandle.get(handle.id);
       queueByHandle.delete(handle.id);
-      if (queue) {
+      if (queue && !failedQueues.has(queue)) {
         const cleanupProxy = activitiesForQueue(queue).cleanup;
         if (cleanupProxy) {
           await cleanupProxy.cleanupWorkspace({ path: handle.path }).catch(() => {});

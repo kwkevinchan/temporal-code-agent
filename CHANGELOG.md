@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- **Drain in-flight workflows before upgrading**: histories started on `v0.1.x` with `subagentType`, `aiChat*`, or `humanAnswer` / `stopRun` / `reauth` signals cannot replay on this version. Let existing runs finish before rolling out new workers.
+- Rename workflow input field `subagentType` to `role` (`"researcher"` or `"coder"`).
+- Replace `aiChat`, `aiChatGrant`, and `aiChatTicket` envelope fields (and the legacy JSON-string + appended-argument parser) with a single structured object input containing optional `delegation: { requestedBy?, approvedBy?, grant?, ticket? }`.
+- Convert `humanAnswer`, `stopRun`, and `reauth` from Temporal signals to validated Temporal Updates. Update Backstage `app-config.yaml` (`temporal.control.allowedUpdates` instead of `allowedSignals`) and `TemporalWorkflow` entity definitions (`spec.messages.updates` and `spec.approval.*.kind: update`).
+
+### Added
+
+- Add `@temporal-code-agent/auth-keycloak` adapter package for Keycloak OAuth2 token refresh/exchange/revocation and Backstage `keycloak-bearer` two-stage exchange, keeping `@temporal-code-agent/core` IdP-agnostic.
+- Publish versioned JSON Schema contract at `contracts/code-agent.contract.json` and embed the matching `spec.contract` block in `examples/backstage/entities.yaml`.
+- Abort queued workspace `flock` waiters with retryable `SandboxShutdown` on cancellation and invoke `cleanupWorkspace` from `StatefulSetSandboxProvider.kill`.
+
 ### Changed
 
 - Return HTTP `403` with `error.code: "token_limit_reached"` instead of `429` from the orchestrator proxy when a run reaches `maxTokens`, avoiding unnecessary retry backoff in OpenCode / AI SDK; `OpenCodeRunner` reports this as a non-retryable `TokenLimitReached` `ApplicationFailure`.
