@@ -1,0 +1,91 @@
+{
+  "version": "1.0.0",
+  "operations": [
+    {
+      "name": "execute",
+      "description": "Run a coding or research task inside an isolated sandbox workspace and optionally open or revise a pull/merge request.",
+      "inputSchema": {
+        "type": "object",
+        "required": ["role", "workspaceKey", "repo", "baseBranch", "spec"],
+        "additionalProperties": false,
+        "properties": {
+          "role": {
+            "type": "string",
+            "enum": ["researcher", "coder"],
+            "description": "Execution role: read-only researcher or write-capable coder."
+          },
+          "workspaceKey": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 63,
+            "pattern": "^[a-z0-9][a-z0-9-]{0,62}$"
+          },
+          "repo": {
+            "type": "string",
+            "minLength": 1
+          },
+          "baseBranch": {
+            "type": "string",
+            "minLength": 1
+          },
+          "spec": {
+            "type": "string",
+            "minLength": 1
+          },
+          "delegation": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "requestedBy": { "type": "string", "minLength": 1 },
+              "approvedBy": { "type": "string", "minLength": 1 },
+              "grant": { "type": "string", "minLength": 1 },
+              "ticket": { "type": "string", "minLength": 1 }
+            }
+          },
+          "verifyCommands": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "verifyCwd": { "type": "string", "minLength": 1 },
+          "maxVerifyAttempts": { "type": "integer", "minimum": 1, "maximum": 10 },
+          "targetBranch": { "type": "string", "pattern": "^code-agent/" },
+          "maxRevisions": { "type": "integer", "minimum": 1, "maximum": 10 },
+          "approvers": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 20,
+            "items": { "type": "string", "pattern": "^(group|user):.+$" }
+          },
+          "humanAnswerTimeoutHours": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "exclusiveMaximum": 24
+          }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "required": ["summary", "artifacts", "usedTokens"],
+        "additionalProperties": false,
+        "properties": {
+          "summary": { "type": "string" },
+          "artifacts": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["name"],
+              "additionalProperties": false,
+              "properties": {
+                "name": { "type": "string" },
+                "description": { "type": "string" }
+              }
+            }
+          },
+          "usedTokens": { "type": "integer", "minimum": 0 },
+          "reason": { "type": "string" }
+        }
+      }
+    }
+  ]
+}

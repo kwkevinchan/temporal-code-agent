@@ -350,16 +350,16 @@ export async function runCodeAgentWorkflow(
 
   const info = deps.workflowInfo();
   const verifiedGrant = await deps.orchestrator.verifyGrant({
-    grant: input.aiChatGrant,
+    grant: input.delegation?.grant,
     workflowId: info.workflowId,
     runId: info.runId,
-    requestedBy: input.aiChat?.requestedBy,
-    approvedBy: input.aiChat?.approvedBy,
+    requestedBy: input.delegation?.requestedBy,
+    approvedBy: input.delegation?.approvedBy,
   });
   const upsertSearchAttributes =
     (verifiedGrant as { upsertSearchAttributes?: boolean }).upsertSearchAttributes !== false;
 
-  const coder = input.subagentType === 'coder';
+  const coder = input.role === 'coder';
   const maxAttempts = input.maxVerifyAttempts ?? DEFAULT_MAX_VERIFY_ATTEMPTS;
   const maxRevisions = input.maxRevisions ?? DEFAULT_MAX_REVISIONS;
   const originalMaxTokens = coder ? 200_000 * maxAttempts : 200_000;
@@ -399,7 +399,7 @@ export async function runCodeAgentWorkflow(
   const execAgent = (agentHandle: SandboxHandle, roundSpec: string) =>
     deps.sandboxProvider.exec(agentHandle, {
       workspaceKey: input.workspaceKey,
-      subagentType: input.subagentType,
+      role: input.role,
       spec: roundSpec,
       llmBaseUrl: issued!.baseUrl,
       runKey: issued!.key,
@@ -690,13 +690,13 @@ export async function runCodeAgentWorkflow(
 
   // One patched() call per run. Old histories have no marker and take neither branch.
   // The activity sees only ciphertext. With the switch off it does not decrypt.
-  if (runtime.patched(TOKEN_EXCHANGE_PATCH) && input.aiChatTicket) {
+  if (runtime.patched(TOKEN_EXCHANGE_PATCH) && input.delegation?.ticket) {
     const accepted = await deps.orchestrator.acceptTicket({
       runId,
       workflowId: info.workflowId,
       verified: verifiedGrant.verified,
       requestedBy,
-      ticket: input.aiChatTicket,
+      ticket: input.delegation.ticket,
       maxTokens: originalMaxTokens,
       ttlSeconds: Math.max(ttlSeconds, timeoutSeconds),
     });

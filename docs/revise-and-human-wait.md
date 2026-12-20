@@ -8,7 +8,7 @@ This guide covers `codeAgentWorkflow` inputs, revise mode on existing `code-agen
 
 | Field | Required | Default / constraint | Description |
 |---|---|---|---|
-| `subagentType` | Yes | `"researcher"` or `"coder"` | `researcher` runs read-only Q&A without modifying files or pushing; `coder` edits files, runs verification, and pushes a `code-agent/*` branch. |
+| `role` | Yes | `"researcher"` or `"coder"` | `researcher` runs read-only Q&A without modifying files or pushing; `coder` edits files, runs verification, and pushes a `code-agent/*` branch. |
 | `workspaceKey` | Yes | `^[a-z0-9][a-z0-9-]{0,62}$` (1–63 chars: lowercase letters, digits, and `-`, starting with a letter or digit) | Routing and locking key; runs sharing a `workspaceKey` map to the same sandbox shard via rendezvous hashing and serialize worktree access. Uppercase letters or underscores (such as `PR-42` or `pr_42`) fail sandbox validation. |
 | `repo` | Yes | `owner/name` (exactly one `/`; segments match `[A-Za-z0-9_.-]+`, not `.` or `..`) | Target repository; must be readable (`researcher`) or writable (`coder`) on the orchestrator. Multi-level nested GitLab groups (such as `group/subgroup/project`) are not supported by sandbox workspace validation. |
 | `baseBranch` | Yes | Valid git branch name | Branch to branch from (new PR/MR) or the PR/MR's target branch (revise mode). Cannot start with `code-agent/` when `targetBranch` is set. |
@@ -77,7 +77,7 @@ See [`.gitlab/code-agent/README.md`](../.gitlab/code-agent/README.md), [`.gitlab
 See [`examples/backstage/entities.yaml`](../examples/backstage/entities.yaml) and [`examples/backstage/skills/code-agent/SKILL.md`](../examples/backstage/skills/code-agent/SKILL.md):
 
 - `entities.yaml` registers a `TemporalWorkflow` Catalog entity (`workflowType: codeAgentWorkflow`, `taskQueue: code-agent`) so users or Backstage AI Chat can dispatch runs through `temporal:start-workflow` and inspect or signal them in the Backstage UI.
-- To revise an existing PR/MR from Backstage or AI Chat, pass `args` as a JSON object with `subagentType: "coder"`, the same `workspaceKey` used for the original run, `baseBranch` set to the PR/MR base branch, and `targetBranch` set to the `code-agent/*` branch (plus optional `maxRevisions` and `approvers`).
+- To revise an existing PR/MR from Backstage or AI Chat, pass `args` as a JSON object with `role: "coder"`, the same `workspaceKey` used for the original run, `baseBranch` set to the PR/MR base branch, and `targetBranch` set to the `code-agent/*` branch (plus optional `maxRevisions` and `approvers`).
 
 ## Human wait
 
@@ -94,12 +94,12 @@ Instead of failing or exiting immediately, a run pauses in Temporal and waits fo
 ### Query and signals
 
 - **Query `pendingQuestion`**: returns `{ reason, question, lastVerify?, branchUrl?, changeUrl? }` while the run is waiting, or `undefined` when not waiting. When `targetBranch` is set, the orchestrator populates `branchUrl` and `changeUrl` (when an open PR/MR exists) so reviewers can open the branch or PR/MR directly from the prompt.
-- **Signal `humanAnswer` (`{ answer, answeredBy? }`)**:
-  - `answer` is required and must contain at least one non-whitespace character; if `answeredBy` is supplied, it must also contain at least one non-whitespace character (`answeredBy` is trimmed and self-reported). If either `answer` or `answeredBy` is empty or whitespace-only, **the entire `humanAnswer` signal is ignored as malformed** and the run stays in the wait. Signals arriving when the workflow is not waiting, or duplicate signals after the first valid answer, are also ignored.
+- **Update `humanAnswer` (`{ answer, answeredBy? }`)**:
+  - `answer` is required and must contain at least one non-whitespace character; if `answeredBy` is supplied, it must also contain at least one non-whitespace character (`answeredBy` is trimmed and self-reported). If either `answer` or `answeredBy` is empty or whitespace-only, the Temporal Update validator rejects it before entering workflow history and the run stays in the wait. Updates arriving when the workflow is not waiting, or duplicate updates after the first valid answer, are also rejected by the validator.
   - For `verify_failed`, `revision_limit`, and `agent_question`, the reply is formatted as `## Human answer` (or `## Human answer (<answeredBy>)`) and appended to `spec` in workflow history only—question answer text is never written to the orchestrator database.
   - For `write_approval` and `repo_access`, one reply decides every pending item captured for that wait. A trimmed reply starting with `approve`, `approved`, `yes`, or `ok` (case-insensitive, standing alone or followed by whitespace or punctuation, so `okay` or `yesterday` do not match), or starting with `核准` or `同意`, approves all pending items; anything else rejects all of them using the trimmed reply as the rejection reason. The next round's prompt receives `## Write approval` and/or `## Repository access`.
-- **Signal `stopRun` (`{ reason?, stoppedBy? }`)**:
-  - Ends the run without pushing. Both `reason` and `stoppedBy` are optional (an empty `{}` or omitted payload is accepted), but if either `reason` or `stoppedBy` is present and is empty or whitespace-only, **the entire `stopRun` signal is ignored as malformed and the run does not stop**.
+- **Update `stopRun` (`{ reason?, stoppedBy? }`)**:
+  - Ends the run without pushing. Both `reason` and `stoppedBy` are optional (an empty `{}` or omitted payload is accepted), but if either `reason` or `stoppedBy` is present and is empty or whitespace-only, the Temporal Update validator rejects it before entering workflow history.
   - If a valid `stopRun` arrives during a wait, the wait exits immediately. For `write_approval` and `repo_access`, `stopRun` ends the run without marking pending requests approved or rejected.
   - If a valid `stopRun` arrives while an agent round is actively running, the current round finishes first and the workflow exits without pushing.
 
@@ -122,11 +122,11 @@ Upserting an unregistered search attribute causes Temporal to fail the workflow 
 
 [`examples/backstage/entities.yaml`](../examples/backstage/entities.yaml) configures both manual signal forms and the Backstage Temporal plugin's Approval Drawer on the `TemporalWorkflow` entity:
 
-1. **`spec.messages.signals`** declares JSON Schema forms for `humanAnswer` (required `answer` textarea, `userField: answeredBy` auto-filled by Backstage) and `stopRun` (optional `reason` with `pattern: '\S'`, `userField: stoppedBy`).
+1. **`spec.messages.updates`** declares JSON Schema forms for `humanAnswer` (required `answer` textarea, `userField: answeredBy` auto-filled by Backstage) and `stopRun` (optional `reason` with `pattern: '\S'`, `userField: stoppedBy`).
 2. **`spec.approval`** wires the Approval Drawer:
    - `searchAttribute: ApprovalPending` and `summaryQuery: pendingQuestion` display the pending reason, question/approval details, verification output, and PR/branch links when `ApprovalPending` is `true`.
-   - `approve` sends signal `humanAnswer` (labeled **Send reply**). Note: when answering a `write_approval` or `repo_access` wait from this drawer, start the reply text with an approval word (such as `approve` or `yes`) to approve, or enter a non-approval reason (such as `no, use staging`) to reject the tool call while letting the run continue.
-   - `reject` sends signal `stopRun` (labeled **Stop**), which terminates the entire run without pushing.
+   - `approve` sends update `humanAnswer` (labeled **Send reply**). Note: when answering a `write_approval` or `repo_access` wait from this drawer, start the reply text with an approval word (such as `approve` or `yes`) to approve, or enter a non-approval reason (such as `no, use staging`) to reject the tool call while letting the run continue.
+   - `reject` sends update `stopRun` (labeled **Stop**), which terminates the entire run without pushing.
 3. **Backstage `app-config.yaml`**:
    - Set `temporal.searchAttributes.approvers: ApprovalGroups` so the **Awaiting my approval** view filters runs by the `ApprovalGroups` search attribute.
-   - Include `humanAnswer` and `stopRun` (plus `reauth` if [token exchange](./token-exchange.md) is enabled) in `temporal.control.allowedSignals`.
+   - Include `humanAnswer` and `stopRun` (plus `reauth` if [token exchange](./token-exchange.md) is enabled) in `temporal.control.allowedUpdates`.

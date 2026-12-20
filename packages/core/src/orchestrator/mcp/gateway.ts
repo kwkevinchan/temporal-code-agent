@@ -6,7 +6,14 @@ import type { McpGatewayConfig, McpUpstreamConfig } from './config';
 import type { RunContextSource } from './runContext';
 import { classifyTool, DEFAULT_MAX_MCP_REQUEST_BYTES, isWriteTool, MCP_PROTOCOL_VERSION, prefixToolName, splitPrefixedToolName } from './limits';
 import { redactForLog, redactText } from './redact';
-import { AUTOMATIC_RUN_MESSAGE, NO_USER_AUTH_MESSAGE, loadTokenExchangeConfig, NOT_SUPPORTED_MESSAGE, TokenExchangeService } from './tokenExchange';
+import {
+  AUTOMATIC_RUN_MESSAGE,
+  loadCoreTokenExchangeConfig,
+  NO_USER_AUTH_MESSAGE,
+  NOT_SUPPORTED_MESSAGE,
+  TokenExchangeService,
+  type TokenExchangeAdapter,
+} from './tokenExchange';
 import { McpUpstreamClient, UpstreamCallError, type UpstreamTool } from './upstream';
 import {
   approvalRequestedMessage,
@@ -30,6 +37,8 @@ export type McpGatewayOptions = {
   runStore?: RunStore;
   /** Shared with activities so refresh and the gateway use one cache and one lock. */
   exchange?: TokenExchangeService;
+  /** Optional IdP token exchange adapter used to build a TokenExchangeService when `exchange` is omitted. */
+  exchangeAdapter?: TokenExchangeAdapter;
   now?: () => number;
   /** Audit rows for `request_repo_access`. Optional: the tool still updates the run list. */
   repoGrants?: RepoGrantStore;
@@ -549,17 +558,20 @@ function buildExchange(options: McpGatewayOptions, env: NodeJS.ProcessEnv): Toke
     upstream => upstream.auth.type === 'token-exchange',
   );
   if (!needsExchange) return undefined;
-  const config = loadTokenExchangeConfig(env);
+  const config = loadCoreTokenExchangeConfig(env);
   if (!config) {
     throw new Error(
-      'a token-exchange upstream requires TOKEN_EXCHANGE_ENABLED=true plus TOKEN_EXCHANGE_KEY, a token endpoint, TOKEN_EXCHANGE_CLIENT_ID, and TOKEN_EXCHANGE_CLIENT_SECRET',
+      'a token-exchange upstream requires TOKEN_EXCHANGE_ENABLED=true plus TOKEN_EXCHANGE_KEY and a configured token exchange adapter',
     );
   }
   if (!options.runStore) throw new Error('token exchange requires the run store');
+  if (!options.exchangeAdapter) {
+    throw new Error('token exchange requires an injected TokenExchangeService or TokenExchangeAdapter');
+  }
   return new TokenExchangeService({
     config,
+    adapter: options.exchangeAdapter,
     runs: options.runStore,
-    fetchImpl: options.fetchImpl,
     now: options.now,
   });
 }

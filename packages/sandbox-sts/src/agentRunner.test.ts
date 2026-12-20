@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import type { AgentRunInput, AgentRunner } from '@temporal-code-agent/core/agentRunner';
 import { createSandboxActivities } from './activities';
 import { createAgentRunner, OpenCodeRunner } from './openCodeRunner';
+import { withLock } from './workspace';
 
 function initTempGitRepo(root: string, workspaceKey: string, taskId: string): string {
   const workdir = join(root, 'sessions', workspaceKey, taskId);
@@ -70,7 +71,7 @@ test('runAgent enforces read-only chmod, restores permissions in finally, and se
 
     const result = await acts.runAgent({
       workspaceKey: 'ws-ro',
-      subagentType: 'researcher',
+      role: 'researcher',
       path: workdir,
       spec: 'Explain README',
       llmBaseUrl: 'http://orchestrator:8080/v1',
@@ -126,7 +127,7 @@ test('runAgent serializes same-workspaceKey runs with flock using a fake AgentRu
     const [r1, r2] = await Promise.all([
       acts.runAgent({
         workspaceKey: 'shared-key',
-        subagentType: 'coder',
+        role: 'coder',
         path: dir1,
         spec: 'first',
         llmBaseUrl: 'http://orchestrator:8080/v1',
@@ -135,7 +136,7 @@ test('runAgent serializes same-workspaceKey runs with flock using a fake AgentRu
       }),
       acts.runAgent({
         workspaceKey: 'shared-key',
-        subagentType: 'coder',
+        role: 'coder',
         path: dir2,
         spec: 'second',
         llmBaseUrl: 'http://orchestrator:8080/v1',
@@ -182,7 +183,7 @@ test('runAgent reads .code-agent/question.md, returns it, and deletes the file',
     });
     const result = await acts.runAgent({
       workspaceKey: 'ws-q',
-      subagentType: 'coder',
+      role: 'coder',
       path: workdir,
       spec: 'change',
       llmBaseUrl: 'http://orchestrator:8080/v1',
@@ -222,7 +223,7 @@ test('runAgent reads .code-agent/memory.md, returns it, and deletes the file whe
     });
     const result = await acts.runAgent({
       workspaceKey: 'ws-m',
-      subagentType: 'coder',
+      role: 'coder',
       path: workdir,
       spec: 'change',
       llmBaseUrl: 'http://orchestrator:8080/v1',
@@ -264,7 +265,7 @@ test('runAgent does not return memoryCandidates when the switch is off', async (
     });
     const result = await acts.runAgent({
       workspaceKey: 'ws-moff',
-      subagentType: 'coder',
+      role: 'coder',
       path: workdir,
       spec: 'change',
       llmBaseUrl: 'http://orchestrator:8080/v1',
@@ -276,6 +277,43 @@ test('runAgent does not return memoryCandidates when the switch is off', async (
   } finally {
     if (prev === undefined) delete process.env.REPO_MEMORY_ENABLED;
     else process.env.REPO_MEMORY_ENABLED = prev;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('withLock aborts queued waiter on cancellationSignal and releases flock cleanly', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agent-lock-cancel-'));
+  try {
+    const lockPath = join(root, 'ws.lock');
+    let releaseHolder!: () => void;
+    let holderAcquired!: () => void;
+    const holderReady = new Promise<void>(resolve => {
+      holderAcquired = resolve;
+    });
+
+    const holderPromise = withLock(lockPath, async () => {
+      holderAcquired();
+      await new Promise<void>(resolve => {
+        releaseHolder = resolve;
+      });
+    });
+
+    await holderReady;
+
+    const controller = new AbortController();
+    const waiterPromise = withLock(lockPath, async () => 'should-not-run', controller.signal);
+    await new Promise(r => setTimeout(r, 40));
+    controller.abort();
+
+    await assert.rejects(waiterPromise, /aborted while waiting for workspace lock/);
+
+    releaseHolder();
+    await holderPromise;
+
+    // A subsequent waiter acquires the lock cleanly (no leaked holder).
+    const after = await withLock(lockPath, async () => 'acquired');
+    assert.equal(after, 'acquired');
+  } finally {
     await rm(root, { recursive: true, force: true });
   }
 });

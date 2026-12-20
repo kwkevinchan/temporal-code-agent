@@ -1,4 +1,8 @@
-import { proxyActivities, type ActivityOptions } from '@temporalio/workflow';
+import {
+  ActivityCancellationType,
+  proxyActivities,
+  type ActivityOptions,
+} from '@temporalio/workflow';
 import { sandboxQueue, type AgentResult, type VerifyResult } from '@temporal-code-agent/core/config';
 import type * as SandboxActivities from './activities';
 import {
@@ -13,7 +17,12 @@ import {
 export type DiscoverSandboxesFn = () => Promise<string[]>;
 
 function sandboxProxies(queue: string) {
-  const proxy = (options: Pick<ActivityOptions, 'startToCloseTimeout' | 'heartbeatTimeout' | 'retry'>) =>
+  const proxy = (
+    options: Pick<
+      ActivityOptions,
+      'startToCloseTimeout' | 'heartbeatTimeout' | 'retry' | 'cancellationType'
+    >,
+  ) =>
     proxyActivities<typeof SandboxActivities>({
       taskQueue: queue,
       scheduleToStartTimeout: '1 minute',
@@ -26,14 +35,22 @@ function sandboxProxies(queue: string) {
     }),
     agent: proxy({
       // Long: same-workspaceKey tasks wait for the flock inside this timeout.
+      // WAIT_CANCELLATION_COMPLETED ensures child workflow cancellation waits
+      // for OpenCode process cleanup and flock release before continuing.
       startToCloseTimeout: '45 minutes',
       heartbeatTimeout: '2 minutes',
+      cancellationType: ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
       retry: { maximumAttempts: 1 },
     }),
     verify: proxy({
       // Covers waiting for the workspace flock behind another coder run plus running verify.
       startToCloseTimeout: '60 minutes',
       heartbeatTimeout: '2 minutes',
+      cancellationType: ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
+      retry: { maximumAttempts: 1 },
+    }),
+    cleanup: proxy({
+      startToCloseTimeout: '1 minute',
       retry: { maximumAttempts: 1 },
     }),
   };
@@ -47,6 +64,7 @@ export type StatefulSetSandboxProviderOptions = {
     prepare: Pick<typeof SandboxActivities, 'prepareWorkspace'>;
     agent: Pick<typeof SandboxActivities, 'runAgent'>;
     verify?: Pick<typeof SandboxActivities, 'verifyWorkspace'>;
+    cleanup?: Pick<typeof SandboxActivities, 'cleanupWorkspace'>;
   };
 };
 
@@ -124,7 +142,14 @@ export function createStatefulSetSandboxProvider(
     },
 
     async kill(handle: SandboxHandle): Promise<void> {
+      const queue = queueByHandle.get(handle.id);
       queueByHandle.delete(handle.id);
+      if (queue) {
+        const cleanupProxy = activitiesForQueue(queue).cleanup;
+        if (cleanupProxy) {
+          await cleanupProxy.cleanupWorkspace({ path: handle.path }).catch(() => {});
+        }
+      }
     },
   };
 }

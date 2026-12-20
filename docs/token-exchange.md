@@ -8,10 +8,10 @@ Token exchange is controlled by `TOKEN_EXCHANGE_ENABLED` (default `false`; Helm:
 
 - **When off (`false`)**:
   - Only `none` and `static` MCP upstreams are accepted. Any upstream with `auth.type: "token-exchange"` fails Helm chart rendering (`_helpers.tpl`) and fails orchestrator startup (`loadMcpGatewayConfig`).
-  - Any `aiChatTicket` passed in workflow input is ignored without decryption and never stored; the orchestrator logs a single warning (`token exchange is disabled; ignoring the user ticket`) without logging ticket contents, and the run proceeds as `automatic`.
+  - Any `delegation.ticket` passed in workflow input is ignored without decryption and never stored; the orchestrator logs a single warning (`token exchange is disabled; ignoring the user ticket`) without logging ticket contents, and the run proceeds as `automatic`.
 - **When on (`true`)**:
   - Every required `TOKEN_EXCHANGE_*` setting below is validated before the orchestrator opens network connections; missing or malformed values fail startup immediately.
-  - Backstage AI Chat passes an encrypted JWE user ticket (`aiChatTicket`) in the trusted envelope argument alongside `aiChat` and `aiChatGrant`. The orchestrator accepts the ticket only when the grant was verified, the protected header's `workflowId` and `requestedBy` match the run, a refresh token is present, and the protected header's `exp` intake deadline has not passed.
+  - Backstage AI Chat passes an encrypted JWE user ticket (`delegation.ticket`) in the trusted envelope argument inside `delegation` alongside `requestedBy`, `approvedBy`, and `grant`. The orchestrator accepts the ticket only when the grant was verified, the protected header's `workflowId` and `requestedBy` match the run, a refresh token is present, and the protected header's `exp` intake deadline has not passed.
   - `exp` on the JWE header is an **intake deadline only** (checked once on workflow start or `reauth` signal receipt). Once accepted, only the JWE ciphertext is stored on `orchestrator_runs.extra.ticket` (never plaintext access or refresh tokens), and the orchestrator renews the access token with the refresh token across the lifetime of the run.
   - Before each `token-exchange` tool call, the orchestrator refreshes the user access token when it expires within 60 seconds (serialized per run via a PostgreSQL `FOR UPDATE` row lock or in-memory mutex), exchanges it for the upstream `audience` (and optional `scope`), caches the exchanged token in memory per `(runId, upstream)` until 60 seconds before expiry, and sends `Authorization: Bearer <token>`.
 
@@ -38,7 +38,7 @@ Token exchange is controlled by `TOKEN_EXCHANGE_ENABLED` (default `false`; Helm:
    - Generate a 32-byte random key (`openssl rand -base64 32`), configure the exact same key in Backstage AI Chat (`aiChat.tokenExchange`), and store it in a Secret referenced by `tokenExchange.keySecret` (default key `TOKEN_EXCHANGE_KEY`).
 3. **Register Temporal search attributes and allowed signals**:
    - Register `ReauthPending` (`Bool`) on the Temporal namespace (alongside `ApprovalPending` and `ApprovalGroups`).
-   - Add `reauth` (alongside `humanAnswer` and `stopRun`) to `temporal.control.allowedSignals` in Backstage `app-config.yaml`.
+   - Add `reauth` (alongside `humanAnswer` and `stopRun`) to `temporal.control.allowedUpdates` in Backstage `app-config.yaml`.
 4. **Configure Backstage `keycloak-bearer` (for Backstage upstreams only)**:
    - Install `@kwkevinchan/backstage-plugin-auth-backend-module-keycloak-bearer-provider` and configure `audience` and required `authorizedParties` (see [Two-stage Backstage token exchange](#two-stage-backstage-token-exchange) below).
 5. **Enable the switches and upstreams**:
@@ -79,4 +79,4 @@ When a refresh token is rejected by the identity provider (HTTP `400` or `401` w
    - Known limitation: background refresh runs only between rounds while waiting, so your Keycloak SSO session idle timeout must be longer than a single agent execution round. When the run finishes, all cached upstream tokens, redaction secrets, and stored tickets are cleared.
 4. **Backstage re-login button**:
    - `temporal-code-agent` exposes re-login state through the `ReauthPending` search attribute and `pendingReauth` query; it does not build the chat UI payload directly.
-   - Showing the sign-in-again prompt in Backstage AI Chat requires `@kwkevinchan/backstage-plugin-temporal-backend-module-actions` `0.4.0` or later (whose `temporal:get-workflow` action reports `reauthRequired` from `ReauthPending`), together with `reauthPointer: /reauthRequired` configured on the Temporal async-task source in `backstage-plugin-ai-chat`. When `/reauthRequired` is truthy, Backstage AI Chat displays the sign-in-again button to the user who started the task, seals a fresh ticket, and sends the `reauth` signal (`temporal.control.allowedSignals` must include `reauth`).
+   - Showing the sign-in-again prompt in Backstage AI Chat requires `@kwkevinchan/backstage-plugin-temporal-backend-module-actions` `0.4.0` or later (whose `temporal:get-workflow` action reports `reauthRequired` from `ReauthPending`), together with `reauthPointer: /reauthRequired` configured on the Temporal async-task source in `backstage-plugin-ai-chat`. When `/reauthRequired` is truthy, Backstage AI Chat displays the sign-in-again button to the user who started the task, seals a fresh ticket, and sends the `reauth` signal (`temporal.control.allowedUpdates` must include `reauth`).

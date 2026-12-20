@@ -4,28 +4,36 @@ import {
   MAX_APPROVERS,
   MAX_HUMAN_ANSWER_TIMEOUT_HOURS,
   MAX_SPEC_CHARS,
+  type AgentRole,
 } from './config';
 import { truncateHeadTail } from './truncate';
 
-export type Envelope = {
-  /** Written by the chat service, never by the model. */
-  aiChat?: { requestedBy: string; approvedBy: string };
-  /** Short-lived HMAC grant written by the chat service; verified by orchestrator.verifyGrant. */
-  aiChatGrant?: string;
+/**
+ * Neutral delegation metadata supplied by an upstream caller (such as a
+ * delegation workflow or orchestrator gateway).
+ */
+export type DelegationEnvelope = {
+  /** Entity reference or subject of the user who requested the run. */
+  requestedBy?: string;
+  /** Entity reference or subject of the user who approved the run. */
+  approvedBy?: string;
+  /** Short-lived signed grant verified by orchestrator.verifyGrant. */
+  grant?: string;
   /**
-   * Encrypted user-authorization ticket (JWE ciphertext). Same trust rule as
-   * `aiChat` and `aiChatGrant`: only the last trusted argument counts.
-   * Stripped from the body so it never becomes part of the agent spec.
+   * Encrypted user-authorization ticket (JWE ciphertext, never plaintext).
+   * Consumed only by the orchestrator's token exchange service.
    */
-  aiChatTicket?: string;
+  ticket?: string;
 };
 
-export type CodeAgentInput = Envelope & {
-  subagentType: 'researcher' | 'coder';
+export type CodeAgentInput = {
+  role: AgentRole;
   workspaceKey: string;
   repo: string;
   baseBranch: string;
   spec: string;
+  /** Optional neutral delegation metadata, grant, and encrypted user ticket. */
+  delegation?: DelegationEnvelope;
   /** Optional shell commands for the workflow verify step; overrides .code-agent.json and auto-detection. */
   verifyCommands?: string[];
   /** Optional repo-relative working directory for verify commands. */
@@ -45,7 +53,7 @@ export type CodeAgentInput = Envelope & {
   humanAnswerTimeoutHours?: number;
 };
 
-const FIELDS = ['subagentType', 'workspaceKey', 'repo', 'baseBranch', 'spec'] as const;
+const FIELDS = ['role', 'workspaceKey', 'repo', 'baseBranch', 'spec'] as const;
 const MAX_ALLOWED_VERIFY_ATTEMPTS = 10;
 const MAX_ALLOWED_REVISIONS = 10;
 
@@ -54,35 +62,39 @@ function optional<T>(value: unknown, parse: (value: unknown) => T): T | undefine
   return parse(value);
 }
 
+function parseDelegation(value: unknown): DelegationEnvelope {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new Error('delegation must be an object');
+  }
+  const rec = value as Record<string, unknown>;
+  const out: DelegationEnvelope = {};
+  for (const key of ['requestedBy', 'approvedBy', 'grant', 'ticket'] as const) {
+    if (rec[key] === undefined) continue;
+    if (typeof rec[key] !== 'string') {
+      throw new Error(`delegation.${key} must be a string`);
+    }
+    const trimmed = (rec[key] as string).trim();
+    if (trimmed) out[key] = trimmed;
+  }
+  return out;
+}
+
 /**
- * Turns the workflow arguments into one input.
- *
- * Models often send `args` as a JSON string. The chat service then appends its
- * envelope, grant, and ticket as one more argument, and it cannot clean fields
- * inside the string. So with more than one argument only the last one is trusted
- * for them. A lone JSON string is untrusted.
+ * Validates and normalizes the structured workflow input object (`args[0]`).
  */
 export function readInput(args: unknown[]): CodeAgentInput {
-  const first = typeof args[0] === 'string' ? JSON.parse(args[0]) : args[0];
-  if (typeof first !== 'object' || first === null) {
-    throw new Error('The first argument must be an object or a JSON object string.');
+  const first = args[0];
+  if (typeof first !== 'object' || first === null || Array.isArray(first)) {
+    throw new Error('The workflow input must be a JSON object.');
   }
-  const body = { ...(first as Record<string, unknown>) };
-  // One real object: ai-chat has already replaced these inside it.
-  const alone = args.length === 1 && typeof args[0] !== 'string';
-  const trusted = (alone ? body : args.length > 1 ? args[args.length - 1] : {}) as Envelope;
-  const { aiChat, aiChatGrant } = trusted;
-  const aiChatTicket =
-    typeof trusted.aiChatTicket === 'string' && trusted.aiChatTicket.trim() ? trusted.aiChatTicket.trim() : undefined;
-  delete body.aiChat;
-  delete body.aiChatGrant;
-  delete body.aiChatTicket;
+  const body = first as Record<string, unknown>;
   const missing = FIELDS.filter(key => typeof body[key] !== 'string' || !body[key]);
   if (missing.length > 0) throw new Error(`Missing input: ${missing.join(', ')}`);
-  const subagentType =
-    body.subagentType === 'researcher' || body.subagentType === 'coder' ? body.subagentType : undefined;
-  if (subagentType === undefined) throw new Error('subagentType must be "researcher" or "coder"');
+  const role: AgentRole | undefined =
+    body.role === 'researcher' || body.role === 'coder' ? body.role : undefined;
+  if (role === undefined) throw new Error('role must be "researcher" or "coder"');
 
+  const delegation = optional(body.delegation, parseDelegation);
   const verifyCommands = optional(body.verifyCommands, value => {
     if (
       !Array.isArray(value) ||
@@ -112,7 +124,7 @@ export function readInput(args: unknown[]): CodeAgentInput {
     if (typeof value !== 'string' || !isAgentBranch(value) || !BRANCH_RE.test(value)) {
       throw new Error('targetBranch must be a code-agent/* branch');
     }
-    if (subagentType !== 'coder') throw new Error('targetBranch is only valid for coder runs');
+    if (role !== 'coder') throw new Error('targetBranch is only valid for coder runs');
     return value;
   });
   if (targetBranch && isAgentBranch(String(body.baseBranch))) {
@@ -156,12 +168,12 @@ export function readInput(args: unknown[]): CodeAgentInput {
   const spec = truncateHeadTail(body.spec as string, MAX_SPEC_CHARS);
 
   return {
-    ...(body as unknown as CodeAgentInput),
-    subagentType,
+    role,
+    workspaceKey: body.workspaceKey as string,
+    repo: body.repo as string,
+    baseBranch: body.baseBranch as string,
     spec,
-    aiChat,
-    aiChatGrant,
-    ...(aiChatTicket ? { aiChatTicket } : {}),
+    ...(delegation && Object.keys(delegation).length > 0 ? { delegation } : {}),
     ...(verifyCommands ? { verifyCommands } : {}),
     ...(verifyCwd ? { verifyCwd } : {}),
     ...(maxVerifyAttempts !== undefined ? { maxVerifyAttempts } : {}),

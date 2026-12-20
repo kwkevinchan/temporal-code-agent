@@ -43,6 +43,14 @@
       "types": "./dist/orchestrator/activities.d.ts",
       "default": "./dist/orchestrator/activities.js"
     },
+    "./tokenExchange": {
+      "types": "./dist/orchestrator/mcp/tokenExchange.d.ts",
+      "default": "./dist/orchestrator/mcp/tokenExchange.js"
+    },
+    "./ticket": {
+      "types": "./dist/orchestrator/mcp/ticket.d.ts",
+      "default": "./dist/orchestrator/mcp/ticket.js"
+    },
     "./main": {
       "types": "./dist/main.d.ts",
       "default": "./dist/main.js"
@@ -58,6 +66,8 @@
       "workflows": ["dist/workflows.d.ts"],
       "grant": ["dist/orchestrator/grant.d.ts"],
       "activities": ["dist/orchestrator/activities.d.ts"],
+      "tokenExchange": ["dist/orchestrator/mcp/tokenExchange.d.ts"],
+      "ticket": ["dist/orchestrator/mcp/ticket.d.ts"],
       "main": ["dist/main.d.ts"]
     }
   },

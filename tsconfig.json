@@ -3,6 +3,7 @@
   "references": [
     { "path": "./packages/core" },
     { "path": "./packages/sandbox-sts" },
-    { "path": "./packages/grant-backstage" }
+    { "path": "./packages/grant-backstage" },
+    { "path": "./packages/auth-keycloak" }
   ]
 }

@@ -31,6 +31,20 @@ async function main() {
           now,
         });
       },
+      loadTokenExchangeAdapter: async env => {
+        let createKeycloakTokenExchangeFromEnv;
+        try {
+          ({ createKeycloakTokenExchangeFromEnv } = require('@temporal-code-agent/auth-keycloak'));
+        } catch (error) {
+          if (error?.code === 'MODULE_NOT_FOUND' || error?.code === 'ERR_MODULE_NOT_FOUND') {
+            throw new Error(
+              'TOKEN_EXCHANGE_ENABLED=true, but "@temporal-code-agent/auth-keycloak" is not installed.',
+            );
+          }
+          throw error;
+        }
+        return createKeycloakTokenExchangeFromEnv(env);
+      },
     });
   } else if (role === 'sandbox') {
     const { startSandboxWorker } = require('@temporal-code-agent/sandbox-sts/main');

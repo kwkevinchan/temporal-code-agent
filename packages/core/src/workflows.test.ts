@@ -45,24 +45,27 @@ function createTestRuntime(
     clock?: { now: number };
   } = {},
 ): WaitRuntime & TestWaitHandle {
-  const handlers = new Map<string, (...args: unknown[]) => unknown>();
+  const handlers = new Map<
+    string,
+    { handler: (...args: unknown[]) => unknown; validator?: (...args: unknown[]) => void }
+  >();
   const upserts: SearchAttributes[] = [];
   const logs: string[] = [];
   const actions = [...(options.actions ?? [{ type: 'timeout' }])];
+  const callUpdate = (name: string, payload: unknown) => {
+    const entry = handlers.get(name);
+    if (!entry) return;
+    entry.validator?.(payload);
+    entry.handler(payload);
+  };
   const handle: TestWaitHandle = {
     upserts,
     logs,
-    pending: () => handlers.get('pendingQuestion')?.() as PendingQuestion | undefined,
-    pendingReauth: () => handlers.get('pendingReauth')?.() as PendingReauth | undefined,
-    fireAnswer: payload => {
-      handlers.get('humanAnswer')?.(payload);
-    },
-    fireStop: payload => {
-      handlers.get('stopRun')?.(payload);
-    },
-    fireReauth: payload => {
-      handlers.get('reauth')?.(payload);
-    },
+    pending: () => handlers.get('pendingQuestion')?.handler() as PendingQuestion | undefined,
+    pendingReauth: () => handlers.get('pendingReauth')?.handler() as PendingReauth | undefined,
+    fireAnswer: payload => callUpdate('humanAnswer', payload),
+    fireStop: payload => callUpdate('stopRun', payload),
+    fireReauth: payload => callUpdate('reauth', payload),
   };
 
   function apply(action: WaitAction): boolean {
@@ -103,8 +106,8 @@ function createTestRuntime(
     upsertSearchAttributes: attrs => {
       upserts.push(attrs);
     },
-    setHandler: (def, handler) => {
-      handlers.set(def.name, handler);
+    setHandler: (def, handler, opts) => {
+      handlers.set(def.name, { handler, validator: opts?.validator });
     },
     condition: async fn => {
       const action = actions.shift() ?? { type: 'timeout' as const };
@@ -133,7 +136,7 @@ const round2PatchRef: PatchRef = {
 };
 
 const baseCoderInput = {
-  subagentType: 'coder',
+  role: 'coder',
   workspaceKey: 'billing',
   repo: 'owner/repo',
   baseBranch: 'main',
@@ -351,13 +354,16 @@ test('researcher workflow runs through FakeSandboxProvider with extended TTL and
   const result = await runCodeAgentWorkflow(
     [
       {
-        subagentType: 'researcher',
+        role: 'researcher',
         workspaceKey: 'billing',
         repo: 'owner/repo',
         baseBranch: 'main',
         spec: 'Where is foo implemented?',
-        aiChatGrant: 'grant-token',
-        aiChat: { requestedBy: 'user:default/alice', approvedBy: 'user:default/bob' },
+        delegation: {
+          grant: 'grant-token',
+          requestedBy: 'user:default/alice',
+          approvedBy: 'user:default/bob',
+        },
       },
     ],
     deps,
@@ -429,7 +435,7 @@ test('coder workflow passes patchRef to pushAndOpenPR and keeps conclusion/links
   const result = await runCodeAgentWorkflow(
     [
       {
-        subagentType: 'coder',
+        role: 'coder',
         workspaceKey: 'billing',
         repo: 'owner/repo',
         baseBranch: 'main',
@@ -701,7 +707,7 @@ test('sandbox failure revokes the run key even if kill throws in finally', async
   };
 
   await assert.rejects(
-    runCodeAgentWorkflow([{ ...baseCoderInput, subagentType: 'researcher' }], deps),
+    runCodeAgentWorkflow([{ ...baseCoderInput, role: 'researcher' }], deps),
     /kill activity failed/,
   );
 
@@ -720,7 +726,7 @@ test('non-unavailable agent errors do not retry and still revoke key before kill
 
   await assert.rejects(
     runCodeAgentWorkflow(
-      [{ subagentType: 'researcher', workspaceKey: 'billing', repo: 'owner/repo', baseBranch: 'main', spec: 'q' }],
+      [{ role: 'researcher', workspaceKey: 'billing', repo: 'owner/repo', baseBranch: 'main', spec: 'q' }],
       deps,
     ),
     /opencode exited 1/,
@@ -803,13 +809,16 @@ test('issueRunKey receives the verified grant identity and threads mcpUrl into e
   await runCodeAgentWorkflow(
     [
       {
-        subagentType: 'researcher',
+        role: 'researcher',
         workspaceKey: 'billing',
         repo: 'owner/repo',
         baseBranch: 'main',
         spec: 'Where is foo?',
-        aiChatGrant: 'grant-token',
-        aiChat: { requestedBy: 'user:default/alice', approvedBy: 'user:default/bob' },
+        delegation: {
+          grant: 'grant-token',
+          requestedBy: 'user:default/alice',
+          approvedBy: 'user:default/bob',
+        },
       },
     ],
     deps,
@@ -819,7 +828,7 @@ test('issueRunKey receives the verified grant identity and threads mcpUrl into e
   assert.equal(sandbox.executed[0].input.runKey, 'rk-test');
 });
 
-test('unverified run never passes aiChat.requestedBy as the initiator and omits mcpUrl when the key has none', async () => {
+test('unverified run never passes delegation.requestedBy as the initiator and omits mcpUrl when the key has none', async () => {
   const sandbox = new FakeSandboxProvider({
     execResult: { summary: 'no gateway', artifacts: [] },
   });
@@ -827,12 +836,12 @@ test('unverified run never passes aiChat.requestedBy as the initiator and omits 
   await runCodeAgentWorkflow(
     [
       {
-        subagentType: 'researcher',
+        role: 'researcher',
         workspaceKey: 'billing',
         repo: 'owner/repo',
         baseBranch: 'main',
         spec: 'q',
-        aiChat: { requestedBy: 'user:default/carol', approvedBy: 'user:default/carol' },
+        delegation: { requestedBy: 'user:default/carol', approvedBy: 'user:default/carol' },
       },
     ],
     deps,
@@ -841,13 +850,13 @@ test('unverified run never passes aiChat.requestedBy as the initiator and omits 
   assert.equal(sandbox.executed[0].input.mcpUrl, undefined);
 });
 
-test('unverified run with no aiChat passes a null requestedBy', async () => {
+test('unverified run with no delegation passes a null requestedBy', async () => {
   const sandbox = new FakeSandboxProvider({
     execResult: { summary: 'anon', artifacts: [] },
   });
   const { deps, calls } = makeDeps(sandbox, { verifyGrantResult: { verified: false } });
   await runCodeAgentWorkflow(
-    [{ subagentType: 'researcher', workspaceKey: 'billing', repo: 'owner/repo', baseBranch: 'main', spec: 'q' }],
+    [{ role: 'researcher', workspaceKey: 'billing', repo: 'owner/repo', baseBranch: 'main', spec: 'q' }],
     deps,
   );
   assert.deepEqual(calls.issued[0].mcp, { verified: false, requestedBy: null });
@@ -1121,19 +1130,18 @@ test('humanAnswer outside the wait is ignored; duplicate answers keep the first'
           type: 'inspect',
           onWait: api => {
             api.fireAnswer({ answer: 'first' });
-            api.fireAnswer({ answer: 'second' });
+            assert.throws(() => api.fireAnswer({ answer: 'second' }), /already answered/);
           },
           then: { type: 'timeout' },
         },
       ],
     },
     onVerifyGrant: api => {
-      api.fireAnswer({ answer: 'too early' });
+      assert.throws(() => api.fireAnswer({ answer: 'too early' }), /not waiting/);
     },
   });
   const result = await runCodeAgentWorkflow([baseCoderInput], deps);
-  assert.ok(runtime.logs.some(line => /humanAnswer ignored: not waiting/.test(line)));
-  assert.ok(runtime.logs.some(line => /already answered/.test(line)));
+  void runtime;
   assert.match(result.summary, /done/);
   assert.equal(sandbox.executed[1].input.spec.includes('first'), true);
   assert.equal(sandbox.executed[1].input.spec.includes('second'), false);
@@ -1182,18 +1190,18 @@ test('sandbox unavailable after a wait fails with SandboxLostDuringWait', async 
   assert.equal(calls.pushed.length, 0);
 });
 
-test('malformed signals are ignored', async () => {
+test('malformed updates are rejected by validators without advancing the wait', async () => {
   const sandbox = new FakeSandboxProvider({
     execResult: { summary: 'stuck', artifacts: [], question: 'which?' },
   });
-  const { deps, runtime } = makeDeps(sandbox, {
+  const { deps } = makeDeps(sandbox, {
     wait: {
       actions: [
         {
           type: 'inspect',
           onWait: api => {
-            api.fireAnswer({ nope: true });
-            api.fireStop('bad');
+            assert.throws(() => api.fireAnswer({ nope: true }), /malformed/);
+            assert.throws(() => api.fireStop('bad'), /malformed/);
           },
           then: { type: 'timeout' },
         },
@@ -1202,7 +1210,6 @@ test('malformed signals are ignored', async () => {
   });
   const result = await runCodeAgentWorkflow([baseCoderInput], deps);
   assert.equal(result.reason, 'human_answer_timeout');
-  assert.ok(runtime.logs.some(line => /malformed/.test(line)));
 });
 
 test('readInput rejects invalid approvers used by the wait tests', () => {
@@ -1353,7 +1360,7 @@ test('leaving the wait clears ApprovalGroups when approvers were set', async () 
 });
 
 const researcherInput = {
-  subagentType: 'researcher',
+  role: 'researcher',
   workspaceKey: 'billing',
   repo: 'owner/repo',
   baseBranch: 'main',
@@ -1415,7 +1422,7 @@ test('ticket ciphertext is passed to acceptTicket and a rejected ticket does not
   });
   const cipher = 'header..iv.cipher.tag';
   const { deps, calls, events } = makeDeps(sandbox, { wait: { tokenExchange: true } });
-  const result = await runCodeAgentWorkflow([{ ...researcherInput, aiChatTicket: cipher }], deps);
+  const result = await runCodeAgentWorkflow([{ ...researcherInput, delegation: { ticket: cipher } }], deps);
   assert.equal(result.summary, 'still automatic');
   assert.equal(calls.tickets.length, 1);
   assert.equal(calls.tickets[0].ticket, cipher);
@@ -1431,7 +1438,7 @@ test('an unpatched history ignores a ticket and does not call acceptTicket', asy
   const { deps, calls, events } = makeDeps(sandbox, {
     wait: { patched: false, tokenExchange: true },
   });
-  await runCodeAgentWorkflow([{ ...researcherInput, aiChatTicket: 'cipher' }], deps);
+  await runCodeAgentWorkflow([{ ...researcherInput, delegation: { ticket: 'cipher' } }], deps);
   assert.equal(calls.tickets.length, 0);
   assert.deepEqual(events, ['verifyGrant', 'issueRunKey', 'create', 'exec', 'revokeRunKey', 'kill']);
 });
@@ -1447,7 +1454,7 @@ test('reauth signal with a valid ticket starts another round and keeps the sandb
     wait: { tokenExchange: true, actions: [{ type: 'reauth', ticket: 'cipher-renewed' }] },
   });
   installAcceptedTicket(deps, events, calls, [idle, pendingReauth, idle, idle], () => true);
-  const result = await runCodeAgentWorkflow([{ ...researcherInput, aiChatTicket: 'cipher-start' }], deps);
+  const result = await runCodeAgentWorkflow([{ ...researcherInput, delegation: { ticket: 'cipher-start' } }], deps);
   assert.match(result.summary, /second:true/);
   assert.equal(sandbox.executed.length, 2);
   assert.match(sandbox.executed[1].input.spec, /## Authorization renewed/);
@@ -1491,7 +1498,7 @@ test('an invalid reauth ticket is ignored and a later valid ticket resumes', asy
     [idle, pendingReauth, pendingReauth, idle, idle],
     ticket => ticket === 'good-cipher',
   );
-  await runCodeAgentWorkflow([{ ...researcherInput, aiChatTicket: 'cipher-start' }], deps);
+  await runCodeAgentWorkflow([{ ...researcherInput, delegation: { ticket: 'cipher-start' } }], deps);
   assert.deepEqual(seen, pendingReauth.pending);
   assert.deepEqual(calls.reauthTickets, ['bad-cipher', 'good-cipher']);
   assert.equal(sandbox.executed.length, 2);
@@ -1510,14 +1517,14 @@ test('a malformed reauth signal does not resume, and timeout continues without a
       actions: [
         {
           type: 'inspect',
-          onWait: api => api.fireReauth({ ticket: '  ' }),
+          onWait: api => assert.throws(() => api.fireReauth({ ticket: '  ' }), /malformed/),
           then: { type: 'timeout' },
         },
       ],
     },
   });
   installAcceptedTicket(deps, events, calls, [idle, pendingReauth], () => true);
-  const result = await runCodeAgentWorkflow([{ ...researcherInput, aiChatTicket: 'cipher-start' }], deps);
+  const result = await runCodeAgentWorkflow([{ ...researcherInput, delegation: { ticket: 'cipher-start' } }], deps);
   assert.equal(result.summary, 'kept going');
   assert.equal(sandbox.executed.length, 1);
   assert.equal(calls.reauthTickets.length, 0);
@@ -1540,7 +1547,7 @@ test('stopRun ends the re-login wait without clearing the ticket and without kil
     wait: { tokenExchange: true, actions: [{ type: 'stop', stoppedBy: 'user:erin', reason: 'enough' }] },
   });
   installAcceptedTicket(deps, events, calls, [idle, pendingReauth], () => true);
-  const result = await runCodeAgentWorkflow([{ ...researcherInput, aiChatTicket: 'cipher-start' }], deps);
+  const result = await runCodeAgentWorkflow([{ ...researcherInput, delegation: { ticket: 'cipher-start' } }], deps);
   assert.equal(result.reason, 'stopped');
   assert.match(result.summary, /user:erin/);
   assert.equal(events.includes('clearReauth'), false);
@@ -1575,7 +1582,7 @@ test('waiting refreshes the ticket on each tick, then a failed refresh is picked
     [idle, idle, pendingReauth, idle, idle],
     () => true,
   );
-  const result = await runCodeAgentWorkflow([{ ...baseCoderInput, aiChatTicket: 'cipher-start' }], deps);
+  const result = await runCodeAgentWorkflow([{ ...baseCoderInput, delegation: { ticket: 'cipher-start' } }], deps);
   assert.equal(calls.refreshes.length, 2);
   assert.ok(result.summary.includes('done'));
   assert.match(sandbox.executed[1].input.spec, /Human answer/);
@@ -1853,7 +1860,7 @@ test('re-login is waited before write approval, then the researcher runs another
     writeApprovals: [{ pending: [publishRequest] }],
   });
   installAcceptedTicket(deps, [], calls, [idle, pendingReauth, idle, idle], () => true);
-  const result = await runCodeAgentWorkflow([{ ...researcherInput, aiChatTicket: 'cipher-start' }], deps);
+  const result = await runCodeAgentWorkflow([{ ...researcherInput, delegation: { ticket: 'cipher-start' } }], deps);
   assert.equal(result.summary, 'second');
   assert.equal(sandbox.executed.length, 2);
   assert.match(sandbox.executed[1].input.spec, /Authorization renewed/);
@@ -2173,7 +2180,7 @@ test('proposeRepoMemory is not scheduled for researcher runs', async () => {
   await runCodeAgentWorkflow(
     [
       {
-        subagentType: 'researcher',
+        role: 'researcher',
         workspaceKey: 'billing',
         repo: 'owner/repo',
         baseBranch: 'main',
@@ -2289,4 +2296,26 @@ test('proposeRepoMemory is not scheduled when the coder wrote no candidate learn
   assert.equal(calls.pushed.length, 1);
   assert.equal(calls.proposeMemory.length, 0);
   assert.equal(events.includes('proposeRepoMemory'), false);
+});
+
+test('child workflow cancellation revokes the run key, kills the sandbox, and clears approval search attributes', async () => {
+  const sandbox = new FakeSandboxProvider({
+    execResult: { summary: 'stuck', artifacts: [], question: 'need input' },
+  });
+  const cancelledErr = new Error('CancelledFailure: child workflow cancelled by parent');
+  const { deps, events, runtime } = makeDeps(sandbox);
+  deps.runtime = {
+    ...runtime,
+    condition: async () => {
+      throw cancelledErr;
+    },
+  };
+  await assert.rejects(
+    runCodeAgentWorkflow([{ ...baseCoderInput, approvers: ['group:platform'] }], deps),
+    err => err === cancelledErr,
+  );
+  assert.equal(sandbox.killed.length, 1, 'sandbox handle must be killed on cancellation');
+  assert.ok(events.includes('revokeRunKey'), 'run key must be revoked on cancellation');
+  const lastUpsert = runtime.upserts[runtime.upserts.length - 1];
+  assert.deepEqual(lastUpsert, { ApprovalPending: [false], ApprovalGroups: [] });
 });

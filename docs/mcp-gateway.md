@@ -150,7 +150,7 @@ Which upstreams a run may call is determined by orchestrator configuration (not 
 
 1. **Grant verification (`default`, `byAction`, `unverified`)**:
    - **Verified grant**: the run's initiator is `grant.requestedBy`. The run receives `access.byAction[<grant action>]` when configured (the Backstage grant verifier accepts action `temporal:start-workflow`), or `access.default` otherwise (an array of upstream names or `"all"`).
-   - **Unverified run** (`ALLOW_UNVERIFIED_RUNS=true`, such as CI revise triggers): there is no trusted initiator (`input.aiChat.requestedBy` is caller-supplied and ignored). The run receives `access.unverified` (default `[]`). `access.unverified` may only reference `none` or `static` upstreams; naming a `token-exchange` upstream there fails startup.
+   - **Unverified run** (`ALLOW_UNVERIFIED_RUNS=true`, such as CI revise triggers): there is no trusted initiator (`input.delegation.requestedBy` is caller-supplied and ignored). The run receives `access.unverified` (default `[]`). `access.unverified` may only reference `none` or `static` upstreams; naming a `token-exchange` upstream there fails startup.
    - If `access` is omitted entirely, verified runs receive `"all"` and unverified runs receive `[]`. Referencing an unknown upstream name fails startup.
 2. **Run trigger (`user`, `model`, or `automatic`)**:
    - `user` and `model` come exclusively from a validated encrypted user ticket's protected JWE header; any run without an accepted ticket has trigger `automatic`.

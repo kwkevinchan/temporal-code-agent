@@ -27,15 +27,113 @@ spec:
   lifecycle: experimental
   # Optional coder fields: targetBranch (code-agent/*), maxRevisions (default 3, max 10)
   exampleInput:
-    subagentType: coder
+    role: coder
     workspaceKey: demo
     repo: owner/name
     baseBranch: main
     spec: Add a one-line usage note to README.md
+  contract:
+    version: '1.0.0'
+    operations:
+      - name: execute
+        description: Run a coding or research task inside an isolated sandbox workspace and optionally open or revise a pull/merge request.
+        inputSchema:
+          type: object
+          required: [role, workspaceKey, repo, baseBranch, spec]
+          additionalProperties: false
+          properties:
+            role:
+              type: string
+              enum: [researcher, coder]
+              description: 'Execution role: read-only researcher or write-capable coder.'
+            workspaceKey:
+              type: string
+              minLength: 1
+              maxLength: 63
+              pattern: '^[a-z0-9][a-z0-9-]{0,62}$'
+            repo:
+              type: string
+              minLength: 1
+            baseBranch:
+              type: string
+              minLength: 1
+            spec:
+              type: string
+              minLength: 1
+            delegation:
+              type: object
+              additionalProperties: false
+              properties:
+                requestedBy:
+                  type: string
+                  minLength: 1
+                approvedBy:
+                  type: string
+                  minLength: 1
+                grant:
+                  type: string
+                  minLength: 1
+                ticket:
+                  type: string
+                  minLength: 1
+            verifyCommands:
+              type: array
+              minItems: 1
+              items:
+                type: string
+                minLength: 1
+            verifyCwd:
+              type: string
+              minLength: 1
+            maxVerifyAttempts:
+              type: integer
+              minimum: 1
+              maximum: 10
+            targetBranch:
+              type: string
+              pattern: '^code-agent/'
+            maxRevisions:
+              type: integer
+              minimum: 1
+              maximum: 10
+            approvers:
+              type: array
+              minItems: 1
+              maxItems: 20
+              items:
+                type: string
+                pattern: '^(group|user):.+$'
+            humanAnswerTimeoutHours:
+              type: number
+              exclusiveMinimum: 0
+              exclusiveMaximum: 24
+        outputSchema:
+          type: object
+          required: [summary, artifacts, usedTokens]
+          additionalProperties: false
+          properties:
+            summary:
+              type: string
+            artifacts:
+              type: array
+              items:
+                type: object
+                required: [name]
+                additionalProperties: false
+                properties:
+                  name:
+                    type: string
+                  description:
+                    type: string
+            usedTokens:
+              type: integer
+              minimum: 0
+            reason:
+              type: string
   messages:
-    signals:
+    updates:
       - name: humanAnswer
-        description: Reply while the run is waiting. The answer is appended to the spec.
+        description: Reply while the run is waiting (validated Temporal Update). The answer is appended to the spec.
         inputSchema:
           type: object
           required: [answer]
@@ -50,14 +148,14 @@ spec:
               title: Answered by
         userField: answeredBy
       - name: stopRun
-        description: Stop the run without pushing.
+        description: Stop the run without pushing (validated Temporal Update).
         inputSchema:
           type: object
           properties:
             reason:
               type: string
               title: Reason
-              # A whitespace-only reason is rejected by the workflow as malformed.
+              # A whitespace-only reason is rejected by the workflow validator.
               pattern: '\S'
             stoppedBy:
               type: string
@@ -67,15 +165,15 @@ spec:
     searchAttribute: ApprovalPending
     summaryQuery: pendingQuestion
     approve:
-      kind: signal
+      kind: update
       name: humanAnswer
       label: Send reply
     reject:
-      kind: signal
+      kind: update
       name: stopRun
       label: Stop
   # Backstage configuration for this entity:
   # - temporal.searchAttributes.approvers: ApprovalGroups, so "Awaiting my approval"
   #   can filter on the ApprovalGroups search attribute.
-  # - temporal.control.allowedSignals must include humanAnswer and stopRun when
+  # - temporal.control.allowedUpdates must include humanAnswer and stopRun when
   #   that list is set.

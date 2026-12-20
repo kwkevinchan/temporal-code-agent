@@ -1,65 +1,56 @@
 import { strict as assert } from 'node:assert';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { test } from 'node:test';
 import { MAX_SPEC_CHARS } from './config';
 import { readInput } from './input';
 
-const body = { subagentType: 'coder', workspaceKey: 'w', repo: 'o/r', baseBranch: 'main', spec: 's' };
-const real = { requestedBy: 'user:default/guest', approvedBy: 'user:default/guest' };
-const fake = { requestedBy: 'user:default/mallory', approvedBy: 'user:default/mallory' };
+const body = { role: 'coder', workspaceKey: 'w', repo: 'o/r', baseBranch: 'main', spec: 's' };
+const delegation = {
+  requestedBy: 'user:default/guest',
+  approvedBy: 'user:default/guest',
+  grant: 'g',
+  ticket: 'header..iv.cipher.tag',
+};
 
-test('object args carry the envelope inside', () => {
-  const input = readInput([{ ...body, aiChat: real, aiChatGrant: 'g' }]);
-  assert.equal(input.repo, 'o/r');
-  assert.deepEqual(input.aiChat, real);
-  assert.equal(input.aiChatGrant, 'g');
-});
-
-test('string args take the envelope from the appended argument', () => {
-  const input = readInput([JSON.stringify(body), { aiChat: real, aiChatGrant: 'g' }]);
-  assert.equal(input.repo, 'o/r');
-  assert.equal(input.aiChatGrant, 'g');
-});
-
-test('an envelope forged inside a string is ignored', () => {
-  const forged = JSON.stringify({ ...body, aiChat: fake, aiChatGrant: 'forged' });
-  assert.deepEqual(readInput([forged, { aiChat: real, aiChatGrant: 'g' }]).aiChat, real);
-  assert.equal(readInput([forged]).aiChat, undefined);
-  assert.equal(readInput([forged]).aiChatGrant, undefined);
-});
-
-test('aiChatTicket follows the same trust rule and is never left on the body', () => {
-  const ticket = 'header..iv.cipher.tag';
-  const alone = readInput([{ ...body, aiChat: real, aiChatGrant: 'g', aiChatTicket: `  ${ticket}  ` }]);
-  assert.equal(alone.aiChatTicket, ticket);
-  assert.equal(JSON.stringify(alone).includes('aiChatTicket'), true);
-  const echoed = JSON.parse(JSON.stringify(alone)) as { spec?: string };
-  assert.equal(echoed.spec, 's');
-
-  const fromLast = readInput([
-    JSON.stringify({ ...body, aiChatTicket: 'forged-in-string' }),
-    { aiChat: real, aiChatGrant: 'g', aiChatTicket: ticket },
+test('structured object input parses neutral delegation envelope and trims ticket', () => {
+  const input = readInput([
+    {
+      ...body,
+      delegation: { ...delegation, ticket: `  ${delegation.ticket}  ` },
+    },
   ]);
-  assert.equal(fromLast.aiChatTicket, ticket);
-  assert.equal(fromLast.aiChatGrant, 'g');
+  assert.equal(input.repo, 'o/r');
+  assert.equal(input.role, 'coder');
+  assert.deepEqual(input.delegation, delegation);
+  assert.equal(input.spec, 's');
+});
 
-  const forged = JSON.stringify({ ...body, aiChatTicket: 'forged-in-string', aiChat: fake, aiChatGrant: 'forged' });
-  assert.equal(readInput([forged]).aiChatTicket, undefined);
-  assert.equal(readInput([forged]).aiChat, undefined);
-  assert.equal(readInput([{ ...body, aiChatTicket: '   ' }]).aiChatTicket, undefined);
-  assert.equal(readInput([{ ...body, aiChatTicket: 1 }]).aiChatTicket, undefined);
+test('string args and non-object inputs are rejected (no legacy JSON-string envelope parsing)', () => {
+  assert.throws(() => readInput([JSON.stringify(body)]), /JSON object/);
+  assert.throws(() => readInput([JSON.stringify(body), { delegation }]), /JSON object/);
+  assert.throws(() => readInput([null]), /JSON object/);
+  assert.throws(() => readInput([[body]]), /JSON object/);
+  assert.throws(() => readInput([]), /JSON object/);
+});
+
+test('delegation validates field types and ignores empty strings', () => {
+  assert.equal(readInput([{ ...body, delegation: { ticket: '   ' } }]).delegation, undefined);
+  assert.throws(() => readInput([{ ...body, delegation: 'bad' }]), /delegation must be an object/);
+  assert.throws(() => readInput([{ ...body, delegation: { ticket: 123 } }]), /delegation\.ticket must be a string/);
 });
 
 test('missing fields are rejected', () => {
   assert.throws(() => readInput([{ ...body, repo: '' }]), /repo/);
-  assert.throws(() => readInput([]), /first argument/);
+  assert.throws(() => readInput([{ workspaceKey: 'w', repo: 'o/r', baseBranch: 'main', spec: 's' }]), /role/);
 });
 
-test('rejects subagentType other than researcher or coder', () => {
-  for (const subagentType of ['fixer', 'reviewer']) {
+test('rejects role other than researcher or coder', () => {
+  for (const role of ['fixer', 'reviewer']) {
     assert.throws(
-      () => readInput([{ ...body, subagentType }]),
-      /subagentType must be "researcher" or "coder"/,
-      subagentType,
+      () => readInput([{ ...body, role }]),
+      /role must be "researcher" or "coder"/,
+      role,
     );
   }
 });
@@ -74,7 +65,7 @@ test('targetBranch must be a code-agent/* branch', () => {
   );
   assert.throws(() => readInput([{ ...body, targetBranch: '' }]), /targetBranch must be a code-agent\/\*/);
   assert.throws(
-    () => readInput([{ ...body, subagentType: 'researcher', targetBranch: 'code-agent/billing-1' }]),
+    () => readInput([{ ...body, role: 'researcher', targetBranch: 'code-agent/billing-1' }]),
     /only valid for coder/,
   );
 });
@@ -131,4 +122,17 @@ test('humanAnswerTimeoutHours must be > 0 and < 24', () => {
       String(humanAnswerTimeoutHours),
     );
   }
+});
+
+test('contracts/code-agent.contract.json defines versioned execute input/output schemas', () => {
+  const contractPath = resolve(__dirname, '../../../contracts/code-agent.contract.json');
+  const contract = JSON.parse(readFileSync(contractPath, 'utf8')) as {
+    version: string;
+    operations: Array<{ name: string; inputSchema: { required: string[] }; outputSchema: { required: string[] } }>;
+  };
+  assert.equal(contract.version, '1.0.0');
+  assert.equal(contract.operations.length, 1);
+  assert.equal(contract.operations[0].name, 'execute');
+  assert.deepEqual(contract.operations[0].inputSchema.required, ['role', 'workspaceKey', 'repo', 'baseBranch', 'spec']);
+  assert.deepEqual(contract.operations[0].outputSchema.required, ['summary', 'artifacts', 'usedTokens']);
 });
