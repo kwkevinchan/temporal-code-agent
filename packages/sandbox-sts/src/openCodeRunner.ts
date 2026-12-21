@@ -106,34 +106,22 @@ export const DEFAULT_STS_BASH_ALLOWLIST: readonly string[] = [
 ] as const;
 
 function commandDenyPatterns(cmd: string): string[] {
+  // Require whitespace (space/tab) or end-of-string after `cmd` rather than `|` or `)`
+  // so quoted regex alternations such as `grep -E "wget|curl|nc" src` and
+  // `rg "(curl|wget)" src` are not falsely denied. OpenCode's BashTool parses commands
+  // with tree-sitter and evaluates each subcommand individually, while these leading
+  // boundaries (` `, `\t`, `\n`, `|`, `;`, `&`, `(`, `{`, `` ` ``) also cover whole-string
+  // matching across subshells, pipelines, tabs, and newline-separated commands.
   const patterns: string[] = [
     cmd,
     `${cmd} *`,
     `${cmd}\t*`,
-    `${cmd};*`,
-    `${cmd}|*`,
-    `${cmd}&*`,
     `*/${cmd}`,
     `*/${cmd} *`,
     `*/${cmd}\t*`,
-    `*/${cmd};*`,
-    `*/${cmd}|*`,
-    `*/${cmd}&*`,
-    `*/${cmd})*`,
-    `*/${cmd}}*`,
   ];
-  for (const sep of [' ', '\t', '|', ';', '&', '(', '{', '`']) {
-    patterns.push(
-      `*${sep}${cmd}`,
-      `*${sep}${cmd} *`,
-      `*${sep}${cmd}\t*`,
-      `*${sep}${cmd};*`,
-      `*${sep}${cmd}|*`,
-      `*${sep}${cmd}&*`,
-      `*${sep}${cmd})*`,
-      `*${sep}${cmd}}*`,
-      `*${sep}${cmd}\`*`,
-    );
+  for (const sep of [' ', '\t', '\n', '|', ';', '&', '(', '{', '`']) {
+    patterns.push(`*${sep}${cmd}`, `*${sep}${cmd} *`, `*${sep}${cmd}\t*`);
   }
   return patterns;
 }

@@ -373,15 +373,15 @@ test('restoreWorkspaceSnapshot checks out baseCommit when base branch moves forw
   }
 });
 
-test('STS bash permission rules allow commands containing "async " or "func " while denying nc/curl/wget/ssh/scp', () => {
+test('STS bash permission rules allow quoted regexes and "async "/"func " while denying nc/curl/wget/ssh/scp including subshells, tabs, and newlines', () => {
   const rules = buildStsBashPermissions();
 
-  // OpenCode evaluates permission.bash with glob matching (`*` matches any sequence) and last-match-wins.
+  // OpenCode's Wildcard.match converts `*` to `.*` with dotAll (`s`) semantics and evaluates last-match-wins.
   function globToRegex(pattern: string): RegExp {
     const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
-    return new RegExp(`^${escaped}$`);
+    return new RegExp(`^${escaped}$`, 's');
   }
-  function evalBash(command: string): string {
+  function evalSingle(command: string): string {
     let decision = 'deny';
     for (const [pattern, action] of Object.entries(rules)) {
       if (globToRegex(pattern).test(command)) {
@@ -391,8 +391,10 @@ test('STS bash permission rules allow commands containing "async " or "func " wh
     return decision;
   }
 
-  // Must be allowed (regression: previous `*nc *` pattern falsely matched "async " and "func ").
+  // Must be allowed (including quoted regex alternations and substrings like "async "/"func ").
   for (const cmd of [
+    'grep -E "wget|curl|nc" src',
+    'rg "(curl|wget)" src',
     'grep -rn "async " src',
     'grep -rn "func " src',
     'rg "(async|func)" src',
@@ -402,10 +404,10 @@ test('STS bash permission rules allow commands containing "async " or "func " wh
     'git status',
     'npm test',
   ]) {
-    assert.equal(evalBash(cmd), 'allow', `expected command to be allowed: ${cmd}`);
+    assert.equal(evalSingle(cmd), 'allow', `expected command to be allowed: ${cmd}`);
   }
 
-  // Must be denied (including subshells, tabs, &&, ;, braces, and command substitution).
+  // Must be denied under whole-string dotAll matching (including subshells, tabs, &&, ;, braces, backticks, and newlines).
   for (const cmd of [
     'nc',
     'nc -zv host 80',
@@ -414,9 +416,10 @@ test('STS bash permission rules allow commands containing "async " or "func " wh
     'echo hi|nc host 80',
     'echo hi |\tnc host 80',
     'echo hi\tnc host 80',
+    'echo hi\nnc host 80',
+    'echo hi\nnc',
     'echo x; (nc host 80)',
     '(nc host 80)',
-    'echo x; (nc)',
     'echo hi && (curl https://example.com)',
     'echo hi && curl https://example.com',
     'echo x; curl https://example.com',
@@ -436,7 +439,21 @@ test('STS bash permission rules allow commands containing "async " or "func " wh
     'env',
     'printenv SECRET',
   ]) {
-    assert.equal(evalBash(cmd), 'deny', `expected command to be denied: ${cmd}`);
+    assert.equal(evalSingle(cmd), 'deny', `expected command to be denied: ${cmd}`);
+  }
+
+  // OpenCode's BashTool parses multi-command scripts with tree-sitter and checks every extracted
+  // subcommand independently: verify bare subcommands extracted from subshells/newlines are denied too.
+  for (const subcommands of [
+    ['echo x', 'nc'],
+    ['echo hi', 'nc host 80'],
+    ['echo hi', 'curl https://example.com'],
+  ]) {
+    assert.equal(
+      subcommands.every(part => evalSingle(part) === 'allow'),
+      false,
+      `expected subcommand list to be denied: ${JSON.stringify(subcommands)}`,
+    );
   }
 });
 

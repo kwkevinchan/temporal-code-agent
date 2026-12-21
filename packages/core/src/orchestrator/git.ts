@@ -254,13 +254,10 @@ async function applyPatch(
     } catch (threeWayError) {
       await execGit(work, ['reset', '--hard', 'HEAD'], cred).catch(() => {});
       await execGit(work, ['clean', '-fd'], cred).catch(() => {});
-      if (revise) {
-        throw ApplicationFailure.nonRetryable(
-          `patch does not apply on ${branch}: ${truncateHeadTail((threeWayError as Error).message, 800)}`,
-          'PatchApplyFailed',
-        );
-      }
-      throw threeWayError;
+      throw ApplicationFailure.nonRetryable(
+        `patch does not apply on ${branch}: ${truncateHeadTail((threeWayError as Error).message, 800)}`,
+        'PatchApplyFailed',
+      );
     }
   }
 }

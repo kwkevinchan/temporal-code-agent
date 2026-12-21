@@ -850,14 +850,15 @@ test('long 5-minute exec renews workspace lease via sandbox HTTP heartbeat endpo
   }
 });
 
-test('runCodeAgentWorkflow extends workspace lease once for 24h waits without periodic timers, restores short TTL on resume, and captures snapshots on all wait exits', async () => {
+test('runCodeAgentWorkflow renews wait leases on a coarse 10m interval with bounded 15m TTL, restores short TTL on answer and write-approval timeout, releases within 15m on force-terminate, and captures snapshots on all wait exits', async () => {
   type WaitScenario =
     | 'human-timeout'
     | 'human-answer'
     | 'human-stop'
     | 'human-cancel'
     | 'reauth-stop'
-    | 'write-approval-stop';
+    | 'write-approval-stop'
+    | 'write-approval-timeout';
 
   async function runScenario(scenario: WaitScenario) {
     let clock = 1_760_000_000_000;
@@ -897,13 +898,14 @@ test('runCodeAgentWorkflow extends workspace lease once for 24h waits without pe
 
     const handlers = new Map<string, (...args: unknown[]) => unknown>();
     let capturedWorkspaceId = '';
-    const heartbeatCalls: Array<{ leaseTtlMs?: number }> = [];
+    const heartbeatCalls: Array<{ leaseTtlMs?: number; expiresAt: number }> = [];
     let busyDuringWaitChecked = false;
     const issuedTokenCaps: number[] = [];
     let keyCounter = 0;
     let revokedCount = 0;
     let conditionCalls = 0;
     let execCount = 0;
+    const conditionTimeouts: number[] = [];
 
     const runtime: WaitRuntime = {
       patched: () => true,
@@ -913,28 +915,33 @@ test('runCodeAgentWorkflow extends workspace lease once for 24h waits without pe
       },
       now: () => clock,
       sleep: async () => {},
-      condition: async (isDone, timeoutMs = 23 * 3600_000) => {
+      condition: async (isDone, timeoutMs = 10 * 60_000) => {
         conditionCalls += 1;
+        conditionTimeouts.push(timeoutMs);
         if (scenario === 'human-cancel') {
           throw new CancelledFailure('workflow cancelled during human wait');
         }
+        clock += timeoutMs;
         if (scenario === 'human-timeout') {
-          // Single 23h condition wait (no 30s timer ticks!). Advance 12h mid-wait to verify lease is still busy.
-          clock += 12 * 3600_000;
-          await assert.rejects(
-            service.claimLease({
-              workspaceId: capturedWorkspaceId,
-              owner: 'user:default/alice',
-              holder: 'rival-during-wait',
-            }),
-            err => isWorkspaceError(err, 'workspace_busy'),
-          );
-          busyDuringWaitChecked = true;
-          clock += timeoutMs - 12 * 3600_000;
+          // 10-minute ticks across a 23h wait: check at 12h (tick 72) that lease is still busy.
+          if (conditionCalls === 72) {
+            await assert.rejects(
+              service.claimLease({
+                workspaceId: capturedWorkspaceId,
+                owner: 'user:default/alice',
+                holder: 'rival-during-wait',
+              }),
+              err => isWorkspaceError(err, 'workspace_busy'),
+            );
+            busyDuringWaitChecked = true;
+          }
+          return isDone();
+        }
+        if (scenario === 'write-approval-timeout') {
           return isDone();
         }
         if (scenario === 'human-answer') {
-          clock += 6 * 3600_000;
+          if (conditionCalls < 3) return isDone();
           await assert.rejects(
             service.claimLease({
               workspaceId: capturedWorkspaceId,
@@ -949,8 +956,7 @@ test('runCodeAgentWorkflow extends workspace lease once for 24h waits without pe
           answer({ answer: 'use port 8080', answeredBy: 'user:default/alice' });
           return isDone();
         }
-        // For stop scenarios, advance 1h then invoke stopRun update.
-        clock += 3600_000;
+        // For stop scenarios, invoke stopRun update on the first tick.
         const stop = handlers.get('stopRun');
         assert.ok(stop, 'stopRun handler must be registered');
         stop({ reason: 'user stopped while waiting', stoppedBy: 'user:default/alice' });
@@ -962,8 +968,8 @@ test('runCodeAgentWorkflow extends workspace lease once for 24h waits without pe
     const sandbox = new FakeSandboxProvider({
       execResult: async () => {
         execCount += 1;
-        if (scenario === 'human-answer' && execCount === 2) {
-          return { summary: 'answered and finished', artifacts: [], sessionId: `ses_${scenario}` };
+        if ((scenario === 'human-answer' || scenario === 'write-approval-timeout') && execCount === 2) {
+          return { summary: 'resumed and finished', artifacts: [], sessionId: `ses_${scenario}` };
         }
         return {
           summary: 'paused for input',
@@ -974,6 +980,7 @@ test('runCodeAgentWorkflow extends workspace lease once for 24h waits without pe
       },
     });
 
+    let writeApprovalPending = scenario === 'write-approval-stop' || scenario === 'write-approval-timeout';
     const invoke = () =>
       runCodeAgentWorkflow(
         [
@@ -986,7 +993,7 @@ test('runCodeAgentWorkflow extends workspace lease once for 24h waits without pe
               ...(scenario === 'reauth-stop' ? { ticket: 'jwe-ticket-1' } : {}),
             },
             workspace: { scratch: true },
-            humanAnswerTimeoutHours: 23,
+            humanAnswerTimeoutHours: scenario === 'write-approval-timeout' ? 1 : 23,
           },
         ],
         {
@@ -1014,7 +1021,7 @@ test('runCodeAgentWorkflow extends workspace lease once for 24h waits without pe
             acceptReauthTicket: async () => ({ accepted: false }),
             clearReauth: async () => {},
             pendingWriteApprovals: async () =>
-              scenario === 'write-approval-stop'
+              writeApprovalPending
                 ? {
                     pending: [
                       {
@@ -1028,7 +1035,10 @@ test('runCodeAgentWorkflow extends workspace lease once for 24h waits without pe
                     ],
                   }
                 : { pending: [] },
-            decideWriteApprovals: async () => ({ updated: 0 }),
+            decideWriteApprovals: async () => {
+              writeApprovalPending = false;
+              return { updated: 1 };
+            },
             clearAddedRepos: async () => {},
             createWorkspace: async args => {
               const res = await activities.createWorkspace!(args);
@@ -1038,8 +1048,12 @@ test('runCodeAgentWorkflow extends workspace lease once for 24h waits without pe
             claimWorkspaceLease: activities.claimWorkspaceLease,
             verifyWorkspaceLease: activities.verifyWorkspaceLease,
             heartbeatWorkspaceLease: async args => {
-              heartbeatCalls.push({ ...(args.leaseTtlMs !== undefined ? { leaseTtlMs: args.leaseTtlMs } : {}) });
-              return activities.heartbeatWorkspaceLease!(args);
+              const lease = await activities.heartbeatWorkspaceLease!(args);
+              heartbeatCalls.push({
+                ...(args.leaseTtlMs !== undefined ? { leaseTtlMs: args.leaseTtlMs } : {}),
+                expiresAt: lease.expiresAt,
+              });
+              return lease;
             },
             commitWorkspaceSnapshot: activities.commitWorkspaceSnapshot,
             releaseWorkspaceLease: activities.releaseWorkspaceLease,
@@ -1065,23 +1079,37 @@ test('runCodeAgentWorkflow extends workspace lease once for 24h waits without pe
         assert.equal(out.usedTokens, 250, `${scenario}: accumulated usedTokens must be preserved`);
       }
 
-      // Wait extended the lease ONCE with wait TTL (no periodic 30s timer loop).
-      const extendedCalls = heartbeatCalls.filter(c => (c.leaseTtlMs ?? 0) >= 23 * 3600_000);
-      assert.equal(extendedCalls.length, 1, `${scenario}: expected exactly one wait-extension heartbeat`);
+      // Wait heartbeats use bounded 15m TTL (never 12-24h) renewed on coarse 10m intervals.
+      const waitBeats = heartbeatCalls.filter(c => c.leaseTtlMs === 15 * 60_000);
+      assert.ok(waitBeats.length >= 1, `${scenario}: expected bounded 15m wait lease heartbeat`);
+      assert.equal(
+        heartbeatCalls.some(c => (c.leaseTtlMs ?? 0) > 15 * 60_000),
+        false,
+        `${scenario}: wait lease TTL must stay bounded at 15m`,
+      );
       if (scenario === 'human-timeout') {
-        assert.equal(conditionCalls, 1, '23h wait uses a single condition timer without periodic lease ticks');
+        assert.equal(conditionTimeouts[0], 10 * 60_000, 'coarse 10m wait renewal interval (not 30s)');
+        assert.equal(conditionCalls, 23 * 6, '23h wait uses 138 coarse 10m ticks');
         assert.equal(busyDuringWaitChecked, true, 'lease stayed active 12h into 23h wait');
       }
-      if (scenario === 'human-answer') {
-        assert.equal(busyDuringWaitChecked, true);
-        // After waking from answer, workflow restored normal short lease TTL (call without leaseTtlMs after extension).
-        const extIdx = heartbeatCalls.findIndex(c => (c.leaseTtlMs ?? 0) >= 23 * 3600_000);
-        assert.equal(heartbeatCalls[extIdx + 1]?.leaseTtlMs, undefined, 'resume restores normal short lease TTL');
+      if (scenario === 'human-answer' || scenario === 'write-approval-timeout') {
+        assert.equal(execCount, 2, `${scenario}: workflow resumed into round 2`);
+        // Immediately after the last 15m wait heartbeat, the next heartbeat restores the short 2m TTL (leaseTtlMs undefined).
+        let lastWaitIdx = -1;
+        for (let i = 0; i < heartbeatCalls.length; i++) {
+          if (heartbeatCalls[i].leaseTtlMs === 15 * 60_000) lastWaitIdx = i;
+        }
+        assert.ok(lastWaitIdx >= 0);
+        assert.equal(
+          heartbeatCalls[lastWaitIdx + 1]?.leaseTtlMs,
+          undefined,
+          `${scenario}: resuming from wait must restore normal short lease TTL`,
+        );
       }
 
       // Every wait exit MUST capture & commit a snapshot and release the lease.
       assert.equal(sandbox.snapshotted.length, 1, `${scenario}: must capture snapshot on exit`);
-      if (scenario !== 'human-answer') {
+      if (scenario !== 'human-answer' && scenario !== 'write-approval-timeout') {
         assert.equal(
           issuedTokenCaps[issuedTokenCaps.length - 1],
           0,
@@ -1102,6 +1130,45 @@ test('runCodeAgentWorkflow extends workspace lease once for 24h waits without pe
   await runScenario('human-cancel');
   await runScenario('reauth-stop');
   await runScenario('write-approval-stop');
+  await runScenario('write-approval-timeout');
+
+  // Force-terminate / run-timeout during a 12h wait (no cleanup runs): bounded 15m wait lease expires
+  // in 15 minutes so `destroy` (without force) succeeds instead of blocking for 12 hours.
+  {
+    let clock = 1_765_000_000_000;
+    const stores = createMemoryOrchestratorStores({ now: () => clock });
+    const service = new WorkspaceService({
+      workspaces: stores.workspaces,
+      patches: stores.patches,
+      now: () => clock,
+      config: { leaseTtlMs: 120_000, leaseHeartbeatMs: 30_000 },
+    });
+    try {
+      const { workspace, lease } = await service.create({
+        owner: 'user:default/alice',
+        holder: 'wf-terminated/1',
+      });
+      // Enter 12h wait -> bounded 15m wait lease TTL.
+      await service.heartbeatLease({
+        workspaceId: workspace.id,
+        owner: 'user:default/alice',
+        leaseId: lease!.leaseId,
+        leaseTtlMs: 15 * 60_000,
+      });
+      // Workflow is force-terminated here: no further ticks and no finally cleanup run.
+      clock += 10 * 60_000;
+      await assert.rejects(
+        service.destroy({ workspaceId: workspace.id, owner: 'user:default/alice' }),
+        err => isWorkspaceError(err, 'workspace_busy'),
+      );
+      // After 15 minutes (not 12 hours!), lease has expired and destroy succeeds without force.
+      clock += 5 * 60_000 + 1;
+      const destroyed = await service.destroy({ workspaceId: workspace.id, owner: 'user:default/alice' });
+      assert.equal(destroyed.status, 'destroyed');
+    } finally {
+      await stores.close();
+    }
+  }
 });
 
 test('WORKSPACE_SNAPSHOT_MAX_BYTES > MAX_PATCH_BYTES works end-to-end and proxy serves POST /workspaces/:id/heartbeat', async () => {
@@ -1435,7 +1502,7 @@ test('pushPatch falls back to git apply --3way when base branch moved without co
     assert.ok(mergedText.includes('line6-upstream'), 'keeps upstream context change');
     assert.ok(mergedText.includes('line9-agent'), 'keeps agent change');
 
-    // Genuine same-line conflict still rejects cleanly.
+    // Genuine same-line conflict in non-revise mode throws non-retryable PatchApplyFailed (no wasted retry).
     await assert.rejects(
       pushPatch(
         {
@@ -1447,6 +1514,11 @@ test('pushPatch falls back to git apply --3way when base branch moved without co
         },
         { host: localHost, dir: orchDir },
       ),
+      err =>
+        err instanceof ApplicationFailure &&
+        err.nonRetryable === true &&
+        err.type === 'PatchApplyFailed' &&
+        /patch does not apply/.test(err.message),
     );
   } finally {
     if (prevAllowed === undefined) delete process.env.GIT_ALLOWED_REPOS;

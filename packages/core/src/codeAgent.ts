@@ -3,6 +3,7 @@ import {
   DEFAULT_HUMAN_ANSWER_TIMEOUT_HOURS,
   DEFAULT_MAX_REVISIONS,
   DEFAULT_MAX_VERIFY_ATTEMPTS,
+  DEFAULT_WAIT_TICK_MS,
   MAX_MEMORY_CANDIDATE_CHARS,
   MAX_SPEC_CHARS,
   type AgentResult,
@@ -505,6 +506,18 @@ export async function runCodeAgentWorkflow(
     return knownLinks;
   }
 
+  const WAIT_WORKSPACE_LEASE_TTL_MS = 15 * 60_000;
+
+  const waitLeaseTtlMs = (): number => {
+    const bounded = Math.max(workspaceLeaseTtlMs, WAIT_WORKSPACE_LEASE_TTL_MS);
+    return Math.min(bounded, timeoutMs + workspaceLeaseTtlMs);
+  };
+
+  const waitLeaseRenewMs = (): number => {
+    const ttl = waitLeaseTtlMs();
+    return Math.max(workspaceLeaseHeartbeatMs, Math.min(DEFAULT_WAIT_TICK_MS, Math.floor((ttl * 2) / 3)));
+  };
+
   async function waitForHuman(question: PendingQuestion): Promise<SharedWaitOutcome<HumanAnswer>> {
     const links = await linksForWait();
     const pending: PendingQuestion = {
@@ -520,9 +533,10 @@ export async function runCodeAgentWorkflow(
     if (issued) {
       await revokeKey({ waiting: true, reason: pending.reason });
     }
-    // Extend the workspace lease once to cover the wait window without scheduling
-    // periodic workflow timers that would bloat Temporal history on long waits.
-    await heartbeatWorkspaceLeaseNow(timeoutMs + workspaceLeaseTtlMs);
+    // Switch the lease to a bounded wait TTL (15m default) renewed on a coarse 10m
+    // interval so workflow history stays small while a force-terminated workflow
+    // releases its lease within 15 minutes instead of staying busy for 12-24 hours.
+    await heartbeatWorkspaceLeaseNow(waitLeaseTtlMs());
     const tick = waitTick();
     const wait = await waitWithKind(runtime, {
       kind: askHumanKind(input.approvers),
@@ -549,11 +563,52 @@ export async function runCodeAgentWorkflow(
     }
   }
 
+  async function waitLeaseTick(): Promise<void> {
+    try {
+      await heartbeatWorkspaceLeaseNow(waitLeaseTtlMs());
+    } catch (error) {
+      runtime.log.warn('workspace lease renewal while waiting failed', {
+        workspaceId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
   function waitTick(): { tick: () => Promise<void>; tickIntervalMs?: number } | undefined {
-    if (!ticketAccepted) return undefined;
+    const needLease = hasActiveWorkspaceLease();
+    if (!ticketAccepted && !needLease) return undefined;
+    if (!needLease) {
+      return {
+        tick: refreshTick,
+        ...(refreshIntervalMs !== undefined ? { tickIntervalMs: refreshIntervalMs } : {}),
+      };
+    }
+    const leaseInterval = waitLeaseRenewMs();
+    if (!ticketAccepted) {
+      return {
+        tick: waitLeaseTick,
+        tickIntervalMs: leaseInterval,
+      };
+    }
+    const leaseTtl = waitLeaseTtlMs();
+    const ticketInterval = refreshIntervalMs ?? DEFAULT_WAIT_TICK_MS;
+    const interval = Math.min(ticketInterval, leaseInterval);
+    const nowFn = runtime.now ?? Date.now;
+    let lastRefreshAt = nowFn();
+    let lastLeaseAt = nowFn();
     return {
-      tick: refreshTick,
-      ...(refreshIntervalMs !== undefined ? { tickIntervalMs: refreshIntervalMs } : {}),
+      tickIntervalMs: interval,
+      tick: async () => {
+        const current = nowFn();
+        if (current - lastLeaseAt >= leaseInterval || current + interval - lastLeaseAt >= leaseTtl) {
+          lastLeaseAt = current;
+          await waitLeaseTick();
+        }
+        if (ticketInterval <= interval || current - lastRefreshAt >= ticketInterval) {
+          lastRefreshAt = current;
+          await refreshTick();
+        }
+      },
     };
   }
 
@@ -579,7 +634,7 @@ export async function runCodeAgentWorkflow(
     // No try/finally around this loop: `continue` would run a finally and drop
     // a ticket that arrived while the previous one was being validated.
     while (resultKind === undefined) {
-      await heartbeatWorkspaceLeaseNow(timeoutMs + workspaceLeaseTtlMs);
+      await heartbeatWorkspaceLeaseNow(waitLeaseTtlMs());
       const wait = await waitWithKind(runtime, {
         kind: reauthKind(),
         upsert: upsertSearchAttributes,
@@ -673,6 +728,11 @@ export async function runCodeAgentWorkflow(
       };
       const wait = await waitForHuman(question);
       if (wait.status === 'stopped') return { kind: 'stopped', wait, pending: question };
+      if (wait.status === 'timeout') {
+        // Write/repo-access approval timeouts reject the pending calls and continue running;
+        // restore the normal short lease TTL before resuming active execution.
+        await heartbeatWorkspaceLeaseNow();
+      }
       const decided =
         wait.status === 'timeout'
           ? { decision: 'reject' as const, reason: WRITE_APPROVAL_TIMEOUT_REASON }
@@ -729,6 +789,9 @@ export async function runCodeAgentWorkflow(
     const ids = listed.pending.map(item => item.id);
     const wait = await waitForHuman(question);
     if (wait.status === 'stopped') return { kind: 'stopped', wait, pending: question };
+    if (wait.status === 'timeout') {
+      await heartbeatWorkspaceLeaseNow();
+    }
     const decided =
       wait.status === 'timeout'
         ? { decision: 'reject' as const, reason: WRITE_APPROVAL_TIMEOUT_REASON }
