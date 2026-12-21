@@ -5,7 +5,7 @@ import type {
   WorkspaceSnapshotMeta,
   WorkspaceStatus,
 } from '../../workspaceTypes';
-import type { PatchSaveOptions } from '../patchStore';
+import type { PatchReadOptions, PatchSaveOptions } from '../patchStore';
 
 export type {
   WorkspaceLease,
@@ -46,7 +46,7 @@ export interface RunKeyStore extends ExpiringStore {
 export interface PatchStoreBackend extends ExpiringStore {
   readonly maxBytes: number;
   save(data: Buffer, options?: PatchSaveOptions): Promise<PatchRef>;
-  readVerified(ref: PatchRef): Promise<Buffer>;
+  readVerified(ref: PatchRef, options?: PatchReadOptions): Promise<Buffer>;
   remove(id: string): Promise<void>;
 }
 
@@ -356,6 +356,10 @@ export type VerifyWorkspaceLeaseStoreInput = {
   owner: string;
   leaseId: string;
   tombstoneTtlMs: number;
+  /** When set, verifies that the active lease is bound to this exact worktree path. */
+  expectedWorktreePath?: string;
+  /** When set, verifies that the active lease is bound to this exact sandbox queue. */
+  expectedSandboxQueue?: string;
 };
 
 export type HeartbeatWorkspaceLeaseStoreInput = {

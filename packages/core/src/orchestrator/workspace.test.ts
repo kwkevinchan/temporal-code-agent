@@ -1,9 +1,10 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
-import { ApplicationFailure } from '@temporalio/workflow';
+import { ApplicationFailure, CancelledFailure } from '@temporalio/workflow';
 import { runCodeAgentWorkflow, type CodeAgentWorkflowDeps } from '../codeAgent';
 import { readInput } from '../input';
 import { FakeSandboxProvider } from '../sandbox/fakeProvider';
+import type { WaitRuntime } from '../wait';
 import { isWorkspaceError, isWorkspaceLostError } from '../workspaceTypes';
 import { orchestratorActivities } from './activities';
 import { LlmProxy } from './proxy';
@@ -368,9 +369,48 @@ test('readInput accepts scratch-only workspace runs without repo/baseBranch and 
       ]),
     /requires workspace\.workspaceId/,
   );
+
+  // leaseId without existingHandle must fail so child runs cannot create and discard a disconnected worktree.
+  assert.throws(
+    () =>
+      readInput([
+        {
+          role: 'coder',
+          workspaceKey: 'k',
+          repo: 'o/r',
+          baseBranch: 'main',
+          spec: 'x',
+          workspace: {
+            workspaceId: `ws-${'a'.repeat(32)}`,
+            leaseId: `lease-${'b'.repeat(32)}`,
+          },
+        },
+      ]),
+    /requires workspace\.existingHandle/,
+  );
+
+  // leaseId with existingHandle missing sandboxQueue must also fail.
+  assert.throws(
+    () =>
+      readInput([
+        {
+          role: 'coder',
+          workspaceKey: 'k',
+          repo: 'o/r',
+          baseBranch: 'main',
+          spec: 'x',
+          workspace: {
+            workspaceId: `ws-${'a'.repeat(32)}`,
+            leaseId: `lease-${'b'.repeat(32)}`,
+            existingHandle: { id: 'h1', path: '/workspace/sessions/k/t1', sha: '' },
+          },
+        },
+      ]),
+    /requires workspace\.existingHandle.*sandboxQueue/,
+  );
 });
 
-test('runCodeAgentWorkflow handles scratch workspace, parent-delegated lease, snapshot failure preservation, and workspace_lost without retry', async () => {
+test('runCodeAgentWorkflow handles scratch workspace, parent-delegated lease + handle binding, snapshot failure preservation, and workspace_lost without retry', async () => {
   const stores = createMemoryOrchestratorStores();
   const service = new WorkspaceService({ workspaces: stores.workspaces, patches: stores.patches });
   const activities = orchestratorActivities(
@@ -456,11 +496,13 @@ test('runCodeAgentWorkflow handles scratch workspace, parent-delegated lease, sn
   assert.equal(inspected.latestSnapshot?.opencodeSessionId, 'ses_scratch_1');
 
   // Case 2: Parent workflow delegates lease + existingHandle to child -> child uses verifyLease (no workspace_busy),
-  // passes -s <sessionId>, does NOT release parent's lease, does NOT kill parent's handle.
+  // verifies handle binding, passes -s <sessionId>, does NOT release parent's lease, does NOT kill parent's handle.
   const parentClaim = await service.claimLease({
     workspaceId: scratchResult.workspaceId!,
     owner: 'user:default/alice',
     holder: 'delegation-parent-1',
+    sandboxQueue: 'agent-sandbox-0',
+    worktreePath: '/workspace/sessions/alice/task0',
   });
   const childSandbox = new FakeSandboxProvider({
     execResult: { summary: 'step 2 done', artifacts: [], sessionId: 'ses_scratch_1' },
@@ -496,6 +538,64 @@ test('runCodeAgentWorkflow handles scratch workspace, parent-delegated lease, sn
   const stillLeased = await service.inspect(scratchResult.workspaceId!, 'user:default/alice');
   assert.equal(stillLeased.lease?.leaseId, parentClaim.lease.leaseId, 'parent lease stays held');
 
+  // Case 2b: Delegated child with mismatched existingHandle.path or sandboxQueue is rejected with workspace_lease_lost.
+  const hijackSandbox = new FakeSandboxProvider({
+    execResult: { summary: 'should never run', artifacts: [] },
+  });
+  await assert.rejects(
+    runCodeAgentWorkflow(
+      [
+        {
+          role: 'researcher',
+          workspaceKey: 'alice',
+          spec: 'try pointing at another user worktree',
+          delegation: { requestedBy: 'user:default/alice' },
+          workspace: {
+            workspaceId: scratchResult.workspaceId!,
+            leaseId: parentClaim.lease.leaseId,
+            scratch: true,
+            existingHandle: {
+              id: 'agent-sandbox-0/bob/secret',
+              path: '/workspace/sessions/bob/secret',
+              sha: '',
+              sandboxQueue: 'agent-sandbox-0',
+            },
+          },
+        },
+      ],
+      makeDeps(hijackSandbox),
+    ),
+    err => err instanceof ApplicationFailure && err.type === 'workspace_lease_lost',
+  );
+  assert.equal(hijackSandbox.executed.length, 0, 'mismatched existingHandle must not execute');
+
+  await assert.rejects(
+    runCodeAgentWorkflow(
+      [
+        {
+          role: 'researcher',
+          workspaceKey: 'alice',
+          spec: 'try wrong sandboxQueue',
+          delegation: { requestedBy: 'user:default/alice' },
+          workspace: {
+            workspaceId: scratchResult.workspaceId!,
+            leaseId: parentClaim.lease.leaseId,
+            scratch: true,
+            existingHandle: {
+              id: 'agent-sandbox-9/alice/task0',
+              path: '/workspace/sessions/alice/task0',
+              sha: '',
+              sandboxQueue: 'agent-sandbox-9',
+            },
+          },
+        },
+      ],
+      makeDeps(hijackSandbox),
+    ),
+    err => err instanceof ApplicationFailure && err.type === 'workspace_lease_lost',
+  );
+  assert.equal(hijackSandbox.executed.length, 0, 'mismatched sandboxQueue must not execute');
+
   // Case 3: In-progress worktree lost -> fails immediately with workspace_lost (no retry), preserves previous snapshot.
   const lostSandbox = new FakeSandboxProvider({
     execResult: async () => {
@@ -515,10 +615,10 @@ test('runCodeAgentWorkflow handles scratch workspace, parent-delegated lease, sn
             leaseId: parentClaim.lease.leaseId,
             scratch: true,
             existingHandle: {
-              id: 'agent-sandbox-1/alice/task0',
+              id: 'agent-sandbox-0/alice/task0',
               path: '/workspace/sessions/alice/task0',
               sha: '',
-              sandboxQueue: 'agent-sandbox-1',
+              sandboxQueue: 'agent-sandbox-0',
             },
           },
         },
@@ -563,3 +663,542 @@ test('runCodeAgentWorkflow handles scratch workspace, parent-delegated lease, sn
 
   await stores.close();
 });
+
+test('runCodeAgentWorkflow renews workspace lease continuously during a 5-minute exec activity with 2-minute TTL', async () => {
+  let clock = 1_750_000_000_000;
+  const stores = createMemoryOrchestratorStores({ now: () => clock });
+  const service = new WorkspaceService({
+    workspaces: stores.workspaces,
+    patches: stores.patches,
+    now: () => clock,
+    config: {
+      leaseTtlMs: 120_000,
+      leaseHeartbeatMs: 30_000,
+    },
+  });
+  const activities = orchestratorActivities(
+    undefined,
+    'http://orchestrator:8080/v1',
+    {
+      async verify(args) {
+        return {
+          verified: true,
+          jti: 'jti-long',
+          requestedBy: args.requestedBy ?? 'user:default/alice',
+          approvedBy: args.approvedBy ?? 'user:default/alice',
+          expiresAt: '2099-01-01T00:00:00Z',
+        };
+      },
+    },
+    stores.patches,
+    undefined,
+    {},
+    undefined,
+    stores.runs,
+    undefined,
+    undefined,
+    service,
+  );
+
+  // Controllable timer queue simulating Temporal's `condition(isDone, timeoutMs)` advancing workflow time.
+  const pendingTimers: Array<{ resolve: (woke: boolean) => void; isDone: () => boolean; durationMs: number }> = [];
+  let heartbeatCount = 0;
+  let capturedWorkspaceId = '';
+
+  const runtime: WaitRuntime = {
+    patched: () => true,
+    upsertSearchAttributes: () => {},
+    setHandler: () => {},
+    condition: async () => false,
+    sleep: async () => {},
+    now: () => clock,
+    sleepUntil: (isDone, timeoutMs) =>
+      new Promise<boolean>(resolve => {
+        if (isDone()) {
+          resolve(true);
+          return;
+        }
+        pendingTimers.push({ resolve, isDone, durationMs: timeoutMs });
+      }),
+    log: { info: () => {}, warn: () => {} },
+  };
+
+  async function flushMicrotasks() {
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+  }
+
+  let busyCheckedAt3Min = false;
+  const sandbox = new FakeSandboxProvider({
+    execResult: async (_handle, input) => {
+      assert.ok(input.workspaceLease?.heartbeatUrl, 'sandbox activity receives workspaceLease heartbeat metadata');
+      assert.equal(input.workspaceLease?.intervalMs, 30_000);
+      // Simulate a 5-minute activity (10 x 30s intervals) while lease TTL is only 2 minutes.
+      for (let step = 1; step <= 10; step++) {
+        await flushMicrotasks();
+        const timer = pendingTimers.shift();
+        assert.ok(timer, `expected heartbeat timer at step ${step}`);
+        clock += timer.durationMs;
+        timer.resolve(false);
+        await flushMicrotasks();
+
+        // At 3 minutes (180s > 120s TTL), verify another holder is still blocked with workspace_busy.
+        if (step === 6) {
+          await assert.rejects(
+            service.claimLease({
+              workspaceId: capturedWorkspaceId,
+              owner: 'user:default/alice',
+              holder: 'rival-chain',
+            }),
+            err => isWorkspaceError(err, 'workspace_busy'),
+          );
+          busyCheckedAt3Min = true;
+        }
+      }
+      return { summary: 'finished 5-min run', artifacts: [], sessionId: 'ses_long_1' };
+    },
+  });
+
+  // Resolve any trailing sleepUntil timer once exec/create/snapshot sets `settled = true`.
+  const origSnapshot = sandbox.snapshot.bind(sandbox);
+  sandbox.snapshot = async (handle, input) => {
+    while (pendingTimers.length > 0) {
+      const t = pendingTimers.shift()!;
+      t.resolve(t.isDone());
+    }
+    const res = await origSnapshot(handle, input);
+    while (pendingTimers.length > 0) {
+      const t = pendingTimers.shift()!;
+      t.resolve(t.isDone());
+    }
+    return res;
+  };
+  const origCreate = sandbox.create.bind(sandbox);
+  sandbox.create = async input => {
+    const h = await origCreate(input);
+    while (pendingTimers.length > 0) {
+      const t = pendingTimers.shift()!;
+      t.resolve(t.isDone());
+    }
+    return h;
+  };
+
+  const resultPromise = runCodeAgentWorkflow(
+    [
+      {
+        role: 'researcher',
+        workspaceKey: 'alice',
+        spec: 'run 5-minute analysis',
+        delegation: { requestedBy: 'user:default/alice' },
+        workspace: { scratch: true },
+      },
+    ],
+    {
+      orchestrator: {
+        verifyGrant: activities.verifyGrant,
+        issueRunKey: async () => ({ key: 'rk-long', baseUrl: 'http://orchestrator:8080/v1' }),
+        sourceFor: async () => ({}),
+        revokeRunKey: async () => ({ usedTokens: 42 }),
+        acceptTicket: async () => ({ accepted: false }),
+        refreshUserTicket: async () => ({ ok: true }),
+        reauthStatus: async () => ({ trigger: 'automatic' }),
+        acceptReauthTicket: async () => ({ accepted: false }),
+        clearReauth: async () => {},
+        pendingWriteApprovals: async () => ({ pending: [] }),
+        decideWriteApprovals: async () => ({ updated: 0 }),
+        clearAddedRepos: async () => {},
+        createWorkspace: async args => {
+          const res = await activities.createWorkspace!(args);
+          capturedWorkspaceId = res.workspace.id;
+          return res;
+        },
+        claimWorkspaceLease: activities.claimWorkspaceLease,
+        verifyWorkspaceLease: activities.verifyWorkspaceLease,
+        heartbeatWorkspaceLease: async args => {
+          heartbeatCount += 1;
+          return activities.heartbeatWorkspaceLease!(args);
+        },
+        commitWorkspaceSnapshot: activities.commitWorkspaceSnapshot,
+        releaseWorkspaceLease: activities.releaseWorkspaceLease,
+      },
+      git: {
+        pushAndOpenPR: async () => {
+          throw new Error('unexpected push');
+        },
+        countAgentRevisions: async () => 0,
+      },
+      sandboxProvider: sandbox,
+      workflowInfo: () => ({ workflowId: 'wf-long', runId: 'run-long-1' }),
+      nonCancellable: fn => fn(),
+      runtime,
+    },
+  );
+
+  // Wake any pending sleepUntil after exec completes its finally block.
+  const wakeLoop = setInterval(() => {
+    for (let i = pendingTimers.length - 1; i >= 0; i--) {
+      if (pendingTimers[i].isDone()) {
+        pendingTimers.splice(i, 1)[0].resolve(true);
+      }
+    }
+  }, 5);
+  try {
+    const result = await resultPromise;
+    assert.equal(result.summary, 'finished 5-min run');
+    assert.equal(busyCheckedAt3Min, true);
+    assert.ok(heartbeatCount >= 10, `expected >= 10 lease heartbeats during 5-min run, got ${heartbeatCount}`);
+    assert.equal(sandbox.snapshotted.length, 1, 'snapshot succeeded without workspace_lease_lost');
+    const finalWs = await service.inspect(capturedWorkspaceId, 'user:default/alice');
+    assert.equal(finalWs.lease, null);
+    assert.equal(finalWs.latestSnapshot?.opencodeSessionId, 'ses_long_1');
+  } finally {
+    clearInterval(wakeLoop);
+    await stores.close();
+  }
+});
+
+test('runCodeAgentWorkflow renews workspace lease during human wait and captures snapshots on wait timeout, stop, cancel, reauth stop, and write-approval stop', async () => {
+  type WaitExitScenario =
+    | 'human-timeout'
+    | 'human-stop'
+    | 'human-cancel'
+    | 'reauth-stop'
+    | 'write-approval-stop';
+
+  async function runScenario(scenario: WaitExitScenario) {
+    let clock = 1_760_000_000_000;
+    const stores = createMemoryOrchestratorStores({ now: () => clock });
+    const service = new WorkspaceService({
+      workspaces: stores.workspaces,
+      patches: stores.patches,
+      now: () => clock,
+      config: {
+        leaseTtlMs: 120_000,
+        leaseHeartbeatMs: 30_000,
+      },
+    });
+    const activities = orchestratorActivities(
+      undefined,
+      'http://orchestrator:8080/v1',
+      {
+        async verify(args) {
+          return {
+            verified: true,
+            jti: `jti-${scenario}`,
+            requestedBy: args.requestedBy ?? 'user:default/alice',
+            approvedBy: args.approvedBy ?? 'user:default/alice',
+            expiresAt: '2099-01-01T00:00:00Z',
+          };
+        },
+      },
+      stores.patches,
+      undefined,
+      {},
+      undefined,
+      stores.runs,
+      undefined,
+      undefined,
+      service,
+    );
+
+    const handlers = new Map<string, (...args: unknown[]) => unknown>();
+    let capturedWorkspaceId = '';
+    let waitHeartbeats = 0;
+    let busyDuringWaitChecked = false;
+    const issuedTokenCaps: number[] = [];
+    let keyCounter = 0;
+    let revokedCount = 0;
+    let waitSlices = 0;
+
+    const runtime: WaitRuntime = {
+      patched: () => true,
+      upsertSearchAttributes: () => {},
+      setHandler: (def, handler) => {
+        handlers.set(def.name, handler);
+      },
+      now: () => clock,
+      sleep: async () => {},
+      condition: async (isDone, timeoutMs = 30_000) => {
+        if (scenario === 'human-cancel') {
+          throw new CancelledFailure('workflow cancelled during human wait');
+        }
+        waitSlices += 1;
+        clock += timeoutMs;
+        // On human-timeout, step through 6 x 30s = 3 minutes (past 2-min TTL) before timing out at 300s.
+        if (scenario === 'human-timeout') {
+          if (waitSlices === 6) {
+            await assert.rejects(
+              service.claimLease({
+                workspaceId: capturedWorkspaceId,
+                owner: 'user:default/alice',
+                holder: 'rival-during-wait',
+              }),
+              err => isWorkspaceError(err, 'workspace_busy'),
+            );
+            busyDuringWaitChecked = true;
+          }
+          return isDone();
+        }
+        // For stop scenarios, advance 60s then invoke stopRun update.
+        const stop = handlers.get('stopRun');
+        assert.ok(stop, 'stopRun handler must be registered');
+        stop({ reason: 'user stopped while waiting', stoppedBy: 'user:default/alice' });
+        return isDone();
+      },
+      log: { info: () => {}, warn: () => {} },
+    };
+
+    const sandbox = new FakeSandboxProvider({
+      execResult: {
+        summary: 'paused for input',
+        artifacts: [],
+        sessionId: `ses_${scenario}`,
+        ...(scenario.startsWith('human-') ? { question: 'which port?' } : {}),
+      },
+    });
+
+    const invoke = () =>
+      runCodeAgentWorkflow(
+        [
+          {
+            role: 'coder',
+            workspaceKey: 'alice',
+            spec: `run ${scenario}`,
+            delegation: {
+              requestedBy: 'user:default/alice',
+              ...(scenario === 'reauth-stop' ? { ticket: 'jwe-ticket-1' } : {}),
+            },
+            workspace: { scratch: true },
+            askHumanTimeoutSeconds: 300,
+          },
+        ],
+        {
+          orchestrator: {
+            verifyGrant: activities.verifyGrant,
+            issueRunKey: async args => {
+              issuedTokenCaps.push(args.maxTokens);
+              keyCounter += 1;
+              return { key: `rk-${keyCounter}`, baseUrl: 'http://orchestrator:8080/v1' };
+            },
+            sourceFor: async () => ({}),
+            revokeRunKey: async () => {
+              revokedCount += 1;
+              // Simulate pre-wait usage of 250 tokens; final revoke on zero-token upload key returns 0 without runStore.
+              return { usedTokens: revokedCount === 1 ? 250 : 0 };
+            },
+            acceptTicket: async () => ({ accepted: scenario === 'reauth-stop' }),
+            refreshUserTicket: async () => ({ ok: true }),
+            reauthStatus: async () =>
+              scenario === 'reauth-stop'
+                ? {
+                    trigger: 'user',
+                    pending: { upstream: 'github', at: '2026-12-21T00:00:00Z' },
+                  }
+                : { trigger: 'automatic' },
+            acceptReauthTicket: async () => ({ accepted: false }),
+            clearReauth: async () => {},
+            pendingWriteApprovals: async () =>
+              scenario === 'write-approval-stop'
+                ? {
+                    pending: [
+                      {
+                        id: 'wa-1',
+                        upstream: 'jira',
+                        tool: 'create_issue',
+                        arguments: { title: 'x' },
+                        requestedAt: '2026-12-21T00:00:00Z',
+                        status: 'pending',
+                      },
+                    ],
+                  }
+                : { pending: [] },
+            decideWriteApprovals: async () => ({ updated: 0 }),
+            clearAddedRepos: async () => {},
+            createWorkspace: async args => {
+              const res = await activities.createWorkspace!(args);
+              capturedWorkspaceId = res.workspace.id;
+              return res;
+            },
+            claimWorkspaceLease: activities.claimWorkspaceLease,
+            verifyWorkspaceLease: activities.verifyWorkspaceLease,
+            heartbeatWorkspaceLease: async args => {
+              waitHeartbeats += 1;
+              return activities.heartbeatWorkspaceLease!(args);
+            },
+            commitWorkspaceSnapshot: activities.commitWorkspaceSnapshot,
+            releaseWorkspaceLease: activities.releaseWorkspaceLease,
+          },
+          git: {
+            pushAndOpenPR: async () => {
+              throw new Error('unexpected push');
+            },
+            countAgentRevisions: async () => 0,
+          },
+          sandboxProvider: sandbox,
+          workflowInfo: () => ({ workflowId: `wf-${scenario}`, runId: `run-${scenario}` }),
+          nonCancellable: fn => fn(),
+          runtime,
+        },
+      );
+
+    try {
+      if (scenario === 'human-cancel') {
+        await assert.rejects(invoke(), err => err instanceof CancelledFailure);
+      } else {
+        const out = await invoke();
+        assert.equal(out.usedTokens, 250, `${scenario}: accumulated usedTokens must be preserved`);
+      }
+
+      // Every wait exit MUST issue a zero-token key, capture & commit a snapshot, and release the lease.
+      assert.equal(sandbox.snapshotted.length, 1, `${scenario}: must capture snapshot on wait exit`);
+      assert.equal(issuedTokenCaps[issuedTokenCaps.length - 1], 0, `${scenario}: temporary upload key must have maxTokens=0`);
+      const ws = await service.inspect(capturedWorkspaceId, 'user:default/alice');
+      assert.equal(ws.lease, null, `${scenario}: lease must be released`);
+      assert.ok(ws.latestSnapshot, `${scenario}: snapshot must be committed`);
+      if (scenario === 'human-timeout') {
+        assert.equal(busyDuringWaitChecked, true, 'lease stayed active past 2-min TTL during human wait');
+        assert.ok(waitHeartbeats >= 9, `expected repeated lease heartbeats during 5-min wait, got ${waitHeartbeats}`);
+      }
+    } finally {
+      await stores.close();
+    }
+  }
+
+  await runScenario('human-timeout');
+  await runScenario('human-stop');
+  await runScenario('human-cancel');
+  await runScenario('reauth-stop');
+  await runScenario('write-approval-stop');
+});
+
+test('WORKSPACE_SNAPSHOT_MAX_BYTES > MAX_PATCH_BYTES works end-to-end and proxy serves POST /workspaces/:id/heartbeat', async () => {
+  let clock = Date.now();
+  const stores = createMemoryOrchestratorStores({ patchStore: { maxBytes: 100 }, now: () => clock });
+  const service = new WorkspaceService({
+    workspaces: stores.workspaces,
+    patches: stores.patches,
+    now: () => clock,
+    config: {
+      leaseTtlMs: 120_000,
+      leaseHeartbeatMs: 30_000,
+      maxSnapshotBytes: 500,
+    },
+  });
+  const aliceRun = await stores.runs.register({
+    runId: 'wf-big-snap/1',
+    trigger: 'user',
+    initiator: 'user:default/alice',
+    verified: true,
+    upstreams: [],
+    maxTokens: 1000,
+    ttlMs: 300_000,
+  });
+  const resolveOwner = async (runId: string) => {
+    const run = await stores.runs.find(runId, { includeExpired: true });
+    if (!run || !run.verified || !run.initiator) throw new WorkspaceError('workspace_not_found', 'missing owner');
+    return run.initiator;
+  };
+  const proxy = new LlmProxy({
+    upstreamBaseUrl: 'http://127.0.0.1:1/v1',
+    upstreamKey: 'sk-test',
+    model: 'test',
+    maxPatchBytes: 100,
+    runKeyStore: stores.runKeys,
+    savePatch: data => stores.patches.save(data),
+    workspaceSnapshots: {
+      maxBytes: 500,
+      save: async ({ runId, workspaceId, leaseId, data }) => {
+        const owner = await resolveOwner(runId);
+        await service.verifyLease({ workspaceId, owner, leaseId });
+        return service.storeSnapshotBlob(data);
+      },
+      readLatest: async ({ runId, workspaceId }) => {
+        const owner = await resolveOwner(runId);
+        const latest = await service.readLatestSnapshot(workspaceId, owner);
+        return latest?.archive;
+      },
+      heartbeat: async ({ runId, workspaceId, leaseId }) => {
+        const owner = await resolveOwner(runId);
+        return service.heartbeatLease({ workspaceId, owner, leaseId });
+      },
+    },
+  });
+  const port = await proxy.listen(0, '127.0.0.1');
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    const aliceKey = await proxy.issue(aliceRun.runId, 300_000, 1000);
+    const { workspace, lease } = await service.create({ owner: 'user:default/alice', holder: aliceRun.runId });
+
+    // Regular git patch upload of 300 bytes still obeys MAX_PATCH_BYTES=100 (413).
+    const patchRes = await fetch(`${base}/patches`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${aliceKey}`, 'content-type': 'application/octet-stream' },
+      body: Buffer.alloc(300, 0x41),
+    });
+    assert.equal(patchRes.status, 413);
+
+    // Workspace snapshot upload of 300 bytes (> MAX_PATCH_BYTES=100, <= WORKSPACE_SNAPSHOT_MAX_BYTES=500) succeeds!
+    const snapPayload = Buffer.alloc(300, 0x42);
+    const uploadRes = await fetch(`${base}/workspaces/${workspace.id}/snapshots`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${aliceKey}`,
+        'x-workspace-lease-id': lease!.leaseId,
+        'content-type': 'application/gzip',
+      },
+      body: snapPayload,
+    });
+    assert.equal(uploadRes.status, 201);
+    const ref = (await uploadRes.json()) as { id: string; bytes: number; sha256: string };
+    await service.commitSnapshot({
+      workspaceId: workspace.id,
+      owner: 'user:default/alice',
+      leaseId: lease!.leaseId,
+      snapshot: { patchRef: ref, kind: 'scratch', compression: 'gzip', createdAt: clock },
+    });
+
+    // Reading back the 300-byte snapshot also succeeds (not rejected by MAX_PATCH_BYTES=100).
+    const getRes = await fetch(`${base}/workspaces/${workspace.id}/snapshots/latest`, {
+      headers: { authorization: `Bearer ${aliceKey}` },
+    });
+    assert.equal(getRes.status, 200);
+    assert.deepEqual(Buffer.from(await getRes.arrayBuffer()), snapPayload);
+
+    // 600-byte snapshot still fails with 413 snapshot_too_large.
+    const tooBig = await fetch(`${base}/workspaces/${workspace.id}/snapshots`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${aliceKey}`,
+        'x-workspace-lease-id': lease!.leaseId,
+        'content-type': 'application/gzip',
+      },
+      body: Buffer.alloc(600, 0x43),
+    });
+    assert.equal(tooBig.status, 413);
+
+    // POST /workspaces/:id/heartbeat renews lease expiry; wrong leaseId returns 409 workspace_lease_lost.
+    clock += 60_000;
+    const hbRes = await fetch(`${base}/workspaces/${workspace.id}/heartbeat`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${aliceKey}`,
+        'x-workspace-lease-id': lease!.leaseId,
+      },
+    });
+    assert.equal(hbRes.status, 200);
+    const hbBody = (await hbRes.json()) as { expiresAt: number };
+    assert.equal(hbBody.expiresAt, clock + 120_000);
+
+    const badHb = await fetch(`${base}/workspaces/${workspace.id}/heartbeat`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${aliceKey}`,
+        'x-workspace-lease-id': `lease-${'0'.repeat(32)}`,
+      },
+    });
+    assert.equal(badHb.status, 409);
+  } finally {
+    await proxy.close();
+    await stores.close();
+  }
+});
+

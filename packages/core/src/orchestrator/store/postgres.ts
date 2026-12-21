@@ -16,6 +16,7 @@ import {
   isPatchId,
   newPatchRef,
   verifyPatchBytes,
+  type PatchReadOptions,
   type PatchSaveOptions,
 } from '../patchStore';
 import type {
@@ -301,7 +302,7 @@ export class PostgresPatchStore extends ExpiringTableStore implements PatchStore
   }
 
   async save(data: Buffer, options?: PatchSaveOptions): Promise<PatchRef> {
-    const ref = newPatchRef(data, this.maxBytes, options);
+    const ref = newPatchRef(data, options?.maxBytes ?? this.maxBytes, options);
     const expiresAt = new Date(this.now() + (options?.ttlMs ?? this.patchTtlMs));
     await this.pool.query(
       `INSERT INTO orchestrator_patches (id, data, bytes, sha256, expires_at)
@@ -311,8 +312,8 @@ export class PostgresPatchStore extends ExpiringTableStore implements PatchStore
     return ref;
   }
 
-  async readVerified(ref: PatchRef): Promise<Buffer> {
-    checkPatchRef(ref, this.maxBytes);
+  async readVerified(ref: PatchRef, options?: PatchReadOptions): Promise<Buffer> {
+    checkPatchRef(ref, options?.maxBytes ?? this.maxBytes);
     const res = await this.pool.query(
       `SELECT data FROM orchestrator_patches WHERE id = $1 AND expires_at > $2`,
       [ref.id, new Date(this.now())],
@@ -1045,6 +1046,28 @@ export class PostgresWorkspaceStore implements WorkspaceStore {
           error: new WorkspaceError(
             'workspace_lease_lost',
             `lease ${input.leaseId} on workspace ${input.workspaceId} is missing or expired`,
+          ),
+        };
+      }
+      if (
+        input.expectedWorktreePath !== undefined &&
+        record.lease.worktreePath !== input.expectedWorktreePath
+      ) {
+        return {
+          error: new WorkspaceError(
+            'workspace_lease_lost',
+            `worktree path does not match active lease binding on workspace ${input.workspaceId}`,
+          ),
+        };
+      }
+      if (
+        input.expectedSandboxQueue !== undefined &&
+        record.lease.sandboxQueue !== input.expectedSandboxQueue
+      ) {
+        return {
+          error: new WorkspaceError(
+            'workspace_lease_lost',
+            `sandbox queue does not match active lease binding on workspace ${input.workspaceId}`,
           ),
         };
       }

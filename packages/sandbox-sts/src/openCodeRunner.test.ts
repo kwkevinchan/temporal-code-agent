@@ -22,7 +22,10 @@ test('OpenCode config omits mcp and the gateway tool rule when mcpUrl is absent'
   assert.equal(bashRules['node *'], 'allow');
   assert.equal(bashRules['*../*'], 'deny');
   assert.equal(bashRules['*/workspace/*'], 'deny');
-  assert.equal(bashRules['*curl *'], 'deny');
+  assert.equal(bashRules['curl *'], 'deny');
+  assert.equal(bashRules['* curl *'], 'deny');
+  assert.equal(bashRules['nc *'], 'deny');
+  assert.equal(bashRules['*nc *'], undefined);
   assert.equal(bashRules['printenv*'], 'deny');
   for (const config of [researcher, coder]) {
     assert.equal('code-agent_*' in config.permission, false);

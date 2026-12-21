@@ -844,7 +844,7 @@ async function assertWorkspaceStoreLifecycle(
     });
     assert.equal(verified.lease.leaseId, lease.leaseId);
 
-    // Heartbeat extends lease and persists snapshot metadata.
+    // Heartbeat extends lease, binds sandboxQueue/worktreePath, and persists snapshot metadata.
     clock += 30_000;
     const renewed = await storesB.workspaces.heartbeatLease({
       workspaceId: wsId,
@@ -857,6 +857,39 @@ async function assertWorkspaceStoreLifecycle(
       worktreePath: '/workspace/sessions/k/t1',
     });
     assert.equal(renewed.expiresAt, clock + 120_000);
+
+    // verifyLease accepts matching worktreePath + sandboxQueue and rejects mismatches.
+    const verifiedBound = await storesB.workspaces.verifyLease({
+      workspaceId: wsId,
+      owner,
+      leaseId: lease.leaseId,
+      tombstoneTtlMs: 30 * DAY_MS,
+      expectedSandboxQueue: 'agent-sandbox-0',
+      expectedWorktreePath: '/workspace/sessions/k/t1',
+    });
+    assert.equal(verifiedBound.lease.worktreePath, '/workspace/sessions/k/t1');
+    await assert.rejects(
+      storesB.workspaces.verifyLease({
+        workspaceId: wsId,
+        owner,
+        leaseId: lease.leaseId,
+        tombstoneTtlMs: 30 * DAY_MS,
+        expectedSandboxQueue: 'agent-sandbox-0',
+        expectedWorktreePath: '/workspace/sessions/other/t9',
+      }),
+      err => isWorkspaceError(err, 'workspace_lease_lost'),
+    );
+    await assert.rejects(
+      storesB.workspaces.verifyLease({
+        workspaceId: wsId,
+        owner,
+        leaseId: lease.leaseId,
+        tombstoneTtlMs: 30 * DAY_MS,
+        expectedSandboxQueue: 'agent-sandbox-9',
+        expectedWorktreePath: '/workspace/sessions/k/t1',
+      }),
+      err => isWorkspaceError(err, 'workspace_lease_lost'),
+    );
 
     const blob1 = await storesA.patches.save(Buffer.from('snap-1'), { binary: true, ttlMs: 30 * DAY_MS });
     const saved1 = await storesA.workspaces.saveSnapshot({
@@ -995,3 +1028,30 @@ test(
     );
   },
 );
+
+test(
+  'PostgresPatchStore honors per-call maxBytes larger than default MAX_PATCH_BYTES',
+  { skip: !DATABASE_URL && !REQUIRE_PG },
+  async () => {
+    assert.ok(DATABASE_URL, 'DATABASE_URL must be set when REQUIRE_POSTGRES_TESTS=true');
+    const prev = process.env.MAX_PATCH_BYTES;
+    process.env.MAX_PATCH_BYTES = '64';
+    const stores = await createPostgresOrchestratorStores({
+      databaseUrl: DATABASE_URL,
+      sweepIntervalMs: 0,
+    });
+    try {
+      const payload = Buffer.alloc(256, 0x5a);
+      await assert.rejects(stores.patches.save(payload, { binary: true }), /larger than 64 bytes/);
+      const ref = await stores.patches.save(payload, { binary: true, maxBytes: 512 });
+      const read = await stores.patches.readVerified(ref, { maxBytes: 512 });
+      assert.deepEqual(read, payload);
+      await stores.patches.remove(ref.id);
+    } finally {
+      if (prev === undefined) delete process.env.MAX_PATCH_BYTES;
+      else process.env.MAX_PATCH_BYTES = prev;
+      await stores.close();
+    }
+  },
+);
+

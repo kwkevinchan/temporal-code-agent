@@ -165,6 +165,9 @@ export function orchestratorActivities(
   const baseUrl = publicUrl.replace(/\/v1\/?$/, '');
   const snapshotUrls = (record: WorkspaceRecord) => ({
     snapshotUploadUrl: `${baseUrl}/workspaces/${encodeURIComponent(record.id)}/snapshots`,
+    heartbeatUrl: `${baseUrl}/workspaces/${encodeURIComponent(record.id)}/heartbeat`,
+    leaseHeartbeatMs: workspaces.config.leaseHeartbeatMs,
+    maxSnapshotBytes: workspaces.config.maxSnapshotBytes,
     ...(record.latestSnapshot
       ? { snapshotUrl: `${baseUrl}/workspaces/${encodeURIComponent(record.id)}/snapshots/latest` }
       : {}),
@@ -192,7 +195,7 @@ export function orchestratorActivities(
       let maxTokens = args.maxTokens;
       if (runStore) {
         const existing = await runStore.find(args.runId, { includeExpired: true });
-        if (existing) maxTokens = Math.max(0, existing.maxTokens - existing.usedTokens);
+        if (existing) maxTokens = Math.min(maxTokens, Math.max(0, existing.maxTokens - existing.usedTokens));
       }
       const key = await proxy.issue(args.runId, args.ttlSeconds * 1000, maxTokens);
       const issued: RunKey = { key, baseUrl: publicUrl };
@@ -232,9 +235,12 @@ export function orchestratorActivities(
       return discoverLiveSandboxes(discoveryOptions);
     },
     /** A repo the orchestrator can read with its own credential is handed to the sandbox as a bundle URL. */
-    async sourceFor(args: { repo: string; branch: string }): Promise<{ bundleUrl?: string }> {
+    async sourceFor(args: { repo: string; branch: string; baseCommit?: string }): Promise<{ bundleUrl?: string }> {
       if (!isReadable(args.repo)) return {};
-      return { bundleUrl: `${publicUrl.replace(/\/v1\/?$/, '')}/bundle/${args.repo}/${encodeURIComponent(args.branch)}` };
+      const query = args.baseCommit ? `?baseCommit=${encodeURIComponent(args.baseCommit)}` : '';
+      return {
+        bundleUrl: `${publicUrl.replace(/\/v1\/?$/, '')}/bundle/${args.repo}/${encodeURIComponent(args.branch)}${query}`,
+      };
     },
     /** Fetches the patch from the orchestrator store, verifies its SHA-256, applies it, and pushes a new branch. */
     async pushAndOpenPR(args: {
@@ -554,9 +560,15 @@ export function orchestratorActivities(
       return { usedTokens };
     },
     /** Creates a new first-class workspace (optionally with an initial lease). */
-    async createWorkspace(
-      args: CreateWorkspaceArgs,
-    ): Promise<{ workspace: WorkspaceRecord; lease?: WorkspaceLease; snapshotUploadUrl: string; snapshotUrl?: string }> {
+    async createWorkspace(args: CreateWorkspaceArgs): Promise<{
+      workspace: WorkspaceRecord;
+      lease?: WorkspaceLease;
+      snapshotUploadUrl: string;
+      heartbeatUrl: string;
+      leaseHeartbeatMs: number;
+      maxSnapshotBytes: number;
+      snapshotUrl?: string;
+    }> {
       try {
         const created = await workspaces.create(args);
         return { ...created, ...snapshotUrls(created.workspace) };
@@ -565,9 +577,15 @@ export function orchestratorActivities(
       }
     },
     /** Claims a lease on an existing workspace and re-checks repository permissions. */
-    async claimWorkspaceLease(
-      args: ClaimWorkspaceArgs,
-    ): Promise<{ workspace: WorkspaceRecord; lease: WorkspaceLease; snapshotUploadUrl: string; snapshotUrl?: string }> {
+    async claimWorkspaceLease(args: ClaimWorkspaceArgs): Promise<{
+      workspace: WorkspaceRecord;
+      lease: WorkspaceLease;
+      snapshotUploadUrl: string;
+      heartbeatUrl: string;
+      leaseHeartbeatMs: number;
+      maxSnapshotBytes: number;
+      snapshotUrl?: string;
+    }> {
       try {
         const claimed = await workspaces.claimLease(args);
         return { ...claimed, ...snapshotUrls(claimed.workspace) };
@@ -576,9 +594,15 @@ export function orchestratorActivities(
       }
     },
     /** Verifies a parent-delegated lease handed down to a child workflow without claiming a new lease. */
-    async verifyWorkspaceLease(
-      args: VerifyWorkspaceLeaseArgs,
-    ): Promise<{ workspace: WorkspaceRecord; lease: WorkspaceLease; snapshotUploadUrl: string; snapshotUrl?: string }> {
+    async verifyWorkspaceLease(args: VerifyWorkspaceLeaseArgs): Promise<{
+      workspace: WorkspaceRecord;
+      lease: WorkspaceLease;
+      snapshotUploadUrl: string;
+      heartbeatUrl: string;
+      leaseHeartbeatMs: number;
+      maxSnapshotBytes: number;
+      snapshotUrl?: string;
+    }> {
       try {
         const verified = await workspaces.verifyLease(args);
         return { ...verified, ...snapshotUrls(verified.workspace) };

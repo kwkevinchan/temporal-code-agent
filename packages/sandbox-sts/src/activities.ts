@@ -6,6 +6,7 @@ import {
   MAX_MEMORY_CANDIDATE_CHARS,
   MAX_QUESTION_CHARS,
   parseMaxPatchBytes,
+  parseSnapshotMaxBytes,
   repoMemoryEnabled,
   type AgentResult,
   type PatchRef,
@@ -16,6 +17,7 @@ import {
   type SnapshotWorkspaceResult,
   type VerifyInput,
   type VerifyResult,
+  type WorkspaceActivityLease,
 } from '@temporal-code-agent/core/config';
 import { truncateHeadTail } from '@temporal-code-agent/core/truncate';
 import { isWorkspaceError } from '@temporal-code-agent/core/workspaceTypes';
@@ -148,12 +150,49 @@ async function uploadSnapshotArchive(
   return (await response.json()) as PatchRef;
 }
 
-/** Starts the periodic heartbeat and the immediate `queued` beat. Caller clears it in `finally`. */
-function startHeartbeat(context: ActivityContextLike, phase: string, everyMs: number) {
-  const timer = setInterval(() => context.heartbeat(phase), everyMs);
-  if (typeof timer.unref === 'function') timer.unref();
-  context.heartbeat('queued');
-  return () => clearInterval(timer);
+/**
+ * Starts the periodic Temporal activity heartbeat, the immediate `queued` beat,
+ * and (when a workspace lease is attached) a periodic HTTP lease heartbeat to
+ * the orchestrator proxy so long activities never lose their workspace lease.
+ * Caller clears it in `finally`.
+ */
+function startHeartbeat(
+  context: ActivityContextLike | undefined,
+  phase: string,
+  everyMs: number,
+  workspaceLease?: WorkspaceActivityLease,
+) {
+  let timer: ReturnType<typeof setInterval> | undefined;
+  if (context) {
+    timer = setInterval(() => context.heartbeat(phase), everyMs);
+    if (typeof timer.unref === 'function') timer.unref();
+    context.heartbeat('queued');
+  }
+
+  let leaseTimer: ReturnType<typeof setInterval> | undefined;
+  let leaseController: AbortController | undefined;
+  if (workspaceLease?.heartbeatUrl && workspaceLease.leaseId && workspaceLease.runKey) {
+    leaseController = new AbortController();
+    const leaseEveryMs = Math.max(50, workspaceLease.intervalMs || everyMs);
+    const sendLeaseBeat = () => {
+      void fetch(workspaceLease.heartbeatUrl, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${workspaceLease.runKey}`,
+          'x-workspace-lease-id': workspaceLease.leaseId,
+        },
+        signal: leaseController?.signal,
+      }).catch(() => {});
+    };
+    leaseTimer = setInterval(sendLeaseBeat, leaseEveryMs);
+    if (typeof leaseTimer.unref === 'function') leaseTimer.unref();
+  }
+
+  return () => {
+    if (timer) clearInterval(timer);
+    if (leaseTimer) clearInterval(leaseTimer);
+    leaseController?.abort();
+  };
 }
 
 function spawnQuiet(cmd: string, args: string[]) {
@@ -173,7 +212,23 @@ export function createSandboxActivities(deps: SandboxActivitiesDeps = {}) {
 
   return {
     async prepareWorkspace(input: PrepareInput): Promise<Prepared> {
-      return prepare(input);
+      let context: ActivityContextLike | undefined;
+      try {
+        context = getContext();
+      } catch {
+        context = undefined;
+      }
+      const stopHeartbeat = startHeartbeat(context, 'preparing', heartbeatMs, input.workspaceLease);
+      try {
+        return await prepare(input);
+      } catch (error) {
+        if (isWorkspaceError(error)) {
+          throw ApplicationFailure.nonRetryable(error.message, error.code);
+        }
+        throw error;
+      } finally {
+        stopHeartbeat();
+      }
     },
 
     async cleanupWorkspace(input: { path: string }): Promise<void> {
@@ -182,7 +237,7 @@ export function createSandboxActivities(deps: SandboxActivitiesDeps = {}) {
 
     async snapshotWorkspace(input: SnapshotWorkspaceInput): Promise<SnapshotWorkspaceResult> {
       const context = getContext();
-      const stopHeartbeat = startHeartbeat(context, 'snapshotting', heartbeatMs);
+      const stopHeartbeat = startHeartbeat(context, 'snapshotting', heartbeatMs, input.workspaceLease);
       try {
         await ensureWorktreeExists(input.path);
         const packed = await withLock(
@@ -193,7 +248,7 @@ export function createSandboxActivities(deps: SandboxActivitiesDeps = {}) {
               sessionId: input.sessionId,
               repo: input.repo,
               baseBranch: input.baseBranch,
-              maxBytes: input.maxBytes ?? parseMaxPatchBytes(process.env.MAX_PATCH_BYTES),
+              maxBytes: input.maxBytes ?? parseSnapshotMaxBytes(process.env),
               ...(deps.exportSession ? { exportSession: deps.exportSession } : {}),
             }),
           context.cancellationSignal,
@@ -224,7 +279,7 @@ export function createSandboxActivities(deps: SandboxActivitiesDeps = {}) {
 
     async verifyWorkspace(input: VerifyInput): Promise<VerifyResult> {
       const context = getContext();
-      const stopHeartbeat = startHeartbeat(context, 'verifying', heartbeatMs);
+      const stopHeartbeat = startHeartbeat(context, 'verifying', heartbeatMs, input.workspaceLease);
       try {
         await ensureWorktreeExists(input.path);
         const result = await withLock(
@@ -245,7 +300,7 @@ export function createSandboxActivities(deps: SandboxActivitiesDeps = {}) {
     async runAgent(input: RunAgentInput): Promise<AgentResult> {
       const writes = input.role === 'coder';
       const context = getContext();
-      const stopHeartbeat = startHeartbeat(context, 'running', heartbeatMs);
+      const stopHeartbeat = startHeartbeat(context, 'running', heartbeatMs, input.workspaceLease);
       let chmodApplied = false;
 
       try {

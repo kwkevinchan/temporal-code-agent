@@ -673,6 +673,24 @@ export class MemoryWorkspaceStore implements WorkspaceStore {
           `lease ${input.leaseId} on workspace ${input.workspaceId} is missing or expired`,
         );
       }
+      if (
+        input.expectedWorktreePath !== undefined &&
+        record.lease.worktreePath !== input.expectedWorktreePath
+      ) {
+        throw new WorkspaceError(
+          'workspace_lease_lost',
+          `worktree path does not match active lease binding on workspace ${input.workspaceId}`,
+        );
+      }
+      if (
+        input.expectedSandboxQueue !== undefined &&
+        record.lease.sandboxQueue !== input.expectedSandboxQueue
+      ) {
+        throw new WorkspaceError(
+          'workspace_lease_lost',
+          `sandbox queue does not match active lease binding on workspace ${input.workspaceId}`,
+        );
+      }
       return { workspace: copyWorkspace(record), lease: { ...record.lease } };
     });
   }

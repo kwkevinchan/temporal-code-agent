@@ -10,19 +10,19 @@ Workspaces are first-class orchestrator resources (`ws-<32 hex>`) that let multi
   - Resuming with an existing `workspaceId` verifies ownership (`owner` from verified caller identity), re-checks repository permissions, claims an exclusive lease, and restores the latest committed snapshot before running.
 - **Owner isolation**: Any lookup or mutation whose caller does not match the workspace's `owner` returns `workspace_not_found`, avoiding workspace id probing across users.
 - **Leases and parent delegation**:
-  - Leases live in the orchestrator store (`orchestrator_workspaces` in Postgres) and are renewed via activity heartbeats (`WORKSPACE_LEASE_HEARTBEAT_MS`, default 30 s; lease TTL `WORKSPACE_LEASE_TTL_MS`, default 2 min), independent of network traffic.
+  - Leases live in the orchestrator store (`orchestrator_workspaces` in Postgres) and are renewed continuously every `WORKSPACE_LEASE_HEARTBEAT_MS` (default 30 s; lease TTL `WORKSPACE_LEASE_TTL_MS`, default 2 min) both during long-running sandbox activities (`prepare`, `exec`, `verify`, `snapshot`) and during human, re-authentication, and write-approval waits.
   - Only one chain may hold an active lease at a time; a concurrent claimant receives `workspace_busy`.
-  - When a parent workflow delegates a step to a child `codeAgentWorkflow`, the parent passes both `workspace.workspaceId` and `workspace.leaseId` (and optionally `workspace.existingHandle`). The child validates the parent's lease via `verifyWorkspaceLease` instead of calling `claimWorkspaceLease`, so it never collides with `workspace_busy`, and leaves final snapshotting and lease release to the parent.
+  - When a parent workflow delegates a step to a child `codeAgentWorkflow`, the parent must pass `workspace.workspaceId`, `workspace.leaseId`, and `workspace.existingHandle` (including `id`, `path`, `sha`, and `sandboxQueue`). The child validates the parent's lease and its recorded `worktreePath` / `sandboxQueue` binding via `verifyWorkspaceLease` instead of calling `claimWorkspaceLease`, so it never collides with `workspace_busy` or creates a disconnected worktree, and leaves final snapshotting and lease release to the parent.
 - **Chain-end snapshots**:
-  - Snapshots are captured only when a chain ends (on success, failure, cancellation, or timeout), never mid-chain.
-  - Format: gzipped JSON envelope (`application/gzip`) stored in the orchestrator patch/blob store (`orchestrator_patches` in Postgres, respecting `WORKSPACE_SNAPSHOT_MAX_BYTES`, default 20 MiB).
+  - Snapshots are captured whenever a chain ends (on success, failure, cancellation, stop, or timeout — including exits while waiting for human input, re-authentication, or write approval), never mid-chain. When exiting from a wait where the run key was already revoked, the workflow issues a short-lived zero-token run key solely to authenticate snapshot upload and revokes it immediately afterward.
+  - Format: gzipped JSON envelope (`application/gzip`) stored in the orchestrator patch/blob store (`orchestrator_patches` in Postgres), governed by `WORKSPACE_SNAPSHOT_MAX_BYTES` (defaults to `MAX_PATCH_BYTES` / 20 MiB when unset, and overrides `MAX_PATCH_BYTES` independently even when configured larger).
   - Contents:
     - Git workspaces: `baseCommit` + binary `git diff` (staged, unstaged, and untracked files; excludes `.gitignore` entries and `.code-agent/question.md` / `.code-agent/memory.md`).
     - Scratch workspaces: relative file entries and modes (excludes `.git`, `node_modules`, `.gitignore` patterns, sidecars, and symlinks).
     - OpenCode session: `opencode session export <sessionId>` JSON.
   - If snapshot capture or upload fails (including `snapshot_too_large`), the previous committed snapshot is preserved untouched and the lease is still released.
 - **Cross-pod restoration**:
-  - Git diffs are re-applied with `git apply --binary` regardless of the new pod's worktree path.
+  - Git snapshots check out their recorded `baseCommit` (fetching it or including it in private-repo bundles when the base branch has moved forward) before applying the diff with `git apply --binary`, regardless of the new pod's worktree path. If `baseCommit` is no longer reachable, restore fails explicitly with `workspace_base_commit_missing`.
   - OpenCode sessions are restored via `opencode session import` and resumed explicitly with `opencode run -s <sessionId>` (never `--continue`, which matches by working directory).
 - **Lost in-progress worktrees**:
   - If an in-progress worktree disappears on the sandbox pod (for example, routing to a pod that does not have it), sandbox activities fail immediately with non-retryable `workspace_lost`. The workflow fails without auto-retrying, reports which step lost the worktree, and leaves the previous chain-end snapshot intact.
@@ -39,8 +39,9 @@ Workspaces are first-class orchestrator resources (`ws-<32 hex>`) that let multi
 | `workspace_busy` | Another execution currently holds a live lease on this workspace. |
 | `workspace_expired` | Workspace exceeded its idle TTL or admin hard lifetime (tombstone present). |
 | `workspace_destroyed` | Workspace was explicitly destroyed (tombstone present). |
-| `workspace_lease_lost` | Provided `leaseId` does not match the active lease or has already expired. |
+| `workspace_lease_lost` | Provided `leaseId` does not match the active lease, has already expired, or does not match the lease's bound `worktreePath` / `sandboxQueue`. |
 | `workspace_lost` | In-progress worktree disappeared on the sandbox pod; chain fails without auto-retry and keeps the previous snapshot. |
+| `workspace_base_commit_missing` | Snapshot's recorded `baseCommit` could not be found in the repository mirror or bundle during restore. |
 | `snapshot_too_large` | Gzipped snapshot exceeded `WORKSPACE_SNAPSHOT_MAX_BYTES`; previous snapshot is preserved. |
 | `workspace_repo_denied` | Repository permission re-check failed when resuming the workspace. |
 

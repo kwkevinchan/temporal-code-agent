@@ -168,7 +168,15 @@ export async function prepare(
       await writeFile(file, Buffer.from(await response.arrayBuffer()));
       try {
         if (!exists) await run('git', ['init', '--bare', '--quiet', mirror], { env: GIT_ENV });
-        await git(mirror, 'fetch', '--quiet', '--force', file, `refs/heads/${branch}:refs/heads/${branch}`);
+        const refspecs = [`refs/heads/${branch}:refs/heads/${branch}`];
+        const listed = await run('git', ['bundle', 'list-heads', file], { env: GIT_ENV }).catch(() => ({ stdout: '' }));
+        for (const line of listed.stdout.split('\n')) {
+          const ref = line.trim().split(/\s+/)[1];
+          if (ref && ref.startsWith('refs/code-agent-base/')) {
+            refspecs.push(`+${ref}:${ref}`);
+          }
+        }
+        await git(mirror, 'fetch', '--quiet', '--force', file, ...refspecs);
       } finally {
         await rm(file, { force: true });
       }
@@ -183,12 +191,12 @@ export async function prepare(
     await rm(path, { recursive: true, force: true });
     await git(mirror, 'worktree', 'add', '--detach', path, `refs/heads/${branch}`);
   });
-  const sha = (await git(path, 'rev-parse', 'HEAD')).stdout.trim();
   await writeFile(
     join(ROOT, 'sessions', input.workspaceKey, `${input.taskId}.source.json`),
     JSON.stringify({ repo, branch, ...(input.workspaceId ? { workspaceId: input.workspaceId } : {}) }),
   );
   const restored = await maybeDownloadAndRestoreSnapshot(path, input, restoreOptions);
+  const sha = (await git(path, 'rev-parse', 'HEAD')).stdout.trim();
   return { path, sha, ...restored };
 }
 

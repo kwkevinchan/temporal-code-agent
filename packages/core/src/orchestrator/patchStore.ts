@@ -21,6 +21,13 @@ export type PatchSaveOptions = {
   ttlMs?: number;
   /** When true, allows arbitrary non-empty binary payloads without UTF-8 whitespace trimming checks. */
   binary?: boolean;
+  /** Overrides the store-wide maxBytes limit for this entry (for example WORKSPACE_SNAPSHOT_MAX_BYTES). */
+  maxBytes?: number;
+};
+
+export type PatchReadOptions = {
+  /** Overrides the store-wide maxBytes validation bound when reading entries saved with a custom limit. */
+  maxBytes?: number;
 };
 
 export function newPatchRef(data: Buffer, maxBytes: number, options: Pick<PatchSaveOptions, 'binary'> = {}): PatchRef {
@@ -82,7 +89,7 @@ export class PatchStore {
   }
 
   async save(data: Buffer, options?: PatchSaveOptions): Promise<PatchRef> {
-    const ref = newPatchRef(data, this.maxBytes, options);
+    const ref = newPatchRef(data, options?.maxBytes ?? this.maxBytes, options);
     await mkdir(this.dir, { recursive: true });
     await writeFile(this.filePath(ref.id), data);
     if (options?.ttlMs !== undefined) {
@@ -95,8 +102,8 @@ export class PatchStore {
     return ref;
   }
 
-  async readVerified(ref: PatchRef): Promise<Buffer> {
-    checkPatchRef(ref, this.maxBytes);
+  async readVerified(ref: PatchRef, options?: PatchReadOptions): Promise<Buffer> {
+    checkPatchRef(ref, options?.maxBytes ?? this.maxBytes);
     const data = await readFile(this.filePath(ref.id));
     verifyPatchBytes(data, ref);
     return data;

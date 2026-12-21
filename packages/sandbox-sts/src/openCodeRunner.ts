@@ -105,6 +105,27 @@ export const DEFAULT_STS_BASH_ALLOWLIST: readonly string[] = [
   'false',
 ] as const;
 
+function commandDenyPatterns(cmd: string): string[] {
+  return [
+    cmd,
+    `${cmd} *`,
+    `*/${cmd}`,
+    `*/${cmd} *`,
+    `* ${cmd}`,
+    `* ${cmd} *`,
+    `*|${cmd}`,
+    `*|${cmd} *`,
+    `*;${cmd}`,
+    `*;${cmd} *`,
+    `*&&${cmd}`,
+    `*&&${cmd} *`,
+    `*||${cmd}`,
+    `*||${cmd} *`,
+    `*$(${cmd} *`,
+    `*\`${cmd} *`,
+  ];
+}
+
 /**
  * Patterns denied even when a command prefix matches the allowlist.
  * Placed after allow entries so OpenCode's last-match-wins rules block obvious
@@ -117,11 +138,11 @@ export const DEFAULT_STS_BASH_DENYLIST: readonly string[] = [
   '*/proc/*',
   '*/sys/*',
   '*/var/*',
-  '*curl *',
-  '*wget *',
-  '*ssh *',
-  '*scp *',
-  '*nc *',
+  ...commandDenyPatterns('curl'),
+  ...commandDenyPatterns('wget'),
+  ...commandDenyPatterns('ssh'),
+  ...commandDenyPatterns('scp'),
+  ...commandDenyPatterns('nc'),
   'env',
   'env *',
   'printenv*',

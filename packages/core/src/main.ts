@@ -125,7 +125,11 @@ export async function startOrchestrator(options: StartOrchestratorOptions = {}):
     upstreamAuth: llmAuth,
     model: llm.model,
     runKeyStore: stores.runKeys,
-    bundle: repoOn ? (repo, branch) => bundle(repo, branch, { skipReadableCheck: true }) : bundle,
+    bundle: (repo, branch, baseCommit) =>
+      bundle(repo, branch, {
+        ...(repoOn ? { skipReadableCheck: true } : {}),
+        ...(baseCommit ? { baseCommit } : {}),
+      }),
     savePatch: data => stores.patches.save(data),
     maxPatchBytes: stores.patches.maxBytes,
     workspaceSnapshots: {
@@ -140,6 +144,10 @@ export async function startOrchestrator(options: StartOrchestratorOptions = {}):
         const owner = await resolveRunOwner(runId);
         const latest = await workspaceService.readLatestSnapshot(workspaceId, owner);
         return latest?.archive;
+      },
+      heartbeat: async ({ runId, workspaceId, leaseId }) => {
+        const owner = await resolveRunOwner(runId);
+        return workspaceService.heartbeatLease({ workspaceId, owner, leaseId });
       },
     },
     mcp: mcpGateway,

@@ -1,4 +1,4 @@
-import { DEFAULT_MAX_PATCH_BYTES, parseMaxPatchBytes, type PatchRef } from '../config';
+import { DEFAULT_MAX_PATCH_BYTES, parseSnapshotMaxBytes, type PatchRef } from '../config';
 import {
   DEFAULT_WORKSPACE_IDLE_TTL_DAYS,
   DEFAULT_WORKSPACE_LEASE_HEARTBEAT_MS,
@@ -66,10 +66,7 @@ export function parseWorkspaceConfig(env: NodeJS.ProcessEnv = process.env): Work
       `WORKSPACE_LEASE_HEARTBEAT_MS (${leaseHeartbeatMs}) must be smaller than WORKSPACE_LEASE_TTL_MS (${leaseTtlMs})`,
     );
   }
-  const maxSnapshotBytes =
-    env.WORKSPACE_SNAPSHOT_MAX_BYTES && env.WORKSPACE_SNAPSHOT_MAX_BYTES.trim() !== ''
-      ? parsePositiveInt(env.WORKSPACE_SNAPSHOT_MAX_BYTES, 'WORKSPACE_SNAPSHOT_MAX_BYTES', DEFAULT_MAX_PATCH_BYTES)
-      : parseMaxPatchBytes(env.MAX_PATCH_BYTES);
+  const maxSnapshotBytes = parseSnapshotMaxBytes(env);
   return {
     idleTtlMs: idleDays * DAY_MS,
     maxLifetimeMs: maxLifetimeDays * DAY_MS,
@@ -126,6 +123,8 @@ export type VerifyWorkspaceLeaseArgs = {
   leaseId: string;
   repo?: string;
   baseBranch?: string;
+  expectedWorktreePath?: string;
+  expectedSandboxQueue?: string;
 };
 
 export type HeartbeatWorkspaceArgs = {
@@ -187,7 +186,7 @@ export class WorkspaceService {
       tombstoneTtlMs: DEFAULT_WORKSPACE_TOMBSTONE_DAYS * DAY_MS,
       leaseTtlMs: DEFAULT_WORKSPACE_LEASE_TTL_MS,
       leaseHeartbeatMs: DEFAULT_WORKSPACE_LEASE_HEARTBEAT_MS,
-      maxSnapshotBytes: Math.min(options.patches.maxBytes, DEFAULT_MAX_PATCH_BYTES),
+      maxSnapshotBytes: DEFAULT_MAX_PATCH_BYTES,
     };
     this.config = { ...defaults, ...options.config };
     this.workspaces = options.workspaces;
@@ -259,6 +258,8 @@ export class WorkspaceService {
   /**
    * Verifies a parent-delegated lease handed down to a child workflow without
    * claiming a new lease (preventing `workspace_busy` self-contention).
+   * When `expectedWorktreePath` / `expectedSandboxQueue` are supplied, they must
+   * match the live lease binding.
    */
   async verifyLease(args: VerifyWorkspaceLeaseArgs): Promise<{ workspace: WorkspaceRecord; lease: WorkspaceLease }> {
     const verified = await this.workspaces.verifyLease({
@@ -266,6 +267,8 @@ export class WorkspaceService {
       owner: args.owner,
       leaseId: args.leaseId,
       tombstoneTtlMs: this.config.tombstoneTtlMs,
+      ...(args.expectedWorktreePath !== undefined ? { expectedWorktreePath: args.expectedWorktreePath } : {}),
+      ...(args.expectedSandboxQueue !== undefined ? { expectedSandboxQueue: args.expectedSandboxQueue } : {}),
     });
     const repoToCheck = args.repo ?? verified.workspace.repo ?? verified.workspace.latestSnapshot?.repo;
     const branchToCheck = args.baseBranch ?? verified.workspace.baseBranch ?? verified.workspace.latestSnapshot?.baseBranch;
@@ -289,12 +292,13 @@ export class WorkspaceService {
   }
 
   /**
-   * Saves a raw gzip snapshot archive in the patch store, verifying size limits
-   * first (`snapshot_too_large`). Does not overwrite the workspace pointer yet;
-   * callers commit via {@link commitSnapshot} or {@link saveSnapshotBlob}.
+   * Saves a raw gzip snapshot archive in the patch store, enforcing
+   * `config.maxSnapshotBytes` independently of `MAX_PATCH_BYTES` (`snapshot_too_large`).
+   * Does not overwrite the workspace pointer yet; callers commit via
+   * {@link commitSnapshot} or {@link saveSnapshotBlob}.
    */
   async storeSnapshotBlob(archive: Buffer, ttlMs?: number): Promise<PatchRef> {
-    const limit = Math.min(this.config.maxSnapshotBytes, this.patches.maxBytes);
+    const limit = this.config.maxSnapshotBytes;
     if (archive.byteLength > limit) {
       throw new WorkspaceError(
         'snapshot_too_large',
@@ -307,6 +311,7 @@ export class WorkspaceService {
     return this.patches.save(archive, {
       binary: true,
       ttlMs: ttlMs ?? this.config.maxLifetimeMs,
+      maxBytes: limit,
     });
   }
 
@@ -377,7 +382,9 @@ export class WorkspaceService {
       throw new WorkspaceError('workspace_destroyed', `workspace ${workspaceId} has been destroyed`);
     }
     if (!record.latestSnapshot) return undefined;
-    const archive = await this.patches.readVerified(record.latestSnapshot.patchRef);
+    const archive = await this.patches.readVerified(record.latestSnapshot.patchRef, {
+      maxBytes: Math.max(this.config.maxSnapshotBytes, record.latestSnapshot.patchRef.bytes),
+    });
     return { meta: record.latestSnapshot, archive };
   }
 

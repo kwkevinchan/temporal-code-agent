@@ -305,6 +305,39 @@ function assertSafeRelativePath(workdir: string, relPosix: string): string {
   return full;
 }
 
+const COMMIT_SHA_RE = /^[0-9a-f]{40}$/;
+
+async function commitExists(workdir: string, sha: string): Promise<boolean> {
+  try {
+    await run('git', ['cat-file', '-e', `${sha}^{commit}`], { cwd: workdir, env: GIT_ENV });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function checkoutSnapshotBaseCommit(workdir: string, baseCommit: string): Promise<void> {
+  if (!COMMIT_SHA_RE.test(baseCommit)) {
+    throw new WorkspaceError('workspace_base_commit_missing', `invalid snapshot base commit: ${baseCommit}`);
+  }
+  const currentHead = (await run('git', ['rev-parse', 'HEAD'], { cwd: workdir, env: GIT_ENV })).stdout.trim();
+  if (currentHead === baseCommit) return;
+
+  let present = await commitExists(workdir, baseCommit);
+  if (!present) {
+    // Public mirrors have an origin remote; attempt to fetch the exact commit if not in the local mirror yet.
+    await run('git', ['fetch', '--quiet', 'origin', baseCommit], { cwd: workdir, env: GIT_ENV }).catch(() => {});
+    present = await commitExists(workdir, baseCommit);
+  }
+  if (!present) {
+    throw new WorkspaceError(
+      'workspace_base_commit_missing',
+      `snapshot base commit ${baseCommit} is not available in this repository`,
+    );
+  }
+  await run('git', ['checkout', '--quiet', '--detach', baseCommit], { cwd: workdir, env: GIT_ENV });
+}
+
 /**
  * Restores a gzipped workspace snapshot into `workdir` (which may be at a
  * different filesystem path or pod than where it was captured) and imports any
@@ -319,20 +352,25 @@ export async function restoreWorkspaceSnapshot(
   let appliedDiff = false;
   let restoredFiles = 0;
 
-  if (envelope.kind === 'git' && envelope.diffBase64) {
-    const patchBytes = Buffer.from(envelope.diffBase64, 'base64');
-    if (patchBytes.byteLength > 0) {
-      const tmpPatch = join(tmpdir(), `ws-restore-${randomBytes(8).toString('hex')}.patch`);
-      await writeFile(tmpPatch, patchBytes);
-      try {
-        await run('git', ['apply', '--binary', '--whitespace=nowarn', tmpPatch], {
-          cwd: options.workdir,
-          env: GIT_ENV,
-          maxBuffer: 16 << 20,
-        });
-        appliedDiff = true;
-      } finally {
-        await rm(tmpPatch, { force: true }).catch(() => {});
+  if (envelope.kind === 'git') {
+    if (envelope.baseCommit) {
+      await checkoutSnapshotBaseCommit(options.workdir, envelope.baseCommit);
+    }
+    if (envelope.diffBase64) {
+      const patchBytes = Buffer.from(envelope.diffBase64, 'base64');
+      if (patchBytes.byteLength > 0) {
+        const tmpPatch = join(tmpdir(), `ws-restore-${randomBytes(8).toString('hex')}.patch`);
+        await writeFile(tmpPatch, patchBytes);
+        try {
+          await run('git', ['apply', '--binary', '--whitespace=nowarn', tmpPatch], {
+            cwd: options.workdir,
+            env: GIT_ENV,
+            maxBuffer: 16 << 20,
+          });
+          appliedDiff = true;
+        } finally {
+          await rm(tmpPatch, { force: true }).catch(() => {});
+        }
       }
     }
   } else if (envelope.kind === 'scratch' && Array.isArray(envelope.files)) {

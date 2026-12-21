@@ -78,9 +78,9 @@ Scope and conventions:
 | `WORKSPACE_IDLE_TTL_DAYS` | `orchestrator` | `7` | Not set by chart | Days of inactivity before an active workspace transitions to an `expired` tombstone. See [Workspaces](./workspaces.md). | `v0.2.0` |
 | `WORKSPACE_MAX_LIFETIME_DAYS` | `orchestrator` | `30` | Not set by chart | Admin hard maximum lifetime in days from workspace creation regardless of heartbeats. See [Workspaces](./workspaces.md). | `v0.2.0` |
 | `WORKSPACE_TOMBSTONE_DAYS` | `orchestrator` | `30` | Not set by chart | Days to retain `expired` or `destroyed` workspace tombstones before purging them. See [Workspaces](./workspaces.md). | `v0.2.0` |
-| `WORKSPACE_LEASE_TTL_MS` | `orchestrator` | `120000` (2 min) | Not set by chart | Workspace lease TTL in milliseconds; leases must be renewed before expiry via activity heartbeats. | `v0.2.0` |
-| `WORKSPACE_LEASE_HEARTBEAT_MS` | `orchestrator` | `30000` (30 s) | Not set by chart | Expected heartbeat interval in milliseconds for renewing active workspace leases (must be smaller than `WORKSPACE_LEASE_TTL_MS`). | `v0.2.0` |
-| `WORKSPACE_SNAPSHOT_MAX_BYTES` | `orchestrator` | Value of `MAX_PATCH_BYTES` (`20971520`) | Not set by chart | Maximum gzipped workspace snapshot size in bytes; oversized snapshots fail with `snapshot_too_large` and preserve the previous snapshot. | `v0.2.0` |
+| `WORKSPACE_LEASE_TTL_MS` | `orchestrator` | `120000` (2 min) | Not set by chart | Workspace lease TTL in milliseconds; leases are renewed continuously during long activities and human/reauth/approval waits. | `v0.2.0` |
+| `WORKSPACE_LEASE_HEARTBEAT_MS` | `orchestrator` | `30000` (30 s) | Not set by chart | Heartbeat interval in milliseconds for renewing active workspace leases during activities and waits (must be smaller than `WORKSPACE_LEASE_TTL_MS`). | `v0.2.0` |
+| `WORKSPACE_SNAPSHOT_MAX_BYTES` | `orchestrator`, `sandbox` | Value of `MAX_PATCH_BYTES` (`20971520`) | Not set by chart | Maximum gzipped workspace snapshot size in bytes. Overrides `MAX_PATCH_BYTES` independently (whether larger or smaller) and falls back to `MAX_PATCH_BYTES` when unset; oversized snapshots fail with `snapshot_too_large` and preserve the previous snapshot. | `v0.2.0` |
 | `SANDBOX_BASH_EXTRA_ALLOW` | `sandbox` | Unset | Not set by chart | Optional comma-separated OpenCode bash command allowlist patterns appended to the STS soft guard allowlist (explicit deny rules still take precedence). See [Workspaces](./workspaces.md#sts-soft-guard-not-hard-isolation). | `v0.2.0` |
 
 ## Helm Chart Values Mapping

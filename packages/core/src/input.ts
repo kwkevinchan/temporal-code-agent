@@ -133,6 +133,13 @@ function parseWorkspaceInput(value: unknown): WorkspaceRunInput {
       ...(typeof h.sandboxQueue === 'string' && h.sandboxQueue.trim() ? { sandboxQueue: h.sandboxQueue.trim() } : {}),
     };
   }
+  if (out.leaseId) {
+    if (!out.existingHandle || !out.existingHandle.sandboxQueue) {
+      throw new Error(
+        'workspace.leaseId requires workspace.existingHandle with id, path, sha, and sandboxQueue',
+      );
+    }
+  }
   return out;
 }
 

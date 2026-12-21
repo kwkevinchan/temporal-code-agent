@@ -531,3 +531,110 @@ test('prepare handles multi-segment GitLab subgroup repos, colliding __ names, a
     await rm(seedDir, { recursive: true, force: true });
   }
 });
+
+test('prepare fetches bundled refs/code-agent-base/* to restore a git snapshot after base branch advances or force-pushes', async () => {
+  const { prepare } = await import('./workspace');
+  const { packWorkspaceSnapshot } = await import('./snapshot');
+  const { isWorkspaceError } = await import('@temporal-code-agent/core/workspaceTypes');
+  const seedDir = mkdtempSync(join(tmpdir(), 'ws-basecommit-'));
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'test',
+    GIT_AUTHOR_EMAIL: 'test@example.com',
+    GIT_COMMITTER_NAME: 'test',
+    GIT_COMMITTER_EMAIL: 'test@example.com',
+  };
+  try {
+    const repoDir = join(seedDir, 'origin');
+    await mkdir(repoDir, { recursive: true });
+    await run('git', ['init', '-q', '-b', 'main'], { cwd: repoDir, env: gitEnv });
+    await writeFile(join(repoDir, 'app.txt'), 'line1: base-v1\n');
+    await run('git', ['add', '-A'], { cwd: repoDir, env: gitEnv });
+    await run('git', ['commit', '-q', '-m', 'v1'], { cwd: repoDir, env: gitEnv });
+    const commit1 = (await run('git', ['rev-parse', 'HEAD'], { cwd: repoDir, env: gitEnv })).stdout.trim();
+
+    // Capture a snapshot editing line1 on top of commit1.
+    const snapWorktree = join(seedDir, 'snap-wt');
+    await run('git', ['clone', '-q', repoDir, snapWorktree], { env: gitEnv });
+    await writeFile(join(snapWorktree, 'app.txt'), 'line1: agent-edit-on-v1\n');
+    const packed = await packWorkspaceSnapshot({ workdir: snapWorktree, repo: 'org/priv', baseBranch: 'main' });
+    assert.equal(packed.envelope.baseCommit, commit1);
+
+    // Simulate main moving to a completely diverged orphan commit (so commit1 is NOT reachable from refs/heads/main).
+    await run('git', ['checkout', '-q', '--orphan', 'new-main'], { cwd: repoDir, env: gitEnv });
+    await writeFile(join(repoDir, 'app.txt'), 'line1: completely-rewritten-v2\n');
+    await run('git', ['add', '-A'], { cwd: repoDir, env: gitEnv });
+    await run('git', ['commit', '-q', '-m', 'rewritten main'], { cwd: repoDir, env: gitEnv });
+    await run('git', ['branch', '-M', 'new-main', 'main'], { cwd: repoDir, env: gitEnv });
+
+    // Bundle 1: includes refs/heads/main AND refs/code-agent-base/<commit1> (what orchestrator GitClient.bundle builds).
+    const bundleWithBase = join(seedDir, 'with-base.bundle');
+    await run('git', ['update-ref', `refs/code-agent-base/${commit1}`, commit1], { cwd: repoDir, env: gitEnv });
+    await run('git', ['bundle', 'create', bundleWithBase, 'refs/heads/main', `refs/code-agent-base/${commit1}`], {
+      cwd: repoDir,
+      env: gitEnv,
+    });
+    const bundleWithBaseBytes = await readFile(bundleWithBase);
+
+    // Bundle 2: only refs/heads/main (missing commit1) -> must fail with workspace_base_commit_missing.
+    const bundleWithoutBase = join(seedDir, 'without-base.bundle');
+    await run('git', ['bundle', 'create', bundleWithoutBase, 'refs/heads/main'], { cwd: repoDir, env: gitEnv });
+    const bundleWithoutBaseBytes = await readFile(bundleWithoutBase);
+
+    const server = createServer((req, res) => {
+      if (req.url === '/bundle-with-base') {
+        res.writeHead(200, { 'content-type': 'application/octet-stream' });
+        res.end(bundleWithBaseBytes);
+        return;
+      }
+      if (req.url === '/bundle-without-base') {
+        res.writeHead(200, { 'content-type': 'application/octet-stream' });
+        res.end(bundleWithoutBaseBytes);
+        return;
+      }
+      if (req.url === '/snapshot') {
+        res.writeHead(200, { 'content-type': 'application/gzip' });
+        res.end(packed.archive);
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as { port: number };
+    const url = (p: string) => `http://127.0.0.1:${port}${p}`;
+
+    try {
+      // Missing baseCommit in bundle -> explicit workspace_base_commit_missing error.
+      await assert.rejects(
+        prepare({
+          workspaceKey: 'privmissing',
+          repo: 'org/priv-missing',
+          baseBranch: 'main',
+          taskId: 'miss01',
+          bundleUrl: url('/bundle-without-base'),
+          snapshotUrl: url('/snapshot'),
+          runKey: 'rk',
+        }),
+        err => isWorkspaceError(err, 'workspace_base_commit_missing'),
+      );
+
+      // Bundle with refs/code-agent-base/<commit1> -> checks out commit1 and applies diff cleanly!
+      const prepared = await prepare({
+        workspaceKey: 'privok',
+        repo: 'org/priv-ok',
+        baseBranch: 'main',
+        taskId: 'ok01',
+        bundleUrl: url('/bundle-with-base'),
+        snapshotUrl: url('/snapshot'),
+        runKey: 'rk',
+      });
+      assert.equal(prepared.sha, commit1, 'Prepared.sha must reflect restored baseCommit');
+      assert.equal(await readFile(join(prepared.path, 'app.txt'), 'utf8'), 'line1: agent-edit-on-v1\n');
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close(err => (err ? reject(err) : resolve())));
+    }
+  } finally {
+    await rm(seedDir, { recursive: true, force: true });
+  }
+});
+

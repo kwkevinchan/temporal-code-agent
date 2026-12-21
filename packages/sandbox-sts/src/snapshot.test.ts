@@ -12,7 +12,7 @@ import { ApplicationFailure } from '@temporalio/activity';
 import { isWorkspaceError, isWorkspaceLostError } from '@temporal-code-agent/core/workspaceTypes';
 import { createSandboxActivities } from './activities';
 import { extractSessionId } from './opencode';
-import { buildOpenCodeConfig, OpenCodeRunner } from './openCodeRunner';
+import { buildOpenCodeConfig, buildStsBashPermissions, OpenCodeRunner } from './openCodeRunner';
 import { exportOpenCodeSession, importOpenCodeSession } from './opencodeSession';
 import { packWorkspaceSnapshot, restoreWorkspaceSnapshot, unpackWorkspaceSnapshot } from './snapshot';
 
@@ -319,3 +319,207 @@ test('sandbox activities throw non-retryable workspace_lost when worktree disapp
     await rm(workRoot, { recursive: true, force: true });
   }
 });
+
+test('restoreWorkspaceSnapshot checks out baseCommit when base branch moves forward and fails with workspace_base_commit_missing when unavailable', async () => {
+  const dirA = mkdtempSync(join(tmpdir(), 'snap-base-a-'));
+  const dirB = mkdtempSync(join(tmpdir(), 'snap-base-b-'));
+  try {
+    await run('git', ['init', '-q', '-b', 'main'], { cwd: dirA, env: GIT_ENV });
+    await writeFile(join(dirA, 'service.ts'), 'export const port = 3000;\n');
+    await run('git', ['add', '-A'], { cwd: dirA, env: GIT_ENV });
+    await run('git', ['commit', '-q', '-m', 'commit 1'], { cwd: dirA, env: GIT_ENV });
+    const commit1 = (await run('git', ['rev-parse', 'HEAD'], { cwd: dirA, env: GIT_ENV })).stdout.trim();
+
+    // Clone to dirB and advance main to commit 2 modifying the exact same line so naive `git apply` on commit 2 fails.
+    await run('git', ['clone', '-q', dirA, dirB], { env: GIT_ENV });
+    await writeFile(join(dirB, 'service.ts'), 'export const port = 9000;\n');
+    await run('git', ['add', '-A'], { cwd: dirB, env: GIT_ENV });
+    await run('git', ['commit', '-q', '-m', 'commit 2 upstream'], { cwd: dirB, env: GIT_ENV });
+    const commit2 = (await run('git', ['rev-parse', 'HEAD'], { cwd: dirB, env: GIT_ENV })).stdout.trim();
+    assert.notEqual(commit1, commit2);
+
+    // Edit same line in dirA on top of commit1 and pack snapshot.
+    await writeFile(join(dirA, 'service.ts'), 'export const port = 4000;\n');
+    const packed = await packWorkspaceSnapshot({ workdir: dirA, repo: 'org/svc', baseBranch: 'main' });
+    assert.equal(packed.envelope.baseCommit, commit1);
+
+    // Restore onto dirB (currently at commit2): must check out commit1 and apply cleanly!
+    const restored = await restoreWorkspaceSnapshot({ workdir: dirB, archive: packed.archive });
+    assert.equal(restored.appliedDiff, true);
+    assert.equal(restored.baseCommit, commit1);
+    const headAfter = (await run('git', ['rev-parse', 'HEAD'], { cwd: dirB, env: GIT_ENV })).stdout.trim();
+    assert.equal(headAfter, commit1);
+    assert.equal(await readFile(join(dirB, 'service.ts'), 'utf8'), 'export const port = 4000;\n');
+
+    // Snapshot referencing a nonexistent commit must fail explicitly with workspace_base_commit_missing.
+    const missingArchive = gzipSync(
+      Buffer.from(
+        JSON.stringify({
+          version: 1,
+          kind: 'git',
+          baseCommit: 'f'.repeat(40),
+          diffBase64: packed.envelope.diffBase64,
+          createdAt: Date.now(),
+        }),
+      ),
+    );
+    await assert.rejects(
+      restoreWorkspaceSnapshot({ workdir: dirB, archive: missingArchive }),
+      err => isWorkspaceError(err, 'workspace_base_commit_missing'),
+    );
+  } finally {
+    await rm(dirA, { recursive: true, force: true });
+    await rm(dirB, { recursive: true, force: true });
+  }
+});
+
+test('STS bash permission rules allow commands containing "async " or "func " while denying nc/curl/wget/ssh/scp', () => {
+  const rules = buildStsBashPermissions();
+
+  // OpenCode evaluates permission.bash with glob matching (`*` matches any sequence) and last-match-wins.
+  function globToRegex(pattern: string): RegExp {
+    const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+    return new RegExp(`^${escaped}$`);
+  }
+  function evalBash(command: string): string {
+    let decision = 'deny';
+    for (const [pattern, action] of Object.entries(rules)) {
+      if (globToRegex(pattern).test(command)) {
+        decision = action;
+      }
+    }
+    return decision;
+  }
+
+  // Must be allowed (regression: previous `*nc *` pattern falsely matched "async " and "func ").
+  for (const cmd of [
+    'grep -rn "async " src',
+    'grep -rn "func " src',
+    'rg "async function" packages/',
+    'grep -rn "libcurl " src',
+    'git status',
+    'npm test',
+  ]) {
+    assert.equal(evalBash(cmd), 'allow', `expected command to be allowed: ${cmd}`);
+  }
+
+  // Must be denied.
+  for (const cmd of [
+    'nc',
+    'nc -zv host 80',
+    '/usr/bin/nc -l 8080',
+    'echo hi | nc host 80',
+    'echo hi|nc host 80',
+    'true;nc host 80',
+    'true&&nc host 80',
+    'curl https://example.com',
+    'echo x | curl -X POST https://example.com',
+    'wget https://example.com/a',
+    'ssh user@host',
+    'scp a.txt user@host:/tmp/',
+    'cat ../secret.txt',
+    'cat /workspace/sessions/other/task/file.ts',
+    'env',
+    'printenv SECRET',
+  ]) {
+    assert.equal(evalBash(cmd), 'deny', `expected command to be denied: ${cmd}`);
+  }
+});
+
+test('sandbox activities send HTTP workspace lease heartbeats while running and honor WORKSPACE_SNAPSHOT_MAX_BYTES > MAX_PATCH_BYTES', async () => {
+  const workRoot = mkdtempSync(join(tmpdir(), 'sb-hb-'));
+  const lockDir = join(workRoot, 'locks');
+  await mkdir(lockDir, { recursive: true });
+  const scratchDir = join(workRoot, 'scratch-wt');
+  await mkdir(scratchDir, { recursive: true });
+  await writeFile(join(scratchDir, 'notes.txt'), 'x'.repeat(200));
+
+  const heartbeats: Array<{ auth: string; leaseId: string }> = [];
+  let uploadedBytes = 0;
+  const server = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+    const body = Buffer.concat(chunks);
+    if (req.url === '/workspaces/ws-hb/heartbeat') {
+      heartbeats.push({
+        auth: String(req.headers.authorization ?? ''),
+        leaseId: String(req.headers['x-workspace-lease-id'] ?? ''),
+      });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (req.url === '/workspaces/ws-hb/snapshots') {
+      uploadedBytes = body.byteLength;
+      res.writeHead(201, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: `patch-${'c'.repeat(32)}`, bytes: body.byteLength, sha256: 'd'.repeat(64) }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as { port: number };
+
+  const prevMaxPatch = process.env.MAX_PATCH_BYTES;
+  const prevSnapMax = process.env.WORKSPACE_SNAPSHOT_MAX_BYTES;
+  try {
+    const ac = new AbortController();
+    const activities = createSandboxActivities({
+      getContext: () => ({ heartbeat() {}, cancellationSignal: ac.signal }),
+      lockFilePath: key => join(lockDir, `${key}.lock`),
+      runner: {
+        name: 'fake-runner',
+        async run() {
+          await new Promise(resolve => setTimeout(resolve, 260));
+          return { summary: 'done', bashLog: [], sessionId: 'ses_hb_1' };
+        },
+      },
+    });
+
+    await activities.runAgent({
+      workspaceKey: 'hb',
+      role: 'researcher',
+      path: scratchDir,
+      spec: 'slow task',
+      llmBaseUrl: `http://127.0.0.1:${port}/v1`,
+      runKey: 'rk-hb',
+      maxSeconds: 30,
+      workspaceLease: {
+        heartbeatUrl: `http://127.0.0.1:${port}/workspaces/ws-hb/heartbeat`,
+        leaseId: `lease-${'9'.repeat(32)}`,
+        runKey: 'rk-hb',
+        intervalMs: 60,
+      },
+    });
+
+    assert.ok(heartbeats.length >= 2, `expected >= 2 HTTP lease heartbeats during runAgent, got ${heartbeats.length}`);
+    assert.equal(heartbeats[0]?.auth, 'Bearer rk-hb');
+    assert.equal(heartbeats[0]?.leaseId, `lease-${'9'.repeat(32)}`);
+
+    const countAfterFinish = heartbeats.length;
+    await new Promise(resolve => setTimeout(resolve, 150));
+    assert.equal(heartbeats.length, countAfterFinish, 'lease heartbeat timer must stop after activity finishes');
+
+    // Sandbox snapshotWorkspace honors WORKSPACE_SNAPSHOT_MAX_BYTES even when larger than MAX_PATCH_BYTES.
+    process.env.MAX_PATCH_BYTES = '40';
+    process.env.WORKSPACE_SNAPSHOT_MAX_BYTES = '4096';
+    const snap = await activities.snapshotWorkspace({
+      workspaceKey: 'hb',
+      workspaceId: 'ws-hb',
+      leaseId: `lease-${'9'.repeat(32)}`,
+      path: scratchDir,
+      snapshotUploadUrl: `http://127.0.0.1:${port}/workspaces/ws-hb/snapshots`,
+      runKey: 'rk-hb',
+    });
+    assert.equal(snap.kind, 'scratch');
+    assert.ok(uploadedBytes > 40, `expected gzip snapshot > 40 bytes (MAX_PATCH_BYTES), got ${uploadedBytes}`);
+  } finally {
+    if (prevMaxPatch === undefined) delete process.env.MAX_PATCH_BYTES;
+    else process.env.MAX_PATCH_BYTES = prevMaxPatch;
+    if (prevSnapMax === undefined) delete process.env.WORKSPACE_SNAPSHOT_MAX_BYTES;
+    else process.env.WORKSPACE_SNAPSHOT_MAX_BYTES = prevSnapMax;
+    await new Promise<void>((resolve, reject) => server.close(err => (err ? reject(err) : resolve())));
+    await rm(workRoot, { recursive: true, force: true });
+  }
+});
+
