@@ -1,4 +1,6 @@
 import { strict as assert } from 'node:assert';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { TestWorkflowEnvironment } from '@temporalio/testing';
 import { bundleWorkflowCode, Worker, type WorkflowBundleWithSourceMap } from '@temporalio/worker';
@@ -16,9 +18,16 @@ import {
   type WorkflowContract,
 } from './delegationTypes';
 import { orchestratorActivities } from './orchestrator/activities';
-import { createTemporalQuotaClient, parseDelegationConfig } from './orchestrator/delegationActivities';
+import {
+  createDelegationAddStepHandler,
+  createTemporalQuotaClient,
+  parseDelegationConfig,
+} from './orchestrator/delegationActivities';
+import { withReplayProtection, type GrantVerifier } from './orchestrator/grant';
+import { McpGateway } from './orchestrator/mcp/gateway';
 import { encryptTicket } from './orchestrator/mcp/ticket';
 import { TokenExchangeService, type TokenExchangeAdapter } from './orchestrator/mcp/tokenExchange';
+import { LlmProxy } from './orchestrator/proxy';
 import { createMemoryOrchestratorStores } from './orchestrator/store/memory';
 import { WorkspaceService } from './orchestrator/workspace';
 import type { SandboxHandle } from './sandbox/provider';
@@ -31,7 +40,12 @@ function fakeJwt(payload: Record<string, unknown>): string {
   return `${header}.${body}.sig`;
 }
 
-function makeOfflineTicket(workflowId: string, owner: string, refreshToken: string): string {
+function makeOfflineTicket(
+  workflowId: string,
+  owner: string,
+  refreshToken: string,
+  expSeconds = Math.floor(Date.now() / 1000) + 24 * 3600,
+): string {
   return encryptTicket(
     EXCHANGE_KEY,
     {
@@ -39,7 +53,7 @@ function makeOfflineTicket(workflowId: string, owner: string, refreshToken: stri
       enc: 'A256GCM',
       workflowId,
       requestedBy: owner,
-      exp: Math.floor(Date.now() / 1000) + 24 * 3600,
+      exp: expSeconds,
       trigger: 'user',
     },
     { refreshToken },
@@ -85,7 +99,7 @@ let workflowBundle: WorkflowBundleWithSourceMap;
 
 before(async () => {
   workflowBundle = await bundleWorkflowCode({
-    workflowsPath: require.resolve('./delegation.testWorkflows'),
+    workflowsPath: require.resolve('../test/delegationWorkflows.js'),
   });
 });
 
@@ -102,8 +116,13 @@ async function withWorker<T>(
     }) => Promise<void> | void;
     onRevoke?: (runId: string) => void;
     revokeTokensPerCall?: number;
+    revokeTokensSequence?: number[];
     toolCallsPerRun?: () => number;
     snapshotThrows?: boolean;
+    envConfig?: Record<string, string>;
+    useRealProxy?: boolean;
+    grantVerifier?: (stores: ReturnType<typeof createMemoryOrchestratorStores>) => GrantVerifier;
+    syncTimeWithTemporal?: boolean;
   },
   fn: (ctx: {
     env: TestWorkflowEnvironment;
@@ -115,11 +134,20 @@ async function withWorker<T>(
     revokedOfflineTokens: string[];
     snapshotsTaken: number;
     taskQueue: string;
+    proxyBaseUrl?: string;
+    mcpUrl?: string;
+    syncClock: () => Promise<number>;
   }) => Promise<T>,
 ): Promise<T> {
   const env = await TestWorkflowEnvironment.createTimeSkipping();
   const taskQueue = ORCHESTRATOR_QUEUE;
-  const stores = createMemoryOrchestratorStores();
+  let syncedNow = await env.currentTimeMs();
+  const syncClock = async () => {
+    syncedNow = await env.currentTimeMs();
+    return syncedNow;
+  };
+  const nowFn = options.syncTimeWithTemporal ? () => syncedNow : Date.now;
+  const stores = createMemoryOrchestratorStores({ now: nowFn });
   const workspaces = new WorkspaceService({
     workspaces: stores.workspaces,
     patches: stores.patches,
@@ -136,7 +164,7 @@ async function withWorker<T>(
     async refreshToken() {
       rotateSeq += 1;
       return {
-        accessToken: fakeJwt({ sub: 'user:default/alice', exp: Math.floor(Date.now() / 1000) + 3600 }),
+        accessToken: fakeJwt({ sub: 'user:default/alice', exp: Math.floor(nowFn() / 1000) + 3600 }),
         refreshToken: `SECRET_ROTATED_RT_${rotateSeq}`,
         expiresIn: 3600,
       };
@@ -147,7 +175,7 @@ async function withWorker<T>(
     async exchangeSecondaryToken() {
       return {
         token: fakeJwt({ sub: 'user:default/alice', scope: 'backstage-actions:read backstage-actions:write' }),
-        expiresAt: Math.floor(Date.now() / 1000) + 3600,
+        expiresAt: Math.floor(nowFn() / 1000) + 3600,
       };
     },
     async revokeToken(rt) {
@@ -160,26 +188,85 @@ async function withWorker<T>(
     config: { key: EXCHANGE_KEY, refreshIntervalMs: 60_000, ticketLifetimeSeconds: 300 },
     adapter,
     runs: stores.runs,
+    now: nowFn,
   });
 
-  const baseActivities = orchestratorActivities(
-    undefined,
-    'http://orchestrator:8080/v1',
-    {
-      async verify(args) {
-        return {
-          verified: true,
-          jti: `jti-${args.runId}`,
-          requestedBy: args.requestedBy ?? 'user:default/alice',
-          approvedBy: args.approvedBy ?? 'user:default/alice',
-          expiresAt: '2099-01-01T00:00:00Z',
+  const quotaClient = createTemporalQuotaClient(env.client);
+  let proxy: LlmProxy | undefined;
+  let proxyBaseUrl: string | undefined;
+  let mcpUrl: string | undefined;
+  let mcpRuntime:
+    | {
+        config: {
+          upstreams: [];
+          access: { default: 'all'; unverified: [] };
+          limits: { maxCallsPerRun: number; maxRunBytes: number; maxResponseBytes: number; timeoutMs: number };
         };
+        publicUrl: string;
+      }
+    | undefined;
+
+  if (options.useRealProxy) {
+    const delegationAddStep = createDelegationAddStepHandler({
+      runStore: stores.runs,
+      quotaClient,
+    });
+    const mcpConfig = {
+      upstreams: [] as [],
+      access: { default: 'all' as const, unverified: [] as [] },
+      limits: { maxCallsPerRun: 40, maxRunBytes: 1_000_000, maxResponseBytes: 100_000, timeoutMs: 5000 },
+    };
+    const gateway = new McpGateway({
+      config: mcpConfig,
+      runs: {
+        async get(id) {
+          const rec = await stores.runs.find(id, { includeExpired: true });
+          if (!rec) return undefined;
+          return { initiator: rec.initiator, verified: rec.verified, trigger: rec.trigger, upstreams: rec.upstreams };
+        },
       },
-    },
+      calls: stores.mcpCalls,
+      runStore: stores.runs,
+      exchange,
+      now: nowFn,
+      delegationAddStep,
+    });
+    proxy = new LlmProxy({
+      upstreamBaseUrl: 'http://127.0.0.1:1/v1',
+      upstreamKey: 'test-key',
+      model: 'test-model',
+      runKeyStore: stores.runKeys,
+      mcp: gateway,
+      delegationAddStep,
+    });
+    const port = await proxy.listen(0, '127.0.0.1');
+    proxyBaseUrl = `http://127.0.0.1:${port}`;
+    mcpUrl = `${proxyBaseUrl}/mcp`;
+    mcpRuntime = { config: mcpConfig, publicUrl: mcpUrl };
+  }
+
+  const grantVerifier: GrantVerifier = options.grantVerifier
+    ? options.grantVerifier(stores)
+    : {
+        async verify(args) {
+          return {
+            verified: true,
+            jti: `jti-${args.runId}`,
+            requestedBy: args.requestedBy ?? 'user:default/alice',
+            approvedBy: args.approvedBy ?? 'user:default/alice',
+            expiresAt: '2099-01-01T00:00:00Z',
+          };
+        },
+      };
+
+  const baseActivities = orchestratorActivities(
+    proxy,
+    proxyBaseUrl ? `${proxyBaseUrl}/v1` : 'http://orchestrator:8080/v1',
+    grantVerifier,
     stores.patches,
     undefined,
     {},
-    undefined,
+    mcpRuntime,
     stores.runs,
     exchange,
     undefined,
@@ -188,9 +275,12 @@ async function withWorker<T>(
       runStore: stores.runs,
       exchange,
       mcpCalls: stores.mcpCalls,
-      quotaClient: createTemporalQuotaClient(env.client),
+      quotaClient,
+      jtiStore: stores.jtis,
+      now: nowFn,
       config: parseDelegationConfig({
         DELEGATION_BACKSTAGE_BASE_URL: 'http://backstage.test:7007',
+        ...(options.envConfig ?? {}),
       }),
       fetchImpl: (async (_url, init) => {
         const parsed = JSON.parse(String(init?.body ?? '{}')) as { input: { delegationId: string; owner: string } };
@@ -202,20 +292,54 @@ async function withWorker<T>(
 
   let issuedSeq = 0;
   let accumulatedTokens = 0;
+  let revokeIdx = 0;
   const activities = {
     ...baseActivities,
-    async issueRunKey(_args: Parameters<typeof baseActivities.issueRunKey>[0]) {
-      issuedSeq += 1;
-      return { key: `rk-test-${issuedSeq}`, baseUrl: 'http://orchestrator:8080/v1' };
-    },
-    async revokeRunKey() {
-      accumulatedTokens += options.revokeTokensPerCall ?? 100;
-      return { usedTokens: accumulatedTokens };
-    },
-    async runToolCallCount() {
-      return { calls: options.toolCallsPerRun ? options.toolCallsPerRun() : 1, bytes: 0 };
-    },
+    ...(options.syncTimeWithTemporal
+      ? {
+          async acceptDelegationAuth(args: Parameters<typeof baseActivities.acceptDelegationAuth>[0]) {
+            await syncClock();
+            return baseActivities.acceptDelegationAuth(args);
+          },
+          async extendDelegationRunExpiry(args: Parameters<typeof baseActivities.extendDelegationRunExpiry>[0]) {
+            await syncClock();
+            return baseActivities.extendDelegationRunExpiry(args);
+          },
+          async createWorkspace(args: Parameters<typeof baseActivities.createWorkspace>[0]) {
+            await syncClock();
+            return baseActivities.createWorkspace(args);
+          },
+          async heartbeatWorkspaceLease(args: Parameters<typeof baseActivities.heartbeatWorkspaceLease>[0]) {
+            await syncClock();
+            return baseActivities.heartbeatWorkspaceLease(args);
+          },
+          async releaseWorkspaceLease(args: Parameters<typeof baseActivities.releaseWorkspaceLease>[0]) {
+            await syncClock();
+            return baseActivities.releaseWorkspaceLease(args);
+          },
+        }
+      : {}),
+    ...(options.useRealProxy
+      ? {}
+      : {
+          async issueRunKey(_args: Parameters<typeof baseActivities.issueRunKey>[0]) {
+            issuedSeq += 1;
+            return { key: `rk-test-${issuedSeq}`, baseUrl: 'http://orchestrator:8080/v1' };
+          },
+          async revokeRunKey() {
+            const delta =
+              options.revokeTokensSequence && revokeIdx < options.revokeTokensSequence.length
+                ? options.revokeTokensSequence[revokeIdx++]
+                : (options.revokeTokensPerCall ?? 100);
+            accumulatedTokens += delta;
+            return { usedTokens: accumulatedTokens };
+          },
+          async runToolCallCount() {
+            return { calls: options.toolCallsPerRun ? options.toolCallsPerRun() : 1, bytes: 0 };
+          },
+        }),
     async deliverDelegationResult(args: Parameters<typeof baseActivities.deliverDelegationResult>[0]) {
+      if (options.syncTimeWithTemporal) await syncClock();
       eventLog.push(`deliverStart:${args.result.delegationId}`);
       if (options.onDeliver) {
         await options.onDeliver({ runId: args.runId, owner: args.owner, result: args.result, env });
@@ -223,6 +347,7 @@ async function withWorker<T>(
       return baseActivities.deliverDelegationResult(args);
     },
     async revokeDelegationAuth(args: { runId: string }) {
+      if (options.syncTimeWithTemporal) await syncClock();
       eventLog.push(`revokeAuth:${args.runId}`);
       options.onRevoke?.(args.runId);
       return baseActivities.revokeDelegationAuth(args);
@@ -258,7 +383,7 @@ async function withWorker<T>(
         kind: 'scratch',
         opencodeSessionId: input.sessionId,
         compression: 'gzip',
-        createdAt: Date.now(),
+        createdAt: nowFn(),
       };
     },
     async testSandboxKill(_handle: SandboxHandle): Promise<void> {},
@@ -285,9 +410,13 @@ async function withWorker<T>(
           return snapshotsTaken;
         },
         taskQueue,
+        ...(proxyBaseUrl ? { proxyBaseUrl } : {}),
+        ...(mcpUrl ? { mcpUrl } : {}),
+        syncClock,
       }),
     );
   } finally {
+    if (proxy) await proxy.close();
     await stores.close();
     await env.teardown();
   }
@@ -891,4 +1020,542 @@ test('Temporal time-skipping: per-user FIFO quota (max 2 concurrent, cancel whil
     assert.deepEqual(qAfter.active, []);
     assert.deepEqual(qAfter.queue, []);
   });
+});
+
+test('delegationWorkflow -> real codeAgentWorkflow child handoff: contract validation, replay-protected verifyGrant, acceptTicket, verifyWorkspaceLease, and child toolCalls reporting', async () => {
+  const repoRoot = join(__dirname, '..', '..', '..');
+  const codeAgentContract = JSON.parse(
+    readFileSync(join(repoRoot, 'contracts', 'code-agent.contract.json'), 'utf8'),
+  ) as WorkflowContract;
+
+  const workflowId = 'wf-parent-real-code-agent';
+  const parentTicket = makeOfflineTicket(workflowId, 'user:default/alice', 'SECRET_CHILD_HANDOFF_RT');
+  let childExecRunId: string | undefined;
+
+  await withWorker(
+    {
+      useRealProxy: true,
+      grantVerifier: stores =>
+        withReplayProtection(
+          {
+            async verify(args) {
+              assert.equal(args.grant, 'parent-grant-token-once');
+              return {
+                verified: true,
+                jti: 'parent-jti-once',
+                requestedBy: 'user:default/alice',
+                approvedBy: 'user:default/alice',
+                expiresAt: '2099-01-01T00:00:00Z',
+              };
+            },
+          },
+          { jtiStore: stores.jtis },
+        ),
+      onExec: async (_handle, input) => {
+        // Record 3 real MCP calls under the child codeAgentWorkflow runId to verify toolCalls propagation.
+        const record = await activeStores.runKeys.findByKey(input.runKey);
+        assert.ok(record, 'child run key must be live in runKeyStore');
+        childExecRunId = record.runId;
+        for (let i = 0; i < 3; i++) {
+          await activeStores.mcpCalls.append({
+            runId: record.runId,
+            initiator: 'user:default/alice',
+            upstream: 'stub',
+            tool: 'search',
+            params: {},
+            resultCount: 1,
+            bytes: 16,
+            durationMs: 5,
+            outcome: 'success',
+          });
+        }
+        return { summary: 'child code-agent finished', artifacts: [], sessionId: 'ses_child_real' };
+      },
+    },
+    async ctx => {
+      activeStores = ctx.stores;
+      const result = (await ctx.env.client.workflow.execute('delegationWorkflow', {
+        taskQueue: ctx.taskQueue,
+        workflowId,
+        args: [
+          {
+            delegationId: workflowId,
+            owner: 'user:default/alice',
+            workspaceKey: 'alice',
+            brief: { instructions: 'handoff to real code-agent child' },
+            quota: { exempt: true },
+            delegation: {
+              requestedBy: 'user:default/alice',
+              approvedBy: 'user:default/alice',
+              grant: 'parent-grant-token-once',
+              ticket: parentTicket,
+            },
+            steps: [
+              {
+                id: 'code-step',
+                title: 'Run code-agent child',
+                kind: 'workflow',
+                entityRef: 'temporalworkflow:default/code-agent',
+                target: {
+                  entityRef: 'temporalworkflow:default/code-agent',
+                  workflowType: 'codeAgentWorkflow',
+                  taskQueue: ctx.taskQueue,
+                  operation: 'execute',
+                  contract: codeAgentContract,
+                  passWorkspaceLease: true,
+                },
+                input: {
+                  role: 'researcher',
+                  workspaceKey: 'alice',
+                  spec: 'inspect repository layout',
+                },
+              },
+            ],
+          } satisfies DelegationWorkflowInput,
+        ],
+      })) as DelegationFinalResult;
+
+      assert.equal(result.status, 'completed', `expected completed, got ${result.status} (${result.reason}): ${JSON.stringify(result.steps)}`);
+      assert.equal(result.steps.length, 1);
+      assert.equal(result.steps[0].status, 'completed');
+      assert.equal(result.steps[0].toolCalls, 3);
+      assert.equal(result.toolCalls, 3);
+      assert.ok(childExecRunId && childExecRunId.startsWith(`${workflowId}/step-1-code-step/`));
+    },
+  );
+});
+
+let activeStores!: ReturnType<typeof createMemoryOrchestratorStores>;
+
+test('Temporal time-skipping: userQuotaWorkflow liveness check evicts force-terminated active delegations and unblocks queued waiter', async () => {
+  const owner = 'user:default/quota-liveness-user';
+  const qId = quotaWorkflowIdFor(owner);
+
+  await withWorker({}, async ctx => {
+    const startChain = (workflowId: string, requiresApproval: boolean) =>
+      ctx.env.client.workflow.start('delegationWorkflow', {
+        taskQueue: ctx.taskQueue,
+        workflowId,
+        args: [
+          {
+            delegationId: workflowId,
+            owner,
+            workspaceKey: 'alice',
+            brief: { instructions: `chain ${workflowId}` },
+            steps: [
+              {
+                id: 's1',
+                title: `step ${workflowId}`,
+                kind: 'workflow',
+                requiresApproval,
+                entityRef: 'temporalworkflow:default/echo',
+                target: { entityRef: 'temporalworkflow:default/echo', workflowType: 'echoChildWorkflow', taskQueue: ctx.taskQueue },
+                input: { label: workflowId },
+              },
+            ],
+          } satisfies DelegationWorkflowInput,
+        ],
+      });
+
+    const c1 = await startChain('wf-live-1', true);
+    const c2 = await startChain('wf-live-2', true);
+    while ((await c1.query(delegationStatus)).waitingForApproval?.stepId !== 's1') await new Promise(r => setTimeout(r, 20));
+    while ((await c2.query(delegationStatus)).waitingForApproval?.stepId !== 's1') await new Promise(r => setTimeout(r, 20));
+
+    const c3 = await startChain('wf-live-3', false);
+    while (!(await ctx.env.client.workflow.getHandle(qId).query(quotaState)).queue.includes('wf-live-3')) {
+      await new Promise(r => setTimeout(r, 20));
+    }
+
+    // Force-terminate both active workflows so releaseQuotaSlot is NEVER called!
+    await c1.terminate('simulated force termination 1');
+    await c2.terminate('simulated force termination 2');
+
+    // Advance past the 5-minute liveness check interval: quota workflow must evict c1 & c2 and promote c3!
+    await ctx.env.sleep('6 minutes');
+    const c3Res = (await c3.result()) as DelegationFinalResult;
+    assert.equal(c3Res.status, 'completed');
+
+    const qAfter = await ctx.env.client.workflow.getHandle(qId).query(quotaState);
+    assert.deepEqual(qAfter.active, []);
+    assert.deepEqual(qAfter.queue, []);
+  });
+});
+
+test('Temporal: DELEGATION_MAX_CONCURRENT_PER_USER env var takes effect when quota.maxConcurrent is omitted', async () => {
+  const owner = 'user:default/quota-env-3-user';
+  const qId = quotaWorkflowIdFor(owner);
+
+  await withWorker({ envConfig: { DELEGATION_MAX_CONCURRENT_PER_USER: '3' } }, async ctx => {
+    const startChain = (workflowId: string) =>
+      ctx.env.client.workflow.start('delegationWorkflow', {
+        taskQueue: ctx.taskQueue,
+        workflowId,
+        args: [
+          {
+            delegationId: workflowId,
+            owner,
+            workspaceKey: 'alice',
+            brief: { instructions: `chain ${workflowId}` },
+            steps: [
+              {
+                id: 's1',
+                title: `step ${workflowId}`,
+                kind: 'workflow',
+                requiresApproval: true,
+                entityRef: 'temporalworkflow:default/echo',
+                target: { entityRef: 'temporalworkflow:default/echo', workflowType: 'echoChildWorkflow', taskQueue: ctx.taskQueue },
+                input: { label: workflowId },
+              },
+            ],
+          } satisfies DelegationWorkflowInput,
+        ],
+      });
+
+    const c1 = await startChain('wf-env3-1');
+    const c2 = await startChain('wf-env3-2');
+    const c3 = await startChain('wf-env3-3');
+    while ((await c1.query(delegationStatus)).waitingForApproval?.stepId !== 's1') await new Promise(r => setTimeout(r, 20));
+    while ((await c2.query(delegationStatus)).waitingForApproval?.stepId !== 's1') await new Promise(r => setTimeout(r, 20));
+    while ((await c3.query(delegationStatus)).waitingForApproval?.stepId !== 's1') await new Promise(r => setTimeout(r, 20));
+
+    const q = await ctx.env.client.workflow.getHandle(qId).query(quotaState);
+    assert.equal(q.maxConcurrent, 3);
+    assert.equal(q.active.length, 3);
+    assert.deepEqual(q.queue, []);
+
+    for (const h of [c1, c2, c3]) {
+      await h.executeUpdate(approveStep, { args: [{ stepId: 's1', decision: 'approve' }] });
+      assert.equal(((await h.result()) as DelegationFinalResult).status, 'completed');
+    }
+  });
+});
+
+test('Temporal: interleaved child + agent token accounting accumulates both without undercounting and trips budget', async () => {
+  await withWorker({ revokeTokensSequence: [30_000, 15_000] }, async ctx => {
+    const result = (await ctx.env.client.workflow.execute('delegationWorkflow', {
+      taskQueue: ctx.taskQueue,
+      workflowId: 'wf-interleaved-tokens',
+      args: [
+        {
+          owner: 'user:default/alice',
+          workspaceKey: 'alice',
+          brief: { instructions: 'interleaved token budget' },
+          quota: { exempt: true },
+          limits: { maxTokens: 100_000 },
+          steps: [
+            {
+              id: 'child-60k',
+              title: 'Child uses 60k',
+              kind: 'workflow',
+              entityRef: 'temporalworkflow:default/echo',
+              target: { entityRef: 'temporalworkflow:default/echo', workflowType: 'echoChildWorkflow', taskQueue: ctx.taskQueue },
+              input: { label: 'c1', usedTokens: 60_000 },
+            },
+            {
+              id: 'agent-30k',
+              title: 'Agent uses 30k',
+              kind: 'agent',
+              instructions: 'step 2',
+            },
+            {
+              id: 'agent-15k',
+              title: 'Agent uses 15k (trips 100k)',
+              kind: 'agent',
+              instructions: 'step 3',
+            },
+            {
+              id: 'never-reached',
+              title: 'Never reached',
+              kind: 'agent',
+              instructions: 'step 4',
+            },
+          ],
+        } satisfies DelegationWorkflowInput,
+      ],
+    })) as DelegationFinalResult;
+
+    assert.equal(result.status, 'failed');
+    assert.equal(result.reason, 'token_budget_exceeded');
+    assert.equal(result.steps.length, 3);
+    assert.equal(result.steps[0].usedTokens, 60_000);
+    assert.equal(result.steps[1].usedTokens, 30_000);
+    assert.equal(result.steps[2].usedTokens, 15_000);
+    assert.equal(result.usedTokens, 105_000);
+  });
+});
+
+test('Temporal time-skipping: runStore expiry is extended across 7h quota wait + 20h approval wait so delivery and revocation succeed', async () => {
+  const owner = 'user:default/alice';
+  const qId = quotaWorkflowIdFor(owner);
+
+  await withWorker({ syncTimeWithTemporal: true }, async ctx => {
+    const startMs = await ctx.syncClock();
+
+    // Occupy both quota slots with 2 blockers so our target chain sits in the queue for 7h.
+    const startBlocker = (id: string) =>
+      ctx.env.client.workflow.start('delegationWorkflow', {
+        taskQueue: ctx.taskQueue,
+        workflowId: id,
+        args: [
+          {
+            delegationId: id,
+            owner,
+            workspaceKey: 'alice',
+            brief: { instructions: id },
+            steps: [
+              {
+                id: 'b1',
+                title: 'block',
+                kind: 'workflow',
+                requiresApproval: true,
+                entityRef: 'temporalworkflow:default/echo',
+                target: { entityRef: 'temporalworkflow:default/echo', workflowType: 'echoChildWorkflow', taskQueue: ctx.taskQueue },
+                input: { label: id },
+              },
+            ],
+          } satisfies DelegationWorkflowInput,
+        ],
+      });
+
+    const b1 = await startBlocker('wf-ttl-b1');
+    const b2 = await startBlocker('wf-ttl-b2');
+    while ((await b1.query(delegationStatus)).waitingForApproval?.stepId !== 'b1') await new Promise(r => setTimeout(r, 20));
+    while ((await b2.query(delegationStatus)).waitingForApproval?.stepId !== 'b1') await new Promise(r => setTimeout(r, 20));
+
+    const wfId = 'wf-ttl-long-wait';
+    const ticket = makeOfflineTicket(wfId, owner, 'SECRET_27H_RT', Math.floor(startMs / 1000) + 72 * 3600);
+    const target = await ctx.env.client.workflow.start('delegationWorkflow', {
+      taskQueue: ctx.taskQueue,
+      workflowId: wfId,
+      args: [
+        {
+          delegationId: wfId,
+          owner,
+          workspaceKey: 'alice',
+          brief: { instructions: 'survive 7h queue + 20h approval wait' },
+          delegation: { requestedBy: owner, ticket },
+          resultDelivery: { conversationId: 'conv-27h' },
+          steps: [
+            {
+              id: 's1',
+              title: 'needs approval after queue',
+              kind: 'workflow',
+              requiresApproval: true,
+              entityRef: 'temporalworkflow:default/echo',
+              target: { entityRef: 'temporalworkflow:default/echo', workflowType: 'echoChildWorkflow', taskQueue: ctx.taskQueue },
+              input: { label: 'survived' },
+            },
+          ],
+        } satisfies DelegationWorkflowInput,
+      ],
+    });
+    while (!(await ctx.env.client.workflow.getHandle(qId).query(quotaState)).queue.includes(wfId)) {
+      await new Promise(r => setTimeout(r, 20));
+    }
+
+    // Wait 7 hours in quota queue.
+    await ctx.env.sleep('7 hours');
+    await ctx.syncClock();
+
+    // Release b1 so target gets promoted and enters its 24h approval wait.
+    await b1.executeUpdate(approveStep, { args: [{ stepId: 'b1', decision: 'approve' }] });
+    assert.equal(((await b1.result()) as DelegationFinalResult).status, 'completed');
+    while ((await target.query(delegationStatus)).waitingForApproval?.stepId !== 's1') await new Promise(r => setTimeout(r, 20));
+
+    // Wait 20 hours in approval wait (total 27h > old 26h TTL) and sweep expired runs!
+    await ctx.env.sleep('20 hours');
+    await ctx.syncClock();
+    await ctx.stores.sweepExpired();
+
+    // Approve step -> delivery MUST succeed and offline token MUST be revoked!
+    await target.executeUpdate(approveStep, { args: [{ stepId: 's1', decision: 'approve' }] });
+    const res = (await target.result()) as DelegationFinalResult;
+    assert.equal(res.status, 'completed');
+    assert.equal(res.resultDelivered, true);
+    assert.ok(ctx.revokedOfflineTokens.length >= 1, 'offline token must be revoked after 27h wait');
+
+    const b2Res = (await b2.result()) as DelegationFinalResult;
+    assert.equal(b2Res.status, 'timed_out');
+    assert.equal(b2Res.reason, 'approval_timeout');
+  });
+});
+
+test('Temporal: delegationWorkflow rejects resultDelivery backstageBaseUrl override in input', async () => {
+  await withWorker({}, async ctx => {
+    await assert.rejects(
+      ctx.env.client.workflow.execute('delegationWorkflow', {
+        taskQueue: ctx.taskQueue,
+        workflowId: 'wf-reject-delivery-override',
+        args: [
+          {
+            owner: 'user:default/alice',
+            workspaceKey: 'alice',
+            brief: { instructions: 'override attempt' },
+            quota: { exempt: true },
+            resultDelivery: {
+              conversationId: 'conv-1',
+              backstageBaseUrl: 'http://evil.example',
+            } as unknown as { conversationId: string },
+            steps: [{ id: 's1', title: 'step 1', kind: 'agent', instructions: 'work' }],
+          } satisfies DelegationWorkflowInput,
+        ],
+      }),
+      (err: unknown) => {
+        const msg = `${(err as Error)?.message ?? ''} ${((err as { cause?: Error })?.cause?.message) ?? ''}`;
+        return /cannot override orchestrator backstageBaseUrl/.test(msg);
+      },
+    );
+  });
+});
+
+test('Temporal: sandbox agent dynamically adds steps via MCP delegation_add_step and POST /delegation/steps while workflow validator enforces rules', async () => {
+  let proxyUrlRef = '';
+  let mcpUrlRef = '';
+  let mcpToolsListed: string[] = [];
+  let mcpMissingDodRejected = false;
+  let httpDeniedEntityRejected = false;
+
+  await withWorker(
+    {
+      useRealProxy: true,
+      onExec: async (_handle, input) => {
+        if (input.spec.includes('## Step 1:')) {
+          assert.ok(input.mcpUrl, 'agent step in delegation must receive mcpUrl');
+          // 1. Verify delegation_add_step is listed by MCP tools/list.
+          const listRes = await fetch(mcpUrlRef, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: `Bearer ${input.runKey}` },
+            body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+          });
+          const listJson = (await listRes.json()) as { result: { tools: Array<{ name: string }> } };
+          mcpToolsListed = listJson.result.tools.map(t => t.name);
+
+          // 2. Call delegation_add_step via MCP with a valid step -> accepted!
+          const mcpOkRes = await fetch(mcpUrlRef, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: `Bearer ${input.runKey}` },
+            body: JSON.stringify({
+              jsonrpc: '2.0',
+              id: 2,
+              method: 'tools/call',
+              params: {
+                name: 'delegation_add_step',
+                arguments: {
+                  step: {
+                    id: 's2-mcp',
+                    title: 'Self-added via MCP',
+                    kind: 'agent',
+                    entityRef: 'temporalworkflow:default/code-agent',
+                    dod: 'MCP step finishes cleanly',
+                    instructions: 'run MCP follow-up',
+                  },
+                },
+              },
+            }),
+          });
+          const mcpOkJson = (await mcpOkRes.json()) as { result: { isError: boolean; content: Array<{ text: string }> } };
+          assert.equal(mcpOkJson.result.isError, false, `MCP addStep failed: ${JSON.stringify(mcpOkJson)}`);
+
+          // 3. Call delegation_add_step via MCP without DoD -> rejected by workflow validator!
+          const mcpBadRes = await fetch(mcpUrlRef, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: `Bearer ${input.runKey}` },
+            body: JSON.stringify({
+              jsonrpc: '2.0',
+              id: 3,
+              method: 'tools/call',
+              params: {
+                name: 'delegation_add_step',
+                arguments: {
+                  step: {
+                    id: 's-bad-nodod',
+                    title: 'Missing DoD',
+                    kind: 'agent',
+                    entityRef: 'temporalworkflow:default/code-agent',
+                    instructions: 'should fail',
+                  },
+                },
+              },
+            }),
+          });
+          const mcpBadJson = (await mcpBadRes.json()) as { result: { isError: boolean; content: Array<{ text: string }> } };
+          mcpMissingDodRejected =
+            mcpBadJson.result.isError === true && /dod/i.test(mcpBadJson.result.content[0]?.text ?? '');
+
+          // 4. Call POST /delegation/steps on orchestrator proxy with a valid step -> HTTP 200!
+          const httpOkRes = await fetch(`${proxyUrlRef}/delegation/steps`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: `Bearer ${input.runKey}` },
+            body: JSON.stringify({
+              step: {
+                id: 's3-http',
+                title: 'Self-added via HTTP',
+                kind: 'agent',
+                entityRef: 'temporalworkflow:default/code-agent',
+                dod: 'HTTP step finishes cleanly',
+                instructions: 'run HTTP follow-up',
+              },
+            }),
+          });
+          assert.equal(httpOkRes.status, 200);
+          const httpOkBody = (await httpOkRes.json()) as { accepted: boolean; stepId: string; totalSteps: number };
+          assert.deepEqual(httpOkBody, { accepted: true, stepId: 's3-http', totalSteps: 3 });
+
+          // 5. Call POST /delegation/steps with denied entity -> HTTP 400 from workflow validator!
+          const httpBadRes = await fetch(`${proxyUrlRef}/delegation/steps`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: `Bearer ${input.runKey}` },
+            body: JSON.stringify({
+              step: {
+                id: 's-bad-denied',
+                title: 'Denied entity',
+                kind: 'agent',
+                entityRef: 'temporalworkflow:default/prod-deploy',
+                dod: 'never allowed',
+                instructions: 'forbidden',
+              },
+            }),
+          });
+          httpDeniedEntityRejected = httpBadRes.status === 400;
+        }
+        return { summary: 'ok', artifacts: [], sessionId: 'ses_sandbox_add' };
+      },
+    },
+    async ctx => {
+      proxyUrlRef = ctx.proxyBaseUrl!;
+      mcpUrlRef = ctx.mcpUrl!;
+
+      const result = (await ctx.env.client.workflow.execute('delegationWorkflow', {
+        taskQueue: ctx.taskQueue,
+        workflowId: 'wf-sandbox-add-step',
+        args: [
+          {
+            owner: 'user:default/alice',
+            workspaceKey: 'alice',
+            brief: { instructions: 'agent adds steps dynamically' },
+            quota: { exempt: true },
+            limits: { denyEntities: ['temporalworkflow:default/prod-deploy'] },
+            steps: [
+              {
+                id: 's1',
+                title: 'Initial agent step',
+                kind: 'agent',
+                instructions: 'plan and add follow-up steps',
+              },
+            ],
+          } satisfies DelegationWorkflowInput,
+        ],
+      })) as DelegationFinalResult;
+
+      assert.equal(result.status, 'completed');
+      assert.deepEqual(
+        result.steps.map(s => s.stepId),
+        ['s1', 's2-mcp', 's3-http'],
+      );
+      assert.equal(mcpToolsListed.includes('delegation_add_step'), true);
+      assert.equal(mcpMissingDodRejected, true);
+      assert.equal(httpDeniedEntityRejected, true);
+    },
+  );
 });

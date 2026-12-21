@@ -81,7 +81,6 @@ export type DelegationAgentStep = DelegationStepBase & {
   baseBranch?: string;
   verifyCommands?: string[];
   verifyCwd?: string;
-  maxVerifyAttempts?: number;
 };
 
 export type DelegationWorkflowStep = DelegationStepBase & {
@@ -101,7 +100,6 @@ export type DelegationLimits = {
   approvalTimeoutMs: number;
   circuitBreakerThreshold: number;
   denyEntities: string[];
-  denyTools: string[];
 };
 
 export type DelegationAuthInput = {
@@ -118,7 +116,7 @@ export type DelegationAuthInput = {
 export type DelegationQuotaOptions = {
   /** Override the quota workflow id (defaults to `delegation-quota:<owner>`). */
   workflowId?: string;
-  /** Max concurrent active chains for this user (defaults to 2). */
+  /** Max concurrent active chains for this user (defaults to orchestrator DELEGATION_MAX_CONCURRENT_PER_USER). */
   maxConcurrent?: number;
   /** Proactive report chains do not consume a user concurrency slot. */
   exempt?: boolean;
@@ -131,10 +129,6 @@ export type DelegationResultDeliveryConfig = {
   actionId?: string;
   /** Owner's conversation id to deliver the report into. */
   conversationId: string;
-  /** Optional override for the Backstage base URL (defaults to orchestrator config). */
-  backstageBaseUrl?: string;
-  /** Optional override for the Backstage auth `/refresh` URL (defaults to orchestrator config). */
-  backstageAuthUrl?: string;
 };
 
 export type DelegationWorkflowInput = {
@@ -365,7 +359,6 @@ export function normalizeDelegationLimits(partial?: Partial<DelegationLimits>): 
       DEFAULT_CIRCUIT_BREAKER_THRESHOLD,
     ),
     denyEntities: stringList(partial?.denyEntities),
-    denyTools: stringList(partial?.denyTools),
   };
 }
 
@@ -434,9 +427,6 @@ export function validateStepDefinition(
         ? { verifyCommands: rec.verifyCommands.filter((v): v is string => typeof v === 'string' && v.trim().length > 0) }
         : {}),
       ...(typeof rec.verifyCwd === 'string' && rec.verifyCwd.trim() ? { verifyCwd: rec.verifyCwd.trim() } : {}),
-      ...(typeof rec.maxVerifyAttempts === 'number' && Number.isInteger(rec.maxVerifyAttempts)
-        ? { maxVerifyAttempts: rec.maxVerifyAttempts }
-        : {}),
     };
   }
 

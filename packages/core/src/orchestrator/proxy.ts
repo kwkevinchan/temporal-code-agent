@@ -1,6 +1,10 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { DEFAULT_MAX_PATCH_BYTES, type PatchRef } from '../config';
 import { isWorkspaceError, isWorkspaceId } from '../workspaceTypes';
+import {
+  DelegationStepRequestError,
+  type DelegationAddStepHandler,
+} from './delegationActivities';
 import { createStaticLlmAuthProvider, type LlmAuthProvider } from './llmAuth';
 import type { McpGateway } from './mcp/gateway';
 import { MemoryRunKeyStore, type RunKeyStore } from './store';
@@ -58,6 +62,11 @@ export type ProxyOptions = {
    * configured, or when repository access is on and only the built-in tool is served.
    */
   mcp?: McpGateway;
+  /**
+   * Optional run-key-authenticated handler for `POST /delegation/steps`, allowing
+   * sandboxed agents to submit self-added steps to their parent `delegationWorkflow`.
+   */
+  delegationAddStep?: DelegationAddStepHandler;
   /**
    * Repository-access checks. Absent keeps today's bundle rule: any live run
    * key may download any repository the bundle function accepts.
@@ -157,6 +166,42 @@ export class LlmProxy {
           return holder;
         },
       });
+    }
+    if (req.method === 'POST' && req.url?.split('?')[0] === '/delegation/steps' && this.options.delegationAddStep) {
+      const holder = await this.runFromBearer(req);
+      if (!holder || holder.revoked || this.now() > holder.expiresAt) {
+        return this.deny(res, 401, 'unknown or expired key');
+      }
+      const chunks: Buffer[] = [];
+      let total = 0;
+      const maxStepBytes = 64 * 1024;
+      for await (const part of req) {
+        const buf = Buffer.isBuffer(part) ? part : Buffer.from(part);
+        total += buf.length;
+        if (total > maxStepBytes) return this.deny(res, 413, 'delegation step payload too large');
+        chunks.push(buf);
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      } catch {
+        return this.deny(res, 400, 'invalid json body');
+      }
+      const rawStep =
+        parsed && typeof parsed === 'object' && !Array.isArray(parsed) && 'step' in (parsed as Record<string, unknown>)
+          ? (parsed as Record<string, unknown>).step
+          : parsed;
+      try {
+        const result = await this.options.delegationAddStep(holder.runId, rawStep);
+        const body = JSON.stringify(result);
+        res.writeHead(200, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) });
+        return void res.end(body);
+      } catch (error) {
+        if (error instanceof DelegationStepRequestError) {
+          return this.deny(res, error.statusCode, error.message, error.code);
+        }
+        return this.deny(res, 400, error instanceof Error ? error.message : String(error));
+      }
     }
     if (req.method === 'GET' && req.url?.split('?')[0] === '/repos' && this.options.repoAccess) {
       const holder = await this.runFromBearer(req);

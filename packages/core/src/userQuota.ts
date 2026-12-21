@@ -4,8 +4,10 @@ import {
   continueAsNew,
   getExternalWorkflowHandle,
   log,
+  proxyActivities,
   setHandler,
 } from '@temporalio/workflow';
+import { ORCHESTRATOR_QUEUE } from './config';
 import {
   cancelQuotaRequest,
   DEFAULT_MAX_CONCURRENT_PER_USER,
@@ -16,19 +18,23 @@ import {
   type UserQuotaState,
   type UserQuotaWorkflowInput,
 } from './delegationTypes';
+import type { OrchestratorActivities } from './orchestrator/activities';
 
 const DEFAULT_IDLE_EXIT_MS = 10 * 60 * 1000;
+const DEFAULT_LIVENESS_CHECK_INTERVAL_MS = 5 * 60 * 1000;
 const CONTINUE_AS_NEW_EVENT_THRESHOLD = 500;
 
 export type UserQuotaRuntime = {
   setHandler: typeof setHandler;
   condition: (fn: () => boolean, timeoutMs?: number) => Promise<boolean>;
   signalGranted: (delegationWorkflowId: string, grantedAt: number) => Promise<void>;
+  checkWorkflowRunning?: (delegationWorkflowId: string) => Promise<boolean>;
   allHandlersFinished: () => boolean;
   continueAsNew: (input: UserQuotaWorkflowInput) => Promise<never>;
   now: () => number;
   log: { info: (msg: string, attrs?: Record<string, unknown>) => void; warn: (msg: string, attrs?: Record<string, unknown>) => void };
   idleExitMs?: number;
+  livenessCheckIntervalMs?: number;
   continueAsNewThreshold?: number;
 };
 
@@ -62,8 +68,9 @@ function isExternalNotFound(error: unknown): boolean {
 /**
  * Core deterministic per-user concurrency quota workflow logic.
  * Enforces `maxConcurrent` active delegations per user (default 2) with strict
- * FIFO queueing, cancellation while queued, and dead-waiter skipping so a
- * terminated/expired waiter never stalls the queue.
+ * FIFO queueing, cancellation while queued, dead-waiter skipping, and periodic
+ * active-slot liveness sweeps so force-terminated/timed-out delegations never
+ * pin quota slots indefinitely.
  */
 export async function runUserQuotaWorkflow(
   input: UserQuotaWorkflowInput,
@@ -84,6 +91,7 @@ export async function runUserQuotaWorkflow(
   let handledEvents = 0;
 
   const idleExitMs = runtime.idleExitMs ?? DEFAULT_IDLE_EXIT_MS;
+  const livenessCheckIntervalMs = runtime.livenessCheckIntervalMs ?? DEFAULT_LIVENESS_CHECK_INTERVAL_MS;
   const continueThreshold = runtime.continueAsNewThreshold ?? CONTINUE_AS_NEW_EVENT_THRESHOLD;
 
   runtime.setHandler(quotaState, () => ({
@@ -186,10 +194,51 @@ export async function runUserQuotaWorkflow(
       continue;
     }
 
+    if (active.length >= maxConcurrent && queue.length > 0 && runtime.checkWorkflowRunning && livenessCheckIntervalMs > 0) {
+      const woken = await runtime.condition(() => dirty, livenessCheckIntervalMs);
+      if (!woken && !dirty) {
+        handledEvents += 1;
+        for (const id of [...active]) {
+          try {
+            const running = await runtime.checkWorkflowRunning(id);
+            if (!running) {
+              const idx = active.indexOf(id);
+              if (idx >= 0) {
+                active.splice(idx, 1);
+                dirty = true;
+                runtime.log.warn('evicting closed delegation workflow from active quota slot', {
+                  owner,
+                  delegationWorkflowId: id,
+                });
+              }
+            }
+          } catch (error) {
+            runtime.log.warn('quota liveness check failed; keeping active slot for now', {
+              owner,
+              delegationWorkflowId: id,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
+        }
+      }
+      continue;
+    }
+
     await runtime.condition(() => dirty);
   }
 }
 
 export async function userQuotaWorkflow(input: UserQuotaWorkflowInput): Promise<UserQuotaState> {
-  return runUserQuotaWorkflow(input);
+  const activities = proxyActivities<Pick<OrchestratorActivities, 'isWorkflowRunning'>>({
+    taskQueue: ORCHESTRATOR_QUEUE,
+    startToCloseTimeout: '15 seconds',
+    retry: { maximumAttempts: 2 },
+  });
+  return runUserQuotaWorkflow(input, {
+    ...defaultQuotaRuntime,
+    checkWorkflowRunning: async workflowId => {
+      const res = await activities.isWorkflowRunning({ workflowId });
+      return res.running;
+    },
+  });
 }

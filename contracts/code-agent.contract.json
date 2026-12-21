@@ -6,7 +6,7 @@
       "description": "Run a coding or research task inside an isolated sandbox workspace and optionally open or revise a pull/merge request.",
       "inputSchema": {
         "type": "object",
-        "required": ["role", "workspaceKey", "repo", "baseBranch", "spec"],
+        "required": ["role", "workspaceKey", "spec"],
         "additionalProperties": false,
         "properties": {
           "role": {
@@ -40,6 +40,29 @@
               "approvedBy": { "type": "string", "minLength": 1 },
               "grant": { "type": "string", "minLength": 1 },
               "ticket": { "type": "string", "minLength": 1 }
+            }
+          },
+          "workspace": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "workspaceId": { "type": "string", "pattern": "^ws-[0-9a-f]{32}$" },
+              "leaseId": { "type": "string", "pattern": "^lease-[0-9a-f]{32}$" },
+              "scratch": { "type": "boolean" },
+              "sessionId": { "type": "string", "minLength": 1 },
+              "existingHandle": {
+                "type": "object",
+                "required": ["id", "path", "sha"],
+                "additionalProperties": false,
+                "properties": {
+                  "id": { "type": "string", "minLength": 1 },
+                  "path": { "type": "string", "minLength": 1 },
+                  "sha": { "type": "string" },
+                  "sandboxQueue": { "type": "string", "minLength": 1 },
+                  "workspaceId": { "type": "string", "pattern": "^ws-[0-9a-f]{32}$" },
+                  "opencodeSessionId": { "type": "string", "minLength": 1 }
+                }
+              }
             }
           },
           "verifyCommands": {
@@ -83,6 +106,9 @@
             }
           },
           "usedTokens": { "type": "integer", "minimum": 0 },
+          "toolCalls": { "type": "integer", "minimum": 0 },
+          "workspaceId": { "type": "string" },
+          "sessionId": { "type": "string" },
           "reason": { "type": "string" }
         }
       }

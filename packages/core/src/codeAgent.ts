@@ -478,13 +478,17 @@ export async function runCodeAgentWorkflow(
     });
   }
 
+  let usedToolCalls = 0;
+
   async function revokeKey(waiting?: { waiting: boolean; reason: string | null } | null) {
-    usedTokens = (
-      await deps.orchestrator.revokeRunKey({
-        runId,
-        ...(waiting ? { extendTtlSeconds: timeoutSeconds, waiting } : {}),
-      })
-    ).usedTokens;
+    const revoked = await deps.orchestrator.revokeRunKey({
+      runId,
+      ...(waiting ? { extendTtlSeconds: timeoutSeconds, waiting } : {}),
+    });
+    usedTokens = revoked.usedTokens;
+    if (typeof revoked.toolCalls === 'number' && revoked.toolCalls > 0) {
+      usedToolCalls = Math.max(usedToolCalls, revoked.toolCalls);
+    }
     issued = undefined;
   }
 
@@ -1294,6 +1298,9 @@ export async function runCodeAgentWorkflow(
       }
       const revoked = await deps.orchestrator.revokeRunKey({ runId, waiting: null });
       usedTokens = Math.max(usedTokens, revoked.usedTokens);
+      if (typeof revoked.toolCalls === 'number' && revoked.toolCalls > 0) {
+        usedToolCalls = Math.max(usedToolCalls, revoked.toolCalls);
+      }
       if (!delegatedLease && workspaceId && workspaceLeaseId && workspaceOwner && deps.orchestrator.releaseWorkspaceLease) {
         await deps.orchestrator
           .releaseWorkspaceLease({
@@ -1312,6 +1319,7 @@ export async function runCodeAgentWorkflow(
   const workspaceMeta = {
     ...(workspaceId ? { workspaceId } : {}),
     ...(activeSessionId ? { sessionId: activeSessionId } : {}),
+    ...(usedToolCalls > 0 ? { toolCalls: usedToolCalls } : {}),
   };
 
   if (outcome) return { ...outcome, ...workspaceMeta, usedTokens };

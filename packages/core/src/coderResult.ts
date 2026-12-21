@@ -3,6 +3,7 @@ import { truncateHeadTail } from './truncate';
 
 export type CodeAgentResult = AgentResult & {
   usedTokens?: number;
+  toolCalls?: number;
   reason?: string;
   workspaceId?: string;
 };

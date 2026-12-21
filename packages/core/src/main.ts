@@ -3,6 +3,7 @@ import { NativeConnection, Worker } from '@temporalio/worker';
 import { ORCHESTRATOR_QUEUE, parseLlmConfig } from './config';
 import { orchestratorActivities, type McpRuntime } from './orchestrator/activities';
 import {
+  createDelegationAddStepHandler,
   createTemporalQuotaClient,
   parseDelegationConfig,
 } from './orchestrator/delegationActivities';
@@ -93,6 +94,10 @@ export async function startOrchestrator(options: StartOrchestratorOptions = {}):
   const llmPublicUrl = env.LLM_PUBLIC_URL ?? 'http://orchestrator:8080/v1';
   const repoOn = repoAccessEnabled(env);
   const loadedMcp = loadMcpGatewayConfig(env);
+  const delegationAddStep = createDelegationAddStepHandler({
+    runStore: stores.runs,
+    quotaClient,
+  });
   let mcpGateway: McpGateway | undefined;
   let mcpRuntime: McpRuntime | undefined;
   if (loadedMcp || repoOn) {
@@ -109,6 +114,7 @@ export async function startOrchestrator(options: StartOrchestratorOptions = {}):
       runStore: stores.runs,
       exchange,
       repoGrants: stores.repoGrants,
+      delegationAddStep,
     });
     mcpRuntime = { config: mcpConfig, publicUrl: publicMcpUrl };
     const names = mcpConfig.upstreams.map(upstream => upstream.name);
@@ -162,6 +168,7 @@ export async function startOrchestrator(options: StartOrchestratorOptions = {}):
       },
     },
     mcp: mcpGateway,
+    delegationAddStep,
     ...(repoOn
       ? {
           repoAccess: {
@@ -207,6 +214,7 @@ export async function startOrchestrator(options: StartOrchestratorOptions = {}):
         mcpCalls: stores.mcpCalls,
         mcpConfig: mcpRuntime?.config,
         quotaClient,
+        jtiStore: stores.jtis,
         config: delegationConfig,
       },
     ),

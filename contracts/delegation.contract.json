@@ -86,10 +86,6 @@
               "denyEntities": {
                 "type": "array",
                 "items": { "type": "string", "minLength": 1 }
-              },
-              "denyTools": {
-                "type": "array",
-                "items": { "type": "string", "minLength": 1 }
               }
             }
           },
@@ -121,9 +117,7 @@
             "properties": {
               "pluginId": { "type": "string", "minLength": 1 },
               "actionId": { "type": "string", "minLength": 1 },
-              "conversationId": { "type": "string", "minLength": 1 },
-              "backstageBaseUrl": { "type": "string", "minLength": 1 },
-              "backstageAuthUrl": { "type": "string", "minLength": 1 }
+              "conversationId": { "type": "string", "minLength": 1 }
             }
           }
         }

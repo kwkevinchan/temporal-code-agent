@@ -24,6 +24,37 @@ import {
 } from './writeApproval';
 import { renderToolContent, UNTRUSTED_NOTICE } from './wrap';
 import { REPO_ACCESS_TOOL, REQUEST_REPO_ACCESS_TOOL, repoAccessEnabled, requestRepoAccess } from '../repoAccess';
+import type { DelegationAddStepHandler } from '../delegationActivities';
+
+export const DELEGATION_ADD_STEP_TOOL_NAME = 'delegation_add_step';
+
+export const DELEGATION_ADD_STEP_TOOL = {
+  name: DELEGATION_ADD_STEP_TOOL_NAME,
+  description:
+    'Append a self-added step to the current delegation workflow. Requires non-empty id, title, kind ("agent" or "workflow"), dod (Definition of Done), and target entityRef.',
+  inputSchema: {
+    type: 'object',
+    required: ['step'],
+    properties: {
+      step: {
+        type: 'object',
+        required: ['id', 'title', 'kind', 'entityRef', 'dod'],
+        properties: {
+          id: { type: 'string', minLength: 1 },
+          title: { type: 'string', minLength: 1 },
+          kind: { type: 'string', enum: ['agent', 'workflow'] },
+          entityRef: { type: 'string', minLength: 1 },
+          dod: { type: 'string', minLength: 1 },
+          instructions: { type: 'string' },
+          role: { type: 'string', enum: ['researcher', 'coder'] },
+          requiresApproval: { type: 'boolean' },
+          target: { type: 'object' },
+          input: { type: 'object' },
+        },
+      },
+    },
+  },
+} as const;
 
 export type McpGatewayOptions = {
   config: McpGatewayConfig;
@@ -42,6 +73,8 @@ export type McpGatewayOptions = {
   now?: () => number;
   /** Audit rows for `request_repo_access`. Optional: the tool still updates the run list. */
   repoGrants?: RepoGrantStore;
+  /** Optional handler exposing `delegation_add_step` to sandboxed agents inside delegation runs. */
+  delegationAddStep?: DelegationAddStepHandler;
 };
 
 export type McpHandleAuth = {
@@ -189,8 +222,17 @@ export class McpGateway {
       }),
     );
     const tools = listed.flat();
-    if (!repoAccessEnabled(this.options.env ?? process.env)) return tools;
-    return [REQUEST_REPO_ACCESS_TOOL, ...tools];
+    const builtIns: unknown[] = [];
+    if (repoAccessEnabled(this.options.env ?? process.env)) {
+      builtIns.push(REQUEST_REPO_ACCESS_TOOL);
+    }
+    if (this.options.delegationAddStep && this.options.runStore) {
+      const runRec = await this.options.runStore.find(ctx.runId, { includeExpired: true });
+      if (typeof runRec?.extra.delegationWorkflowId === 'string' && runRec.extra.delegationWorkflowId.trim()) {
+        builtIns.push(DELEGATION_ADD_STEP_TOOL);
+      }
+    }
+    return [...builtIns, ...tools];
   }
 
   private publishedTool(upstream: McpUpstreamConfig, tool: { name: string; description?: string; inputSchema?: unknown; annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean } }) {
@@ -230,6 +272,9 @@ export class McpGateway {
     const args = record?.arguments ?? {};
     if (name === REPO_ACCESS_TOOL && repoAccessEnabled(this.options.env ?? process.env)) {
       return this.callRepoAccess(run, ctx, args, started);
+    }
+    if (name === DELEGATION_ADD_STEP_TOOL_NAME && this.options.delegationAddStep) {
+      return this.callDelegationAddStep(run, ctx, args, started);
     }
     const split = splitPrefixedToolName(name);
     const upstream = split ? this.options.config.upstreams.find(item => item.name === split.upstream) : undefined;
@@ -304,18 +349,27 @@ export class McpGateway {
       }
     }
 
+    let effectiveRunMaxCalls = this.options.config.limits.maxCallsPerRun;
+    if (this.options.runStore) {
+      const runRecord = await this.options.runStore.find(run.runId, { includeExpired: true });
+      const override = runRecord?.extra.runMaxCalls;
+      if (typeof override === 'number' && Number.isInteger(override) && override > 0) {
+        effectiveRunMaxCalls = Math.min(effectiveRunMaxCalls, override);
+      }
+    }
+
     const reserved = await this.options.calls.reserveOrReject({
       ...base,
       maxCalls: upstream.limits.maxCallsPerRun,
       maxBytes: upstream.limits.maxRunBytes,
-      runMaxCalls: this.options.config.limits.maxCallsPerRun,
+      runMaxCalls: effectiveRunMaxCalls,
       runMaxBytes: this.options.config.limits.maxRunBytes,
     });
     if (!reserved.ok) {
       // The approval was not consumed yet, so a call over the limit keeps it.
       const message =
         reserved.reason === 'calls'
-          ? `Call limit of ${reserved.scope === 'run' ? this.options.config.limits.maxCallsPerRun : upstream.limits.maxCallsPerRun} per run reached.`
+          ? `Call limit of ${reserved.scope === 'run' ? effectiveRunMaxCalls : upstream.limits.maxCallsPerRun} per run reached.`
           : `Byte limit of ${reserved.scope === 'run' ? this.options.config.limits.maxRunBytes : upstream.limits.maxRunBytes} per run reached.`;
       return toolError(message);
     }
@@ -425,6 +479,56 @@ export class McpGateway {
       outcome: result.outcome,
     });
     return result.isError ? toolError(result.text) : { content: [{ type: 'text', text: result.text }], isError: false };
+  }
+
+  private async callDelegationAddStep(
+    run: RunKeyRecord,
+    ctx: McpRunAuthContext,
+    args: unknown,
+    started: number,
+  ) {
+    const secrets = this.secretsFor(run.key);
+    const base = {
+      runId: run.runId,
+      initiator: ctx.initiator,
+      upstream: null as string | null,
+      tool: DELEGATION_ADD_STEP_TOOL_NAME,
+      params: redactForLog(args, secrets),
+    };
+    const handler = this.options.delegationAddStep;
+    if (!handler) {
+      await this.options.calls.append({
+        ...base,
+        resultCount: 0,
+        bytes: 0,
+        durationMs: elapsed(started),
+        outcome: 'denied',
+      });
+      return toolError(`Tool "${DELEGATION_ADD_STEP_TOOL_NAME}" is not available for this run.`);
+    }
+    const step = asRecord(args)?.step ?? args;
+    try {
+      const result = await handler(run.runId, step);
+      const text = JSON.stringify(result);
+      await this.options.calls.append({
+        ...base,
+        resultCount: 1,
+        bytes: Buffer.byteLength(text, 'utf8'),
+        durationMs: elapsed(started),
+        outcome: 'success',
+      });
+      return { content: [{ type: 'text', text }], isError: false };
+    } catch (error) {
+      const message = redactText(error instanceof Error ? error.message : 'failed to add delegation step', secrets);
+      await this.options.calls.append({
+        ...base,
+        resultCount: 0,
+        bytes: 0,
+        durationMs: elapsed(started),
+        outcome: 'denied',
+      });
+      return toolError(message);
+    }
   }
 
   /**

@@ -1,30 +1,14 @@
-import { ApplicationFailure, proxyActivities, sleep } from '@temporalio/workflow';
-import type {
-  AgentResult,
-  PrepareInput,
-  RunAgentInput,
-  SnapshotWorkspaceInput,
-  SnapshotWorkspaceResult,
-  VerifyInput,
-  VerifyResult,
-} from './config';
-import type { SandboxHandle, SandboxProvider } from './sandbox/provider';
-import { createDelegationWorkflow, userQuotaWorkflow } from './workflows';
+'use strict';
 
-export type TestSandboxActivities = {
-  testSandboxCreate(input: PrepareInput): Promise<SandboxHandle>;
-  testSandboxExec(handle: SandboxHandle, input: Omit<RunAgentInput, 'path'>): Promise<AgentResult>;
-  testSandboxVerify(handle: SandboxHandle, input: Omit<VerifyInput, 'path'>): Promise<VerifyResult>;
-  testSandboxSnapshot(handle: SandboxHandle, input: Omit<SnapshotWorkspaceInput, 'path'>): Promise<SnapshotWorkspaceResult>;
-  testSandboxKill(handle: SandboxHandle): Promise<void>;
-};
+const { ApplicationFailure, proxyActivities, sleep } = require('@temporalio/workflow');
+const { createCodeAgentWorkflow, createDelegationWorkflow, userQuotaWorkflow } = require('../dist/workflows');
 
-const testSandbox = proxyActivities<TestSandboxActivities>({
+const testSandbox = proxyActivities({
   startToCloseTimeout: '30 seconds',
   retry: { maximumAttempts: 1 },
 });
 
-function createTestSandboxProvider(): SandboxProvider {
+function createTestSandboxProvider() {
   return {
     create: input => testSandbox.testSandboxCreate(input),
     exec: (handle, input) => testSandbox.testSandboxExec(handle, input),
@@ -34,11 +18,10 @@ function createTestSandboxProvider(): SandboxProvider {
   };
 }
 
-export { userQuotaWorkflow };
+const delegationWorkflow = createDelegationWorkflow(() => createTestSandboxProvider());
+const codeAgentWorkflow = createCodeAgentWorkflow(() => createTestSandboxProvider());
 
-export const delegationWorkflow = createDelegationWorkflow(() => createTestSandboxProvider());
-
-export async function echoChildWorkflow(input: Record<string, unknown>): Promise<Record<string, unknown>> {
+async function echoChildWorkflow(input) {
   const sleepMs = typeof input.sleepMs === 'number' ? input.sleepMs : 0;
   if (sleepMs > 0) {
     await sleep(sleepMs);
@@ -60,3 +43,10 @@ export async function echoChildWorkflow(input: Record<string, unknown>): Promise
     receivedDelegation: input.delegation ?? null,
   };
 }
+
+module.exports = {
+  userQuotaWorkflow,
+  delegationWorkflow,
+  codeAgentWorkflow,
+  echoChildWorkflow,
+};

@@ -23,7 +23,7 @@ import {
   addStep,
   appendMessage,
   approveStep,
-  DEFAULT_MAX_CONCURRENT_PER_USER,
+  DEFAULT_PLAN_TTL_MS,
   delegationStatus,
   normalizeDelegationLimits,
   quotaSlotGranted,
@@ -127,11 +127,21 @@ export type DelegationOrchestratorDeps = {
     maxTokens: number;
     ttlSeconds: number;
   }) => Promise<{ accepted: boolean }>;
+  extendDelegationRunExpiry?: (args: { runId: string; ttlSeconds: number }) => Promise<void>;
+  prepareChildDelegation?: (args: {
+    parentRunId: string;
+    childWorkflowId: string;
+    owner: string;
+    approvedBy?: string;
+    verified: boolean;
+  }) => Promise<{ grant?: string; ticket?: string }>;
   revokeDelegationAuth: (args: { runId: string }) => Promise<{ revoked: boolean }>;
   issueRunKey: (args: {
     runId: string;
     ttlSeconds: number;
     maxTokens: number;
+    maxToolCalls?: number;
+    delegationWorkflowId?: string;
     mcp?: { verified: boolean; requestedBy?: string | null };
     repo?: string;
     branch?: string;
@@ -140,7 +150,7 @@ export type DelegationOrchestratorDeps = {
     runId: string;
     extendTtlSeconds?: number;
     waiting?: { waiting: boolean; reason: string | null } | null;
-  }) => Promise<{ usedTokens: number }>;
+  }) => Promise<{ usedTokens: number; toolCalls?: number }>;
   runToolCallCount: (args: { runId: string }) => Promise<{ calls: number; bytes: number }>;
   sourceFor: (args: {
     runId?: string;
@@ -359,10 +369,19 @@ export async function runDelegationWorkflow(
     steps.push(parsed);
   }
 
+  if (rawInput.resultDelivery) {
+    const rawDelivery = rawInput.resultDelivery as Record<string, unknown>;
+    if (rawDelivery.backstageBaseUrl !== undefined || rawDelivery.backstageAuthUrl !== undefined) {
+      throw ApplicationFailure.nonRetryable(
+        'resultDelivery cannot override orchestrator backstageBaseUrl or backstageAuthUrl',
+        'InvalidDelegationInput',
+      );
+    }
+  }
   const delegationId = rawInput.delegationId?.trim() || workflowId;
   const quotaExempt = rawInput.quota?.exempt === true;
   const quotaWorkflowId = rawInput.quota?.workflowId?.trim() || quotaWorkflowIdFor(owner);
-  const maxConcurrent = rawInput.quota?.maxConcurrent ?? DEFAULT_MAX_CONCURRENT_PER_USER;
+  const maxConcurrent = rawInput.quota?.maxConcurrent;
 
   // --- 2. Workflow mutable state ---
   let status: DelegationRunStatus = quotaExempt ? 'running' : 'queued';
@@ -379,6 +398,7 @@ export async function runDelegationWorkflow(
   let circuitBreakerTripped = false;
   let circuitBreakerTrippedAt: number | undefined;
   let totalUsedTokens = 0;
+  let previousAgentRunTokens = 0;
   let totalToolCalls = 0;
   let previousRunToolCalls = 0;
   let elapsedExecutionMs = 0;
@@ -601,6 +621,12 @@ export async function runDelegationWorkflow(
   const waitLeaseRenewMs = (ttl: number): number =>
     Math.max(workspaceLeaseHeartbeatMs, Math.min(DEFAULT_WAIT_TICK_MS, Math.floor((ttl * 2) / 5)));
 
+  const extendRunExpiry = async (extraMs: number): Promise<void> => {
+    if (!authAccepted || !deps.orchestrator.extendDelegationRunExpiry) return;
+    const ttlSeconds = Math.max(RUN_KEY_TTL_SECONDS, Math.ceil(extraMs / 1000));
+    await deps.orchestrator.extendDelegationRunExpiry({ runId, ttlSeconds });
+  };
+
   const waitForStepApproval = async (step: DelegationStep): Promise<'approved' | 'rejected' | 'stopped' | 'timeout'> => {
     const waitStarted = now();
     const timeoutMs = limits.approvalTimeoutMs;
@@ -621,6 +647,9 @@ export async function runDelegationWorkflow(
     if (workspaceId && workspaceLeaseId) {
       await heartbeatLeaseNow(ttl);
     }
+    if (authAccepted) {
+      await extendRunExpiry(timeoutMs + limits.maxExecutionMs + RUN_KEY_TTL_SECONDS * 1000);
+    }
 
     try {
       while (true) {
@@ -631,7 +660,8 @@ export async function runDelegationWorkflow(
         }
         const remaining = waitStarted + timeoutMs - now();
         if (remaining <= 0) return 'timeout';
-        const slice = workspaceId && workspaceLeaseId ? Math.min(remaining, tickInterval) : remaining;
+        const needsTick = Boolean((workspaceId && workspaceLeaseId) || authAccepted);
+        const slice = needsTick ? Math.min(remaining, tickInterval) : remaining;
         const settled = await waitCondition(
           () => getApprovalDecision() !== undefined || getStopRequested() !== undefined,
           slice,
@@ -651,6 +681,16 @@ export async function runDelegationWorkflow(
             wfLog.warn('workspace lease renewal during approval wait failed', {
               delegationId,
               workspaceId,
+              error: errorMessageOf(error),
+            });
+          }
+        }
+        if (authAccepted) {
+          try {
+            await extendRunExpiry(Math.max(0, waitStarted + timeoutMs - now()) + limits.maxExecutionMs + RUN_KEY_TTL_SECONDS * 1000);
+          } catch (error) {
+            wfLog.warn('delegation run expiry extension during approval wait failed', {
+              delegationId,
               error: errorMessageOf(error),
             });
           }
@@ -690,7 +730,10 @@ export async function runDelegationWorkflow(
         owner,
         ticket: rawInput.delegation.ticket,
         maxTokens: limits.maxTokens,
-        ttlSeconds: Math.max(RUN_KEY_TTL_SECONDS, Math.ceil((limits.maxExecutionMs + limits.approvalTimeoutMs) / 1000)),
+        ttlSeconds: Math.max(
+          RUN_KEY_TTL_SECONDS,
+          Math.ceil((DEFAULT_PLAN_TTL_MS + limits.maxExecutionMs + limits.approvalTimeoutMs) / 1000),
+        ),
       });
       authAccepted = auth.accepted;
     }
@@ -705,7 +748,7 @@ export async function runDelegationWorkflow(
       await deps.orchestrator.requestQuotaSlot({
         quotaWorkflowId,
         owner,
-        maxConcurrent,
+        ...(maxConcurrent !== undefined ? { maxConcurrent } : {}),
         delegationWorkflowId: workflowId,
         taskQueue,
       });
@@ -723,6 +766,9 @@ export async function runDelegationWorkflow(
         terminalReason = 'plan_expired';
       } else {
         status = 'running';
+        if (authAccepted) {
+          await extendRunExpiry(limits.maxExecutionMs + limits.approvalTimeoutMs + RUN_KEY_TTL_SECONDS * 1000);
+        }
       }
     }
 
@@ -844,10 +890,16 @@ export async function runDelegationWorkflow(
           const outcome = await stepScope.run(async (): Promise<DelegationStepOutcome> => {
             if (step.kind === 'agent') {
               const remainingTokens = Math.max(1, limits.maxTokens - totalUsedTokens);
+              const remainingParentCallsCap = Math.max(
+                1,
+                limits.maxToolCalls - (totalToolCalls - previousRunToolCalls),
+              );
               const runKey = await deps.orchestrator.issueRunKey({
                 runId,
                 ttlSeconds: RUN_KEY_TTL_SECONDS,
                 maxTokens: remainingTokens,
+                maxToolCalls: remainingParentCallsCap,
+                delegationWorkflowId: workflowId,
                 mcp: { verified: effectiveVerified, requestedBy: owner },
                 ...(step.repo ? { repo: step.repo } : {}),
                 ...(step.baseBranch ? { branch: step.baseBranch } : {}),
@@ -925,8 +977,9 @@ export async function runDelegationWorkflow(
                 }
 
                 const revoked = await deps.orchestrator.revokeRunKey({ runId });
-                const stepTokens = Math.max(0, revoked.usedTokens - totalUsedTokens);
-                totalUsedTokens = Math.max(totalUsedTokens, revoked.usedTokens);
+                const stepTokens = Math.max(0, revoked.usedTokens - previousAgentRunTokens);
+                previousAgentRunTokens = Math.max(previousAgentRunTokens, revoked.usedTokens);
+                totalUsedTokens += stepTokens;
                 const callsUsage = await deps.orchestrator.runToolCallCount({ runId });
                 const stepCalls = Math.max(0, callsUsage.calls - previousRunToolCalls);
                 previousRunToolCalls = callsUsage.calls;
@@ -946,9 +999,11 @@ export async function runDelegationWorkflow(
                 };
               } catch (error) {
                 const revoked = await nonCancellable(() =>
-                  deps.orchestrator.revokeRunKey({ runId }).catch(() => ({ usedTokens: totalUsedTokens })),
+                  deps.orchestrator.revokeRunKey({ runId }).catch(() => ({ usedTokens: previousAgentRunTokens })),
                 );
-                totalUsedTokens = Math.max(totalUsedTokens, revoked.usedTokens);
+                const stepTokens = Math.max(0, revoked.usedTokens - previousAgentRunTokens);
+                previousAgentRunTokens = Math.max(previousAgentRunTokens, revoked.usedTokens);
+                totalUsedTokens += stepTokens;
                 const callsUsage = await nonCancellable(() =>
                   deps.orchestrator.runToolCallCount({ runId }).catch(() => ({ calls: previousRunToolCalls, bytes: 0 })),
                 );
@@ -961,6 +1016,7 @@ export async function runDelegationWorkflow(
 
             // --- step.kind === 'workflow': invoke via invokeTarget ---
             const wfStep: DelegationWorkflowStep = step;
+            const childWorkflowId = `${workflowId}/step-${idx + 1}-${wfStep.id}`;
             const childInput: Record<string, unknown> = { ...wfStep.input };
             if (wfStep.target.passWorkspaceLease && workspaceId && workspaceLeaseId) {
               if (!sandboxHandle) {
@@ -971,7 +1027,6 @@ export async function runDelegationWorkflow(
                       runId,
                       ttlSeconds: SNAPSHOT_KEY_TTL_SECONDS,
                       maxTokens: 0,
-                      mcp: { verified: effectiveVerified, requestedBy: owner },
                     });
                   }
                   const leaseCtx = prepKey ? buildLeaseContext(prepKey) : undefined;
@@ -995,28 +1050,43 @@ export async function runDelegationWorkflow(
                   }
                 }
               }
-              childInput.workspace = {
-                ...(typeof childInput.workspace === 'object' && childInput.workspace !== null
+              const existingWorkspace =
+                typeof childInput.workspace === 'object' && childInput.workspace !== null
                   ? (childInput.workspace as Record<string, unknown>)
-                  : {}),
+                  : {};
+              childInput.workspace = {
+                ...existingWorkspace,
                 workspaceId,
                 leaseId: workspaceLeaseId,
+                ...(!childInput.repo && !childInput.baseBranch && existingWorkspace.scratch === undefined
+                  ? { scratch: true }
+                  : {}),
                 ...(sandboxHandle ? { existingHandle: sandboxHandle } : {}),
                 ...(sessionId ? { sessionId } : {}),
               };
             }
-            if (rawInput.delegation && childInput.delegation === undefined) {
-              // Forward only neutral delegation metadata / ciphertext ticket (never plaintext).
+            if ((rawInput.delegation || effectiveVerified) && childInput.delegation === undefined) {
+              // Mint a fresh child-bound grant and (when present) re-encrypted child-bound
+              // JWE ticket rather than forwarding the parent's single-use grant or ticket.
+              const prepared = deps.orchestrator.prepareChildDelegation
+                ? await deps.orchestrator.prepareChildDelegation({
+                    parentRunId: runId,
+                    childWorkflowId,
+                    owner,
+                    approvedBy: rawInput.delegation?.approvedBy,
+                    verified: effectiveVerified,
+                  })
+                : undefined;
               childInput.delegation = {
                 requestedBy: owner,
-                ...(rawInput.delegation.approvedBy ? { approvedBy: rawInput.delegation.approvedBy } : {}),
-                ...(rawInput.delegation.grant ? { grant: rawInput.delegation.grant } : {}),
-                ...(rawInput.delegation.ticket ? { ticket: rawInput.delegation.ticket } : {}),
+                ...(rawInput.delegation?.approvedBy ? { approvedBy: rawInput.delegation.approvedBy } : {}),
+                ...(prepared?.grant ? { grant: prepared.grant } : {}),
+                ...(prepared?.ticket ? { ticket: prepared.ticket } : {}),
               };
             }
 
             const childOutput = await invokeTarget(wfStep.target, childInput, {
-              workflowId: `${workflowId}/step-${idx + 1}-${wfStep.id}`,
+              workflowId: childWorkflowId,
             });
             const usage = extractChildUsage(childOutput);
             totalUsedTokens += usage.usedTokens;
@@ -1169,7 +1239,6 @@ export async function runDelegationWorkflow(
               runId,
               ttlSeconds: SNAPSHOT_KEY_TTL_SECONDS,
               maxTokens: 0,
-              mcp: { verified: effectiveVerified, requestedBy: owner },
             });
             snapshotKeyIssued = true;
             const leaseCtx = buildLeaseContext(snapKey);

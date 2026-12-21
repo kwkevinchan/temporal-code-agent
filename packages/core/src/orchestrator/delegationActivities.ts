@@ -1,21 +1,29 @@
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { ApplicationFailure } from '@temporalio/activity';
 import type { Client } from '@temporalio/client';
 import {
+  addStep,
   cancelQuotaRequest,
   DEFAULT_MAX_CONCURRENT_PER_USER,
   releaseQuotaSlot,
   requestQuotaSlot,
+  type AddStepResult,
   type DelegationFinalResult,
   type DelegationResultDeliveryConfig,
+  type DelegationStep,
 } from '../delegationTypes';
+import type { VerifiedGrant, VerifyGrantInput } from './grant';
 import { resolveRunUpstreams, type McpGatewayConfig } from './mcp/config';
-import { decryptTicket, readJwtSub, TicketError } from './mcp/ticket';
+import { decryptTicket, encryptTicket, readJwtSub, TicketError } from './mcp/ticket';
 import type { TokenExchangeService } from './mcp/tokenExchange';
-import type { McpCallLogStore, RunStore } from './store';
+import { MemoryJtiStore, type JtiStore, type McpCallLogStore, type RunStore } from './store';
 
 export const DEFAULT_DELEGATION_RESULT_PLUGIN_ID = 'ai-chat';
 export const DEFAULT_DELEGATION_RESULT_ACTION_ID = 'deliver-delegation-result';
 export const RESULT_DELIVERY_TIMEOUT_MS = 15_000;
+export const INTERNAL_CHILD_GRANT_PREFIX = 'internal-child-v1.';
+const INTERNAL_CHILD_GRANT_TTL_SECONDS = 300;
+const CHILD_TICKET_TTL_SECONDS = 300;
 
 export type DelegationOrchestratorConfig = {
   backstageBaseUrl?: string;
@@ -65,6 +73,104 @@ export function parseDelegationConfig(env: NodeJS.ProcessEnv = process.env): Del
   };
 }
 
+export type InternalChildGrantClaims = {
+  jti: string;
+  parentRunId: string;
+  workflowId: string;
+  requestedBy: string;
+  approvedBy: string;
+  exp: number;
+};
+
+export function mintInternalChildGrant(
+  secret: Buffer,
+  args: {
+    parentRunId: string;
+    childWorkflowId: string;
+    owner: string;
+    approvedBy?: string;
+    nowMs?: number;
+  },
+): string {
+  const nowSec = Math.floor((args.nowMs ?? Date.now()) / 1000);
+  const claims: InternalChildGrantClaims = {
+    jti: `child-${randomBytes(16).toString('hex')}`,
+    parentRunId: args.parentRunId,
+    workflowId: args.childWorkflowId,
+    requestedBy: args.owner,
+    approvedBy: args.approvedBy?.trim() || args.owner,
+    exp: nowSec + INTERNAL_CHILD_GRANT_TTL_SECONDS,
+  };
+  const encoded = Buffer.from(JSON.stringify(claims), 'utf8').toString('base64url');
+  const sig = createHmac('sha256', secret).update(encoded).digest('base64url');
+  return `${INTERNAL_CHILD_GRANT_PREFIX}${encoded}.${sig}`;
+}
+
+export async function verifyInternalChildGrant(
+  secret: Buffer,
+  input: VerifyGrantInput,
+  options: { jtiStore: JtiStore; now?: () => number },
+): Promise<VerifiedGrant> {
+  const token = input.grant ?? '';
+  if (!token.startsWith(INTERNAL_CHILD_GRANT_PREFIX)) {
+    throw ApplicationFailure.nonRetryable('grant: invalid internal child prefix', 'InvalidGrant');
+  }
+  const rest = token.slice(INTERNAL_CHILD_GRANT_PREFIX.length);
+  const dot = rest.indexOf('.');
+  if (dot <= 0 || dot === rest.length - 1) {
+    throw ApplicationFailure.nonRetryable('grant: malformed internal child grant', 'InvalidGrant');
+  }
+  const encoded = rest.slice(0, dot);
+  const sigPart = rest.slice(dot + 1);
+  const expected = createHmac('sha256', secret).update(encoded).digest();
+  let actual: Buffer;
+  try {
+    actual = Buffer.from(sigPart, 'base64url');
+  } catch {
+    throw ApplicationFailure.nonRetryable('grant: invalid internal child signature', 'InvalidGrant');
+  }
+  if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) {
+    throw ApplicationFailure.nonRetryable('grant: invalid internal child signature', 'InvalidGrant');
+  }
+  let claims: InternalChildGrantClaims;
+  try {
+    claims = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as InternalChildGrantClaims;
+  } catch {
+    throw ApplicationFailure.nonRetryable('grant: invalid internal child payload', 'InvalidGrant');
+  }
+  if (
+    typeof claims.jti !== 'string' ||
+    !claims.jti ||
+    typeof claims.workflowId !== 'string' ||
+    typeof claims.requestedBy !== 'string' ||
+    !claims.requestedBy ||
+    typeof claims.exp !== 'number' ||
+    !Number.isFinite(claims.exp)
+  ) {
+    throw ApplicationFailure.nonRetryable('grant: incomplete internal child claims', 'InvalidGrant');
+  }
+  if (claims.workflowId !== input.workflowId) {
+    throw ApplicationFailure.nonRetryable('grant: child workflowId mismatch', 'InvalidGrant');
+  }
+  const nowMs = options.now?.() ?? Date.now();
+  const expiresAtMs = claims.exp * 1000;
+  if (expiresAtMs <= nowMs) {
+    throw ApplicationFailure.nonRetryable('grant: internal child grant expired', 'InvalidGrant');
+  }
+  const runKey = `${input.workflowId}/${input.runId}`;
+  const accepted = await options.jtiStore.consume(claims.jti, expiresAtMs, runKey);
+  if (!accepted) {
+    throw ApplicationFailure.nonRetryable('grant: replay', 'InvalidGrant');
+  }
+  return {
+    verified: true,
+    jti: claims.jti,
+    requestedBy: claims.requestedBy,
+    approvedBy: claims.approvedBy || claims.requestedBy,
+    expiresAt: new Date(expiresAtMs).toISOString(),
+  };
+}
+
 export type QuotaWorkflowClient = {
   signalWithStartRequest(args: {
     quotaWorkflowId: string;
@@ -75,6 +181,8 @@ export type QuotaWorkflowClient = {
   }): Promise<void>;
   signalRelease(args: { quotaWorkflowId: string; delegationWorkflowId: string }): Promise<void>;
   signalCancel(args: { quotaWorkflowId: string; delegationWorkflowId: string }): Promise<void>;
+  isWorkflowRunning?(workflowId: string): Promise<boolean>;
+  executeAddStep?(args: { workflowId: string; step: DelegationStep; addedBy?: string }): Promise<AddStepResult>;
 };
 
 export function createTemporalQuotaClient(client: Client): QuotaWorkflowClient {
@@ -112,12 +220,93 @@ export function createTemporalQuotaClient(client: Client): QuotaWorkflowClient {
         if (!isWorkflowNotFound(error)) throw error;
       }
     },
+    async isWorkflowRunning(workflowId) {
+      try {
+        const desc = await client.workflow.getHandle(workflowId).describe();
+        return desc.status.name === 'RUNNING';
+      } catch (error) {
+        if (isWorkflowNotFound(error)) return false;
+        throw error;
+      }
+    },
+    async executeAddStep(args) {
+      return client.workflow.getHandle(args.workflowId).executeUpdate(addStep, {
+        args: [{ step: args.step, ...(args.addedBy ? { addedBy: args.addedBy } : {}) }],
+      });
+    },
   };
 }
 
 function isWorkflowNotFound(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
   return error.name === 'WorkflowNotFoundError' || /not found/i.test(error.message);
+}
+
+export class DelegationStepRequestError extends Error {
+  constructor(
+    message: string,
+    readonly statusCode: number,
+    readonly code: string,
+  ) {
+    super(message);
+    this.name = 'DelegationStepRequestError';
+  }
+}
+
+export type DelegationAddStepHandler = (runId: string, step: unknown) => Promise<AddStepResult>;
+
+/**
+ * Orchestrator-side handler used by sandboxed agents (via MCP `delegation_add_step`
+ * or `POST /delegation/steps` authenticated by a live run key) to submit a
+ * self-added step to the parent `delegationWorkflow`'s `addStep` Update.
+ * Validation rules (10-step cap, required DoD/entityRef, frozen deny list) remain
+ * enforced exclusively by the workflow's Update validator.
+ */
+export function createDelegationAddStepHandler(deps: {
+  runStore: RunStore;
+  quotaClient: QuotaWorkflowClient;
+}): DelegationAddStepHandler {
+  return async (runId, rawStep) => {
+    if (!deps.quotaClient.executeAddStep) {
+      throw new DelegationStepRequestError(
+        'delegation addStep client is not configured',
+        503,
+        'AddStepNotConfigured',
+      );
+    }
+    const record = await deps.runStore.find(runId, { includeExpired: true });
+    const workflowId =
+      record && typeof record.extra.delegationWorkflowId === 'string' && record.extra.delegationWorkflowId.trim()
+        ? record.extra.delegationWorkflowId.trim()
+        : undefined;
+    if (!workflowId) {
+      throw new DelegationStepRequestError(
+        'run is not associated with an active delegation workflow',
+        403,
+        'NotADelegationRun',
+      );
+    }
+    if (!rawStep || typeof rawStep !== 'object' || Array.isArray(rawStep)) {
+      throw new DelegationStepRequestError('step must be an object', 400, 'InvalidStep');
+    }
+    try {
+      return await deps.quotaClient.executeAddStep({
+        workflowId,
+        step: rawStep as DelegationStep,
+        addedBy: 'agent',
+      });
+    } catch (error) {
+      const cause = (error as { cause?: { message?: string; type?: string } })?.cause;
+      const message =
+        typeof cause?.message === 'string' && cause.message
+          ? cause.message
+          : error instanceof Error
+            ? error.message
+            : String(error);
+      const code = typeof cause?.type === 'string' && cause.type ? cause.type : 'AddStepRejected';
+      throw new DelegationStepRequestError(message, 400, code);
+    }
+  };
 }
 
 export type AcceptDelegationAuthArgs = {
@@ -129,6 +318,19 @@ export type AcceptDelegationAuthArgs = {
   ticket?: string;
   maxTokens: number;
   ttlSeconds: number;
+};
+
+export type PrepareChildDelegationArgs = {
+  parentRunId: string;
+  childWorkflowId: string;
+  owner: string;
+  approvedBy?: string;
+  verified: boolean;
+};
+
+export type PrepareChildDelegationResult = {
+  grant?: string;
+  ticket?: string;
 };
 
 export type DeliverDelegationResultArgs = {
@@ -150,18 +352,42 @@ export type DelegationActivitiesDeps = {
   mcpCalls?: McpCallLogStore;
   mcpConfig?: McpGatewayConfig;
   quotaClient?: QuotaWorkflowClient;
+  jtiStore?: JtiStore;
+  /** Shared secret for internal parent->child grants (falls back to TOKEN_EXCHANGE_KEY / ASYNC_TASK_GRANT_SECRET / ephemeral key). */
+  internalGrantSecret?: Buffer;
   config?: DelegationOrchestratorConfig;
   fetchImpl?: typeof fetch;
   now?: () => number;
 };
+
+export function resolveInternalGrantSecret(deps: DelegationActivitiesDeps, env: NodeJS.ProcessEnv = process.env): Buffer {
+  if (deps.internalGrantSecret && deps.internalGrantSecret.length >= 16) {
+    return deps.internalGrantSecret;
+  }
+  if (deps.exchange) {
+    return createHmac('sha256', deps.exchange.config.key).update('internal-child-grant-v1').digest();
+  }
+  const grantSecret = env.ASYNC_TASK_GRANT_SECRET?.trim();
+  if (grantSecret) {
+    return createHmac('sha256', Buffer.from(grantSecret, 'utf8')).update('internal-child-grant-v1').digest();
+  }
+  return randomBytes(32);
+}
 
 export type DelegationActivities = ReturnType<typeof createDelegationActivities>;
 
 export function createDelegationActivities(deps: DelegationActivitiesDeps = {}) {
   const fetchImpl = deps.fetchImpl ?? fetch;
   const now = deps.now ?? Date.now;
+  const internalGrantSecret = resolveInternalGrantSecret(deps);
+  const jtiStore = deps.jtiStore ?? new MemoryJtiStore(now);
 
   return {
+    /** Verifies an orchestrator-minted internal child grant (never exported as a public API). */
+    _verifyInternalChildGrant(input: VerifyGrantInput): Promise<VerifiedGrant> {
+      return verifyInternalChildGrant(internalGrantSecret, input, { jtiStore, now });
+    },
+
     /**
      * Validates an encrypted offline-token JWE ticket, stores only its ciphertext
      * on the run row with `offlineDelegation: true` so every downstream tool call
@@ -209,11 +435,81 @@ export function createDelegationActivities(deps: DelegationActivitiesDeps = {}) 
               ...record.extra,
               ticket,
               offlineDelegation: true,
+              delegationWorkflowId: args.workflowId,
             },
           },
         };
       });
       return { accepted: true };
+    },
+
+    /**
+     * Extends the run record TTL while a delegation is waiting (for example during
+     * a 24h approval wait after 7h of quota queueing) so `extra.ticket` is not swept
+     * before resuming, delivering results, or revoking the offline token.
+     */
+    async extendDelegationRunExpiry(args: { runId: string; ttlSeconds: number }): Promise<void> {
+      if (!deps.runStore || !Number.isFinite(args.ttlSeconds) || args.ttlSeconds <= 0) return;
+      await deps.runStore.extendExpiry(args.runId, Math.ceil(args.ttlSeconds * 1000));
+    },
+
+    /**
+     * Mints a fresh single-use child-bound internal grant and (when the parent run
+     * holds an encrypted ticket) re-encrypts a child-bound JWE ticket in orchestrator
+     * memory so the parent's grant/ticket are never replayed or rejected by the child.
+     */
+    async prepareChildDelegation(args: PrepareChildDelegationArgs): Promise<PrepareChildDelegationResult> {
+      if (!args.verified || !args.owner.trim() || !args.childWorkflowId.trim()) {
+        return {};
+      }
+      const owner = args.owner.trim();
+      const childWorkflowId = args.childWorkflowId.trim();
+      if (deps.runStore) {
+        const parent = await deps.runStore.find(args.parentRunId, { includeExpired: true });
+        if (parent && (!parent.verified || parent.initiator !== owner)) {
+          throw ApplicationFailure.nonRetryable(
+            'parent run owner does not match child delegation owner',
+            'DelegationOwnerMismatch',
+          );
+        }
+      }
+      const grant = mintInternalChildGrant(internalGrantSecret, {
+        parentRunId: args.parentRunId,
+        childWorkflowId,
+        owner,
+        approvedBy: args.approvedBy,
+        nowMs: now(),
+      });
+      let childTicket: string | undefined;
+      if (deps.exchange && deps.runStore) {
+        const parent = await deps.runStore.find(args.parentRunId, { includeExpired: true });
+        const rawTicket = typeof parent?.extra.ticket === 'string' ? parent.extra.ticket : undefined;
+        if (rawTicket) {
+          try {
+            const opened = decryptTicket(deps.exchange.config.key, rawTicket);
+            if (opened.header.requestedBy === owner && opened.payload.refreshToken) {
+              childTicket = encryptTicket(
+                deps.exchange.config.key,
+                {
+                  alg: 'dir',
+                  enc: 'A256GCM',
+                  workflowId: childWorkflowId,
+                  requestedBy: owner,
+                  trigger: opened.header.trigger,
+                  exp: Math.floor(now() / 1000) + CHILD_TICKET_TTL_SECONDS,
+                },
+                opened.payload,
+              );
+            }
+          } catch {
+            // If ticket cannot be decrypted, omit child ticket; child still has verified owner grant.
+          }
+        }
+      }
+      return {
+        grant,
+        ...(childTicket ? { ticket: childTicket } : {}),
+      };
     },
 
     /**
@@ -235,10 +531,22 @@ export function createDelegationActivities(deps: DelegationActivitiesDeps = {}) 
     /**
      * Delivers the finalized delegation result to the owner's conversation via
      * Backstage's actions invoke API using a freshly exchanged user token.
-     * Verifies both the run's verified initiator and the exchanged token's `sub`
-     * match `args.owner` so results are never delivered to another user.
+     * Target URLs come strictly from orchestrator configuration — workflow input
+     * cannot override them. Verifies both the run's verified initiator and the
+     * exchanged token's `sub` match `args.owner`.
      */
     async deliverDelegationResult(args: DeliverDelegationResultArgs): Promise<DeliverDelegationResultOutput> {
+      const deliveryRaw = args.delivery as Record<string, unknown>;
+      if (
+        deliveryRaw &&
+        typeof deliveryRaw === 'object' &&
+        (deliveryRaw.backstageBaseUrl !== undefined || deliveryRaw.backstageAuthUrl !== undefined)
+      ) {
+        throw ApplicationFailure.nonRetryable(
+          'resultDelivery cannot override orchestrator backstageBaseUrl or backstageAuthUrl',
+          'ResultDeliveryOverrideForbidden',
+        );
+      }
       const cfg = deps.config ?? parseDelegationConfig();
       const owner = args.owner.trim();
       if (!owner) {
@@ -260,11 +568,8 @@ export function createDelegationActivities(deps: DelegationActivitiesDeps = {}) 
         }
       }
 
-      const baseUrl = (args.delivery.backstageBaseUrl ?? cfg.backstageBaseUrl)?.replace(/\/+$/, '');
-      const authUrl =
-        args.delivery.backstageAuthUrl ??
-        cfg.backstageAuthUrl ??
-        (baseUrl ? `${baseUrl}/api/auth/keycloak-bearer/refresh` : undefined);
+      const baseUrl = cfg.backstageBaseUrl?.replace(/\/+$/, '');
+      const authUrl = cfg.backstageAuthUrl ?? (baseUrl ? `${baseUrl}/api/auth/keycloak-bearer/refresh` : undefined);
 
       if (!baseUrl) {
         throw ApplicationFailure.nonRetryable(
@@ -377,6 +682,15 @@ export function createDelegationActivities(deps: DelegationActivitiesDeps = {}) 
     async cancelQuotaRequest(args: { quotaWorkflowId: string; delegationWorkflowId: string }): Promise<void> {
       if (!deps.quotaClient) return;
       await deps.quotaClient.signalCancel(args);
+    },
+
+    /** Checks whether a tracked active delegation workflow is still RUNNING (used by userQuotaWorkflow liveness sweeps). */
+    async isWorkflowRunning(args: { workflowId: string }): Promise<{ running: boolean }> {
+      if (!deps.quotaClient?.isWorkflowRunning) {
+        return { running: true };
+      }
+      const running = await deps.quotaClient.isWorkflowRunning(args.workflowId);
+      return { running };
     },
   };
 }
