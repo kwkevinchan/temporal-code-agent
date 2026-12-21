@@ -5,10 +5,15 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { resolveContractOperation, validateJsonSchema } from '../contractValidator';
 import type { DelegationFinalResult, WorkflowContract } from '../delegationTypes';
-import { createDelegationActivities, parseDelegationConfig } from './delegationActivities';
+import {
+  createDelegationActivities,
+  createDelegationAddStepHandler,
+  parseDelegationConfig,
+} from './delegationActivities';
 import { McpGateway } from './mcp/gateway';
 import { decryptTicket, encryptTicket, readJwtSub } from './mcp/ticket';
 import { TokenExchangeService, type TokenExchangeAdapter } from './mcp/tokenExchange';
+import { LlmProxy } from './proxy';
 import { createMemoryOrchestratorStores } from './store/memory';
 
 const KEY = Buffer.alloc(32, 0x42);
@@ -809,4 +814,229 @@ test('examples/backstage/entities.yaml contracts stay aligned with contracts/*.c
 
   // Test workflow helpers must live outside src/ and never ship into dist/.
   assert.equal(existsSync(join(repoRoot, 'packages', 'core', 'dist', 'delegation.testWorkflows.js')), false);
+});
+
+test('delegation addStep caller resolves workflow targets from confirmed plan/catalog, blocks spoofing & delegationWorkflow, and enforces 403/401 auth', async () => {
+  const stores = createMemoryOrchestratorStores();
+  const forwarded: Array<{ workflowId: string; step: Record<string, unknown> }> = [];
+  const confirmedTarget = {
+    entityRef: 'temporalworkflow:default/code-agent',
+    workflowType: 'codeAgentWorkflow',
+    taskQueue: 'code-agent',
+    operation: 'execute',
+    passWorkspaceLease: true,
+  };
+  const catalogTarget = {
+    entityRef: 'temporalworkflow:default/lint-check',
+    workflowType: 'lintCheckWorkflow',
+    taskQueue: 'lint-queue',
+  };
+
+  const handler = createDelegationAddStepHandler({
+    runStore: stores.runs,
+    quotaClient: {
+      async signalWithStartRequest() {},
+      async signalRelease() {},
+      async signalCancel() {},
+      async executeAddStep(args) {
+        forwarded.push({ workflowId: args.workflowId, step: args.step as unknown as Record<string, unknown> });
+        return { accepted: true, stepId: args.step.id, totalSteps: forwarded.length + 1 };
+      },
+    },
+    resolveTarget(entityRef) {
+      if (entityRef === 'temporalworkflow:default/lint-check') return catalogTarget;
+      if (entityRef === 'temporalworkflow:default/nested-delegation') {
+        return {
+          entityRef,
+          workflowType: 'delegationWorkflow',
+          taskQueue: 'code-agent',
+        };
+      }
+      return undefined;
+    },
+  });
+
+  // Register a delegation run AND a regular non-delegation run.
+  await stores.runs.register({
+    runId: 'wf-del/r1',
+    trigger: 'user',
+    initiator: 'user:default/alice',
+    verified: true,
+    upstreams: [],
+    maxTokens: 100_000,
+    ttlMs: 3600_000,
+  });
+  await stores.runs.lockRun('wf-del/r1', async rec => ({
+    result: undefined,
+    update: {
+      extra: {
+        ...(rec?.extra ?? {}),
+        delegationWorkflowId: 'wf-del',
+        delegationAllowedTargets: {
+          'temporalworkflow:default/code-agent': confirmedTarget,
+        },
+      },
+    },
+  }));
+
+  await stores.runs.register({
+    runId: 'wf-regular/r1',
+    trigger: 'user',
+    initiator: 'user:default/alice',
+    verified: true,
+    upstreams: [],
+    maxTokens: 100_000,
+    ttlMs: 3600_000,
+  });
+
+  const proxy = new LlmProxy({
+    upstreamBaseUrl: 'http://127.0.0.1:1/v1',
+    upstreamKey: 'test-key',
+    model: 'test-model',
+    runKeyStore: stores.runKeys,
+    delegationAddStep: handler,
+  });
+  const port = await proxy.listen(0, '127.0.0.1');
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const delKey = await proxy.issue('wf-del/r1', 60_000, 100_000);
+    const regularKey = await proxy.issue('wf-regular/r1', 60_000, 100_000);
+    const revokedKey = await proxy.issue('wf-del/r2', 60_000, 100_000);
+    await proxy.revoke('wf-del/r2');
+
+    const postStep = (key: string, step: Record<string, unknown>) =>
+      fetch(`${baseUrl}/delegation/steps`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
+        body: JSON.stringify({ step }),
+      });
+
+    // 1. Non-delegation run key -> 403 Forbidden.
+    const nonDelRes = await postStep(regularKey, {
+      id: 's-non-del',
+      title: 'Not allowed',
+      kind: 'agent',
+      entityRef: 'temporalworkflow:default/code-agent',
+      dod: 'done',
+      instructions: 'work',
+    });
+    assert.equal(nonDelRes.status, 403);
+
+    // 2. Revoked key -> 401 Unauthorized.
+    const revokedRes = await postStep(revokedKey, {
+      id: 's-revoked',
+      title: 'Revoked',
+      kind: 'agent',
+      entityRef: 'temporalworkflow:default/code-agent',
+      dod: 'done',
+      instructions: 'work',
+    });
+    assert.equal(revokedRes.status, 401);
+
+    // 3. Allowed entityRef with omitted target -> resolved from confirmed plan!
+    const okConfirmed = await postStep(delKey, {
+      id: 's-confirmed',
+      title: 'Confirmed target',
+      kind: 'workflow',
+      entityRef: 'temporalworkflow:default/code-agent',
+      dod: 'done',
+      input: { role: 'researcher', workspaceKey: 'alice', spec: 'check' },
+    });
+    assert.equal(okConfirmed.status, 200);
+    assert.deepEqual(forwarded[0].step.target, confirmedTarget);
+
+    // 4. Spoofed target.workflowType under allowed entityRef -> 400 rejected!
+    const spoofed = await postStep(delKey, {
+      id: 's-spoof',
+      title: 'Spoofed workflowType',
+      kind: 'workflow',
+      entityRef: 'temporalworkflow:default/code-agent',
+      dod: 'done',
+      target: {
+        entityRef: 'temporalworkflow:default/code-agent',
+        workflowType: 'prodDeployWorkflow',
+        taskQueue: 'prod',
+      },
+      input: {},
+    });
+    assert.equal(spoofed.status, 400);
+
+    // 5. Attempting to target delegationWorkflow (directly or via catalog) -> 400 rejected!
+    const nestedDirect = await postStep(delKey, {
+      id: 's-nested-1',
+      title: 'Nested direct',
+      kind: 'workflow',
+      entityRef: 'temporalworkflow:default/code-agent',
+      dod: 'done',
+      target: {
+        entityRef: 'temporalworkflow:default/code-agent',
+        workflowType: 'delegationWorkflow',
+        taskQueue: 'code-agent',
+      },
+      input: { quota: { exempt: true } },
+    });
+    assert.equal(nestedDirect.status, 400);
+
+    const nestedCatalog = await postStep(delKey, {
+      id: 's-nested-2',
+      title: 'Nested catalog',
+      kind: 'workflow',
+      entityRef: 'temporalworkflow:default/nested-delegation',
+      dod: 'done',
+      input: { quota: { exempt: true } },
+    });
+    assert.equal(nestedCatalog.status, 400);
+
+    // 6. Entity not present in confirmed plan or catalog -> 400 rejected!
+    const unknown = await postStep(delKey, {
+      id: 's-unknown',
+      title: 'Unknown entity',
+      kind: 'workflow',
+      entityRef: 'temporalworkflow:default/unapproved',
+      dod: 'done',
+      input: {},
+    });
+    assert.equal(unknown.status, 400);
+
+    // 7. Entity resolved from catalog (non-delegationWorkflow) -> 200 accepted with catalog target!
+    const okCatalog = await postStep(delKey, {
+      id: 's-catalog',
+      title: 'Catalog target',
+      kind: 'workflow',
+      entityRef: 'temporalworkflow:default/lint-check',
+      dod: 'lint passes',
+      input: { branch: 'main' },
+    });
+    assert.equal(okCatalog.status, 200);
+    assert.equal(forwarded.length, 2);
+    assert.deepEqual(forwarded[1].step.target, catalogTarget);
+  } finally {
+    await proxy.close();
+    await stores.close();
+  }
+});
+
+test('createDelegationActivities reads options.env for multi-replica internal child grant secret derivation', async () => {
+  const stores = createMemoryOrchestratorStores();
+  const replicaEnv = { ASYNC_TASK_GRANT_SECRET: 'shared-options-env-secret-123' };
+  const replicaA = createDelegationActivities({ runStore: stores.runs, jtiStore: stores.jtis, env: replicaEnv });
+  const replicaB = createDelegationActivities({ runStore: stores.runs, jtiStore: stores.jtis, env: replicaEnv });
+
+  const prepared = await replicaA.prepareChildDelegation({
+    parentRunId: 'wf-multi/r1',
+    childWorkflowId: 'wf-multi/step-1-code',
+    owner: 'user:default/alice',
+    verified: true,
+  });
+  assert.ok(prepared.grant);
+
+  const verified = await replicaB._verifyInternalChildGrant({
+    grant: prepared.grant,
+    workflowId: 'wf-multi/step-1-code',
+    runId: 'child-r1',
+  });
+  assert.equal(verified.verified, true);
+  assert.equal(verified.requestedBy, 'user:default/alice');
+  await stores.close();
 });

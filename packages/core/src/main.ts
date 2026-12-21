@@ -216,6 +216,7 @@ export async function startOrchestrator(options: StartOrchestratorOptions = {}):
         quotaClient,
         jtiStore: stores.jtis,
         config: delegationConfig,
+        env,
       },
     ),
   });

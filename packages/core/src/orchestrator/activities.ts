@@ -55,6 +55,7 @@ import {
   INTERNAL_CHILD_GRANT_PREFIX,
   type DelegationActivitiesDeps,
 } from './delegationActivities';
+import type { DelegationTarget } from '../delegationTypes';
 
 export type IssueRunKeyArgs = {
   runId: string;
@@ -76,6 +77,8 @@ export type IssueRunKeyArgs = {
   maxToolCalls?: number;
   /** Parent delegation workflow id recorded on the run row so sandbox agents can invoke addStep. */
   delegationWorkflowId?: string;
+  /** Confirmed plan workflow targets keyed by entityRef for orchestrator-side agent addStep target resolution. */
+  delegationAllowedTargets?: Record<string, DelegationTarget>;
 };
 
 export type McpRuntime = {
@@ -239,7 +242,8 @@ export function orchestratorActivities(
         await runStore.setWaiting(args.runId, null);
         if (
           (typeof args.maxToolCalls === 'number' && Number.isInteger(args.maxToolCalls) && args.maxToolCalls > 0) ||
-          (typeof args.delegationWorkflowId === 'string' && args.delegationWorkflowId.trim().length > 0)
+          (typeof args.delegationWorkflowId === 'string' && args.delegationWorkflowId.trim().length > 0) ||
+          args.delegationAllowedTargets !== undefined
         ) {
           await runStore.lockRun(args.runId, async record => {
             if (!record) return { result: undefined };
@@ -249,6 +253,9 @@ export function orchestratorActivities(
             }
             if (typeof args.delegationWorkflowId === 'string' && args.delegationWorkflowId.trim()) {
               extra.delegationWorkflowId = args.delegationWorkflowId.trim();
+            }
+            if (args.delegationAllowedTargets !== undefined) {
+              extra.delegationAllowedTargets = args.delegationAllowedTargets;
             }
             return { result: undefined, update: { extra } };
           });

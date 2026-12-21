@@ -11,6 +11,7 @@ export const DEFAULT_PLAN_TTL_MS = 8 * 60 * 60 * 1000;
 export const DEFAULT_MAX_CONCURRENT_PER_USER = 2;
 
 export const QUOTA_WORKFLOW_PREFIX = 'delegation-quota:';
+export const DELEGATION_WORKFLOW_TYPE = 'delegationWorkflow';
 
 export type JsonObject = Record<string, unknown>;
 
@@ -491,4 +492,23 @@ export function resolvePlanExpiresAt(input: Pick<DelegationWorkflowInput, 'creat
     throw new Error('planExpiresAt must be a valid timestamp or ISO-8601 date string');
   }
   return Math.min(parsed, maxDeadline);
+}
+
+/**
+ * Extracts the confirmed `entityRef -> DelegationTarget` map from an initial
+ * confirmed plan, excluding any nested `delegationWorkflow` target. Used by
+ * orchestrator-side agent `addStep` callers so self-added `kind: "workflow"`
+ * steps can only target entities already resolved from the confirmed plan
+ * (or catalog) rather than agent-supplied arbitrary workflow types.
+ */
+export function collectConfirmedWorkflowTargets(steps: readonly DelegationStep[]): Record<string, DelegationTarget> {
+  const targets: Record<string, DelegationTarget> = {};
+  for (const step of steps) {
+    if (step.kind !== 'workflow') continue;
+    if (step.target.workflowType.trim() === DELEGATION_WORKFLOW_TYPE) continue;
+    const key = step.entityRef.trim().toLowerCase();
+    if (!key || key in targets) continue;
+    targets[key] = step.target;
+  }
+  return targets;
 }

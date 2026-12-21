@@ -235,6 +235,7 @@ async function withWorker<T>(
       upstreamBaseUrl: 'http://127.0.0.1:1/v1',
       upstreamKey: 'test-key',
       model: 'test-model',
+      now: nowFn,
       runKeyStore: stores.runKeys,
       mcp: gateway,
       delegationAddStep,
@@ -317,6 +318,18 @@ async function withWorker<T>(
             await syncClock();
             return baseActivities.releaseWorkspaceLease(args);
           },
+          ...(options.useRealProxy
+            ? {
+                async issueRunKey(args: Parameters<typeof baseActivities.issueRunKey>[0]) {
+                  await syncClock();
+                  return baseActivities.issueRunKey(args);
+                },
+                async revokeRunKey(args: Parameters<typeof baseActivities.revokeRunKey>[0]) {
+                  await syncClock();
+                  return baseActivities.revokeRunKey(args);
+                },
+              }
+            : {}),
         }
       : {}),
     ...(options.useRealProxy
@@ -1556,6 +1569,211 @@ test('Temporal: sandbox agent dynamically adds steps via MCP delegation_add_step
       assert.equal(mcpToolsListed.includes('delegation_add_step'), true);
       assert.equal(mcpMissingDodRejected, true);
       assert.equal(httpDeniedEntityRejected, true);
+    },
+  );
+});
+
+test('Temporal: agent self-added kind:workflow steps resolve target from confirmed plan and block spoofed/nested targets', async () => {
+  let proxyUrlRef = '';
+  let spoofedRejected = false;
+  let nestedRejected = false;
+  let unapprovedRejected = false;
+
+  await withWorker(
+    {
+      useRealProxy: true,
+      onExec: async (_handle, input) => {
+        if (input.spec.includes('## Step 1:')) {
+          const postStep = (step: Record<string, unknown>) =>
+            fetch(`${proxyUrlRef}/delegation/steps`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json', authorization: `Bearer ${input.runKey}` },
+              body: JSON.stringify({ step }),
+            });
+
+          // 1. Spoofed workflowType under an allowed entityRef -> rejected (400)!
+          const spoofRes = await postStep({
+            id: 's-spoof',
+            title: 'Spoof target',
+            kind: 'workflow',
+            entityRef: 'temporalworkflow:default/echo',
+            dod: 'never',
+            target: {
+              entityRef: 'temporalworkflow:default/echo',
+              workflowType: 'prodDeployWorkflow',
+              taskQueue: 'prod',
+            },
+            input: { label: 'spoof' },
+          });
+          spoofedRejected = spoofRes.status === 400;
+
+          // 2. Nested delegationWorkflow attempt -> rejected (400)!
+          const nestedRes = await postStep({
+            id: 's-nested',
+            title: 'Nested delegation',
+            kind: 'workflow',
+            entityRef: 'temporalworkflow:default/echo',
+            dod: 'never',
+            target: {
+              entityRef: 'temporalworkflow:default/echo',
+              workflowType: 'delegationWorkflow',
+              taskQueue: 'code-agent',
+            },
+            input: { quota: { exempt: true } },
+          });
+          nestedRejected = nestedRes.status === 400;
+
+          // 3. Unapproved entityRef not in confirmed plan -> rejected (400)!
+          const unapprovedRes = await postStep({
+            id: 's-unapproved',
+            title: 'Unknown entity',
+            kind: 'workflow',
+            entityRef: 'temporalworkflow:default/unknown-workflow',
+            dod: 'never',
+            input: { label: 'unknown' },
+          });
+          unapprovedRejected = unapprovedRes.status === 400;
+
+          // 4. Valid entityRef from confirmed plan (omitting target!) -> orchestrator injects confirmed target -> 200!
+          const okRes = await postStep({
+            id: 's3-added-echo',
+            title: 'Added echo step',
+            kind: 'workflow',
+            entityRef: 'temporalworkflow:default/echo',
+            dod: 'echo completes',
+            input: { label: 'from-agent-resolved' },
+          });
+          assert.equal(okRes.status, 200, `expected 200, got ${okRes.status}: ${await okRes.text()}`);
+        }
+        return { summary: 'agent ok', artifacts: [], sessionId: 'ses_wf_target' };
+      },
+    },
+    async ctx => {
+      proxyUrlRef = ctx.proxyBaseUrl!;
+      const result = (await ctx.env.client.workflow.execute('delegationWorkflow', {
+        taskQueue: ctx.taskQueue,
+        workflowId: 'wf-agent-workflow-target-guard',
+        args: [
+          {
+            owner: 'user:default/alice',
+            workspaceKey: 'alice',
+            brief: { instructions: 'test confirmed plan target resolution' },
+            quota: { exempt: true },
+            steps: [
+              {
+                id: 's1-agent',
+                title: 'Agent step',
+                kind: 'agent',
+                instructions: 'try spoofed and valid workflow additions',
+              },
+              {
+                id: 's2-confirmed-echo',
+                title: 'Confirmed echo step',
+                kind: 'workflow',
+                entityRef: 'temporalworkflow:default/echo',
+                target: {
+                  entityRef: 'temporalworkflow:default/echo',
+                  workflowType: 'echoChildWorkflow',
+                  taskQueue: ctx.taskQueue,
+                  contract: ECHO_CONTRACT,
+                },
+                input: { label: 'confirmed' },
+              },
+            ],
+          } satisfies DelegationWorkflowInput,
+        ],
+      })) as DelegationFinalResult;
+
+      assert.equal(result.status, 'completed');
+      assert.equal(spoofedRejected, true);
+      assert.equal(nestedRejected, true);
+      assert.equal(unapprovedRejected, true);
+      assert.deepEqual(
+        result.steps.map(s => s.stepId),
+        ['s1-agent', 's2-confirmed-echo', 's3-added-echo'],
+      );
+      assert.equal(result.steps[2].summary, 'echo:from-agent-resolved');
+    },
+  );
+});
+
+test('Temporal time-skipping: without ticket (authAccepted=false), runStore expiry is extended across >1h approval wait so token accounting never resets', async () => {
+  let stepExecCount = 0;
+
+  await withWorker(
+    {
+      useRealProxy: true,
+      syncTimeWithTemporal: true,
+      onExec: async (_handle, input) => {
+        stepExecCount += 1;
+        // Simulate real token consumption via runKeyStore: Step 1 uses 60k, Step 2 uses 50k (total 110k > 100k cap).
+        const record = await activeStores.runKeys.findByKey(input.runKey);
+        assert.ok(record, 'runKey must be live in runKeyStore');
+        const used = stepExecCount === 1 ? 60_000 : 50_000;
+        await activeStores.runKeys.addUsage(record.runId, used);
+        return { summary: `step ${stepExecCount} ok`, artifacts: [], sessionId: 'ses_no_ticket' };
+      },
+    },
+    async ctx => {
+      activeStores = ctx.stores;
+      const handle = await ctx.env.client.workflow.start('delegationWorkflow', {
+        taskQueue: ctx.taskQueue,
+        workflowId: 'wf-no-ticket-long-approval',
+        args: [
+          {
+            owner: 'user:default/alice',
+            workspaceKey: 'alice',
+            brief: { instructions: 'no ticket long approval token accounting' },
+            quota: { exempt: true },
+            limits: { maxTokens: 100_000 },
+            steps: [
+              {
+                id: 's1',
+                title: 'First agent step (60k tokens)',
+                kind: 'agent',
+                instructions: 'step 1',
+              },
+              {
+                id: 's2',
+                title: 'Second agent step after 2h approval wait (50k tokens)',
+                kind: 'agent',
+                requiresApproval: true,
+                instructions: 'step 2',
+              },
+              {
+                id: 's3',
+                title: 'Must not run once 100k budget is exceeded',
+                kind: 'agent',
+                instructions: 'step 3',
+              },
+            ],
+          } satisfies DelegationWorkflowInput,
+        ],
+      });
+
+      while ((await handle.query(delegationStatus)).waitingForApproval?.stepId !== 's2') {
+        await new Promise(r => setTimeout(r, 20));
+      }
+
+      // Wait 2 hours (> 1h initial run key TTL) and sweep expired rows!
+      await ctx.env.sleep('2 hours');
+      await ctx.syncClock();
+      await ctx.stores.sweepExpired();
+
+      // Run row must still exist with Step 1's 60,000 used tokens!
+      const runRows = await ctx.stores.runs.find(`wf-no-ticket-long-approval/${handle.firstExecutionRunId}`);
+      assert.ok(runRows, 'run row must survive 2h approval wait even without ticket');
+      assert.equal(runRows.usedTokens, 60_000);
+
+      await handle.executeUpdate(approveStep, { args: [{ stepId: 's2', decision: 'approve' }] });
+      const result = (await handle.result()) as DelegationFinalResult;
+
+      assert.equal(result.status, 'failed');
+      assert.equal(result.reason, 'token_budget_exceeded');
+      assert.equal(result.steps.length, 2);
+      assert.equal(result.steps[0].usedTokens, 60_000);
+      assert.equal(result.steps[1].usedTokens, 50_000);
+      assert.equal(result.usedTokens, 110_000);
     },
   );
 });

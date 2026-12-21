@@ -34,7 +34,7 @@ All limits and `denyEntities` are frozen into the plan at confirmation time and 
 `delegationWorkflow` uses validated Temporal Updates (not signals) for human and upstream interactions:
 
 - **`approveStep`**: approves or rejects the currently pending step (`stepId` must match; duplicate decisions are rejected by the validator so an approved step executes at most once).
-- **`addStep`**: dynamically appends a step after validating `maxSteps`, non-empty `dod`, non-empty `entityRef`, uniqueness, and `limits.denyEntities`. Sandboxed agents running inside a delegation step can invoke `addStep` via either the built-in MCP tool `delegation_add_step` or `POST /delegation/steps` on the orchestrator proxy, authenticated with their live `runKey`; all validation rules remain enforced by the workflow's Update validator.
+- **`addStep`**: dynamically appends a step after validating `maxSteps`, non-empty `dod`, non-empty `entityRef`, uniqueness, and `limits.denyEntities`. Sandboxed agents running inside a delegation step can invoke `addStep` via either the built-in MCP tool `delegation_add_step` or `POST /delegation/steps` on the orchestrator proxy, authenticated with their live `runKey`; for `kind: "workflow"` steps, the orchestrator resolves `target` strictly from the confirmed plan (or catalog) for that `entityRef`, rejects unknown or spoofed targets, and forbids targeting `delegationWorkflow`. Workflow-level validation rules remain enforced by the Update validator.
 - **`appendMessage`**: attaches a verbatim user message for subsequent agent steps without creating a separate sub-session.
 - **`stopDelegation`**: cancels the active step scope (if any) and gracefully finalizes the chain (snapshot, result delivery, token revocation, quota release).
 - **`delegationStatus`** (Query): returns live progress, `waitingForApproval`, `circuitBreakerTrippedAt`, `resultFinalized`, and `finalResult`.
@@ -43,8 +43,9 @@ All limits and `denyEntities` are frozen into the plan at confirmation time and 
 
 1. **Encrypted transit and storage**: The offline refresh token is sealed into a JWE compact ticket (`alg: "dir"`, `enc: "A256GCM"`, `TOKEN_EXCHANGE_KEY`) before entering `delegation.ticket`. Plaintext tokens never appear in workflow input, Temporal Event History, or sandbox activities.
 2. **Fresh per-call exchange and rotation**: `acceptDelegationAuth` stores only the JWE ciphertext with `offlineDelegation: true` in `RunStore`. On every MCP tool call and result delivery, `TokenExchangeService` exchanges the stored offline token for a fresh access token (without cross-call caching), atomically saves any rotated refresh token back into the encrypted JWE, and performs second-stage exchange via Backstage `keycloak-bearer /refresh` when configured.
-3. **Active revocation**: On every chain exit (completion, failure, stop, cancellation, timeout, or expiry), `revokeDelegationAuth` revokes the latest rotated refresh token at the IdP and wipes the stored ciphertext.
-4. **User SSO logout**: Signing out of the browser SSO session does **not** invalidate an active Keycloak `offline_access` token; revocation happens explicitly when the delegation ends or is stopped/cancelled, or when the Keycloak Offline Session Max lifetime expires.
+3. **Keycloak realm `Revoke Refresh Token` must stay OFF**: Parent and child workflows share the same offline refresh token. Keep **Revoke Refresh Token** disabled in Keycloak realm settings (see [Token exchange setup](./token-exchange.md#step-by-step-setup)); enabling it causes a child refresh to invalidate the parent's refresh token, breaking final result delivery and end-of-chain revocation.
+4. **Active revocation**: On every chain exit (completion, failure, stop, cancellation, timeout, or expiry), `revokeDelegationAuth` revokes the latest rotated refresh token at the IdP and wipes the stored ciphertext.
+5. **User SSO logout**: Signing out of the browser SSO session does **not** invalidate an active Keycloak `offline_access` token; revocation happens explicitly when the delegation ends or is stopped/cancelled, or when the Keycloak Offline Session Max lifetime expires.
 
 ## Result Delivery
 

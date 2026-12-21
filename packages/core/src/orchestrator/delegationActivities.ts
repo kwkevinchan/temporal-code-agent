@@ -4,6 +4,7 @@ import type { Client } from '@temporalio/client';
 import {
   addStep,
   cancelQuotaRequest,
+  DELEGATION_WORKFLOW_TYPE,
   DEFAULT_MAX_CONCURRENT_PER_USER,
   releaseQuotaSlot,
   requestQuotaSlot,
@@ -11,6 +12,7 @@ import {
   type DelegationFinalResult,
   type DelegationResultDeliveryConfig,
   type DelegationStep,
+  type DelegationTarget,
 } from '../delegationTypes';
 import type { VerifiedGrant, VerifyGrantInput } from './grant';
 import { resolveRunUpstreams, type McpGatewayConfig } from './mcp/config';
@@ -255,16 +257,31 @@ export class DelegationStepRequestError extends Error {
 
 export type DelegationAddStepHandler = (runId: string, step: unknown) => Promise<AddStepResult>;
 
+export type DelegationTargetResolver = (
+  entityRef: string,
+) => Promise<DelegationTarget | undefined> | DelegationTarget | undefined;
+
+function readConfirmedTargets(extra: Record<string, unknown>): Record<string, DelegationTarget> {
+  const raw = extra.delegationAllowedTargets;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  return raw as Record<string, DelegationTarget>;
+}
+
 /**
  * Orchestrator-side handler used by sandboxed agents (via MCP `delegation_add_step`
  * or `POST /delegation/steps` authenticated by a live run key) to submit a
  * self-added step to the parent `delegationWorkflow`'s `addStep` Update.
- * Validation rules (10-step cap, required DoD/entityRef, frozen deny list) remain
- * enforced exclusively by the workflow's Update validator.
+ *
+ * For `kind: "workflow"` steps, the caller resolves `target` strictly from the
+ * confirmed plan's `entityRef -> DelegationTarget` map (or an optional catalog
+ * resolver), never trusting arbitrary agent-supplied targets and never allowing
+ * `delegationWorkflow` as a nested target. Workflow-level rules (10-step cap,
+ * required DoD/entityRef, frozen deny list) remain enforced by the Update validator.
  */
 export function createDelegationAddStepHandler(deps: {
   runStore: RunStore;
   quotaClient: QuotaWorkflowClient;
+  resolveTarget?: DelegationTargetResolver;
 }): DelegationAddStepHandler {
   return async (runId, rawStep) => {
     if (!deps.quotaClient.executeAddStep) {
@@ -289,10 +306,90 @@ export function createDelegationAddStepHandler(deps: {
     if (!rawStep || typeof rawStep !== 'object' || Array.isArray(rawStep)) {
       throw new DelegationStepRequestError('step must be an object', 400, 'InvalidStep');
     }
+
+    const stepRecord: Record<string, unknown> = { ...(rawStep as Record<string, unknown>) };
+    if (stepRecord.kind === 'workflow') {
+      const entityRef = typeof stepRecord.entityRef === 'string' ? stepRecord.entityRef.trim() : '';
+      if (!entityRef) {
+        throw new DelegationStepRequestError('workflow step requires a non-empty entityRef', 400, 'InvalidStep');
+      }
+      const suppliedTarget =
+        stepRecord.target && typeof stepRecord.target === 'object' && !Array.isArray(stepRecord.target)
+          ? (stepRecord.target as Record<string, unknown>)
+          : undefined;
+      if (typeof suppliedTarget?.workflowType === 'string' && suppliedTarget.workflowType.trim() === DELEGATION_WORKFLOW_TYPE) {
+        throw new DelegationStepRequestError(
+          'self-added workflow steps cannot target delegationWorkflow',
+          400,
+          'NestedDelegationForbidden',
+        );
+      }
+
+      const confirmedTargets = readConfirmedTargets(record?.extra ?? {});
+      const keyLower = entityRef.toLowerCase();
+      const resolvedTarget =
+        confirmedTargets[keyLower] ??
+        confirmedTargets[entityRef] ??
+        (deps.resolveTarget ? await deps.resolveTarget(entityRef) : undefined);
+
+      if (!resolvedTarget) {
+        throw new DelegationStepRequestError(
+          `workflow target for entity "${entityRef}" is not present in the confirmed plan or catalog`,
+          400,
+          'UnapprovedWorkflowTarget',
+        );
+      }
+      if (resolvedTarget.workflowType.trim() === DELEGATION_WORKFLOW_TYPE) {
+        throw new DelegationStepRequestError(
+          'self-added workflow steps cannot target delegationWorkflow',
+          400,
+          'NestedDelegationForbidden',
+        );
+      }
+      if (suppliedTarget) {
+        if (
+          typeof suppliedTarget.workflowType === 'string' &&
+          suppliedTarget.workflowType.trim() &&
+          suppliedTarget.workflowType.trim() !== resolvedTarget.workflowType
+        ) {
+          throw new DelegationStepRequestError(
+            `agent-supplied target workflowType "${suppliedTarget.workflowType.trim()}" does not match confirmed target for "${entityRef}"`,
+            400,
+            'TargetSpoofingForbidden',
+          );
+        }
+        if (
+          typeof suppliedTarget.taskQueue === 'string' &&
+          suppliedTarget.taskQueue.trim() &&
+          suppliedTarget.taskQueue.trim() !== resolvedTarget.taskQueue
+        ) {
+          throw new DelegationStepRequestError(
+            `agent-supplied target taskQueue "${suppliedTarget.taskQueue.trim()}" does not match confirmed target for "${entityRef}"`,
+            400,
+            'TargetSpoofingForbidden',
+          );
+        }
+        if (
+          typeof suppliedTarget.entityRef === 'string' &&
+          suppliedTarget.entityRef.trim() &&
+          suppliedTarget.entityRef.trim().toLowerCase() !== resolvedTarget.entityRef.trim().toLowerCase()
+        ) {
+          throw new DelegationStepRequestError(
+            `agent-supplied target entityRef "${suppliedTarget.entityRef.trim()}" does not match confirmed target for "${entityRef}"`,
+            400,
+            'TargetSpoofingForbidden',
+          );
+        }
+      }
+      // Always substitute the canonical confirmed/catalog target so agent cannot strip contract or escalate lease flags.
+      stepRecord.entityRef = resolvedTarget.entityRef;
+      stepRecord.target = { ...resolvedTarget };
+    }
+
     try {
       return await deps.quotaClient.executeAddStep({
         workflowId,
-        step: rawStep as DelegationStep,
+        step: stepRecord as unknown as DelegationStep,
         addedBy: 'agent',
       });
     } catch (error) {
@@ -355,6 +452,8 @@ export type DelegationActivitiesDeps = {
   jtiStore?: JtiStore;
   /** Shared secret for internal parent->child grants (falls back to TOKEN_EXCHANGE_KEY / ASYNC_TASK_GRANT_SECRET / ephemeral key). */
   internalGrantSecret?: Buffer;
+  /** Process environment override used when resolving fallback secrets and configuration. */
+  env?: NodeJS.ProcessEnv;
   config?: DelegationOrchestratorConfig;
   fetchImpl?: typeof fetch;
   now?: () => number;
@@ -379,7 +478,7 @@ export type DelegationActivities = ReturnType<typeof createDelegationActivities>
 export function createDelegationActivities(deps: DelegationActivitiesDeps = {}) {
   const fetchImpl = deps.fetchImpl ?? fetch;
   const now = deps.now ?? Date.now;
-  const internalGrantSecret = resolveInternalGrantSecret(deps);
+  const internalGrantSecret = resolveInternalGrantSecret(deps, deps.env ?? process.env);
   const jtiStore = deps.jtiStore ?? new MemoryJtiStore(now);
 
   return {
