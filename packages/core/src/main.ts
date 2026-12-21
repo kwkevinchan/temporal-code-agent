@@ -24,6 +24,7 @@ import {
   repoAccessEnabled,
 } from './orchestrator/repoAccess';
 import { createOrchestratorStoresFromEnv } from './orchestrator/store';
+import { parseWorkspaceConfig, WorkspaceError, WorkspaceService } from './orchestrator/workspace';
 
 export type StartOrchestratorOptions = {
   env?: NodeJS.ProcessEnv;
@@ -106,6 +107,19 @@ export async function startOrchestrator(options: StartOrchestratorOptions = {}):
   }
   const bundleBase = llmPublicUrl.replace(/\/v1\/?$/, '');
   const llmAuth = createLlmAuthProvider(llm);
+  const workspaceConfig = parseWorkspaceConfig(env);
+  const workspaceService = new WorkspaceService({
+    workspaces: stores.workspaces,
+    patches: stores.patches,
+    config: workspaceConfig,
+  });
+  const resolveRunOwner = async (runId: string): Promise<string> => {
+    const run = await stores.runs.find(runId, { includeExpired: true });
+    if (!run || !run.verified || !run.initiator) {
+      throw new WorkspaceError('workspace_not_found', 'verified workspace owner not found for run');
+    }
+    return run.initiator;
+  };
   const proxy = new LlmProxy({
     upstreamBaseUrl: llm.baseUrl,
     upstreamAuth: llmAuth,
@@ -114,6 +128,20 @@ export async function startOrchestrator(options: StartOrchestratorOptions = {}):
     bundle: repoOn ? (repo, branch) => bundle(repo, branch, { skipReadableCheck: true }) : bundle,
     savePatch: data => stores.patches.save(data),
     maxPatchBytes: stores.patches.maxBytes,
+    workspaceSnapshots: {
+      maxBytes: workspaceConfig.maxSnapshotBytes,
+      save: async ({ runId, workspaceId, leaseId, data }) => {
+        const owner = await resolveRunOwner(runId);
+        const { workspace } = await workspaceService.verifyLease({ workspaceId, owner, leaseId });
+        const ttlMs = Math.max(1_000, workspace.hardExpiresAt - Date.now());
+        return workspaceService.storeSnapshotBlob(data, ttlMs);
+      },
+      readLatest: async ({ runId, workspaceId }) => {
+        const owner = await resolveRunOwner(runId);
+        const latest = await workspaceService.readLatestSnapshot(workspaceId, owner);
+        return latest?.archive;
+      },
+    },
     mcp: mcpGateway,
     ...(repoOn
       ? {
@@ -153,6 +181,7 @@ export async function startOrchestrator(options: StartOrchestratorOptions = {}):
       stores.runs,
       exchange,
       { grants: stores.repoGrants, downloads: stores.bundleDownloads },
+      workspaceService,
     ),
   });
   try {

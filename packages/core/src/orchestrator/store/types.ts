@@ -1,4 +1,18 @@
 import type { PatchRef } from '../../config';
+import type {
+  WorkspaceLease,
+  WorkspaceRecord,
+  WorkspaceSnapshotMeta,
+  WorkspaceStatus,
+} from '../../workspaceTypes';
+import type { PatchSaveOptions } from '../patchStore';
+
+export type {
+  WorkspaceLease,
+  WorkspaceRecord,
+  WorkspaceSnapshotMeta,
+  WorkspaceStatus,
+};
 
 export type RunKeyRecord = {
   runId: string;
@@ -26,12 +40,12 @@ export interface RunKeyStore extends ExpiringStore {
 }
 
 /**
- * Backing store for out-of-history coder patches. Implementations enforce
- * size limits and SHA-256 verification on read.
+ * Backing store for out-of-history coder patches and workspace snapshots.
+ * Implementations enforce size limits and SHA-256 verification on read.
  */
 export interface PatchStoreBackend extends ExpiringStore {
   readonly maxBytes: number;
-  save(data: Buffer): Promise<PatchRef>;
+  save(data: Buffer, options?: PatchSaveOptions): Promise<PatchRef>;
   readVerified(ref: PatchRef): Promise<Buffer>;
   remove(id: string): Promise<void>;
 }
@@ -311,6 +325,120 @@ export interface BundleDownloadStore extends ExpiringStore {
   listBundleDownloadsByRun(runId: string): Promise<BundleDownloadRecord[]>;
 }
 
+export type CreateWorkspaceStoreInput = {
+  owner: string;
+  repo?: string;
+  baseBranch?: string;
+  idleTtlMs: number;
+  maxLifetimeMs: number;
+  /** When set, atomically creates the workspace with an active lease for this holder. */
+  initialLease?: {
+    holder: string;
+    leaseTtlMs: number;
+    sandboxQueue?: string;
+    worktreePath?: string;
+  };
+};
+
+export type ClaimWorkspaceLeaseStoreInput = {
+  workspaceId: string;
+  owner: string;
+  holder: string;
+  leaseTtlMs: number;
+  idleTtlMs: number;
+  tombstoneTtlMs: number;
+  sandboxQueue?: string;
+  worktreePath?: string;
+};
+
+export type VerifyWorkspaceLeaseStoreInput = {
+  workspaceId: string;
+  owner: string;
+  leaseId: string;
+  tombstoneTtlMs: number;
+};
+
+export type HeartbeatWorkspaceLeaseStoreInput = {
+  workspaceId: string;
+  owner: string;
+  leaseId: string;
+  leaseTtlMs: number;
+  idleTtlMs: number;
+  tombstoneTtlMs: number;
+  sandboxQueue?: string;
+  worktreePath?: string;
+};
+
+export type SaveWorkspaceSnapshotStoreInput = {
+  workspaceId: string;
+  owner: string;
+  leaseId: string;
+  snapshot: WorkspaceSnapshotMeta;
+  repo?: string;
+  baseBranch?: string;
+};
+
+export type ReleaseWorkspaceLeaseStoreInput = {
+  workspaceId: string;
+  owner: string;
+  leaseId: string;
+  idleTtlMs: number;
+};
+
+export type DestroyWorkspaceStoreInput = {
+  workspaceId: string;
+  owner: string;
+  tombstoneTtlMs: number;
+  force?: boolean;
+};
+
+export type WorkspaceSweepResult = {
+  /** Active workspaces transitioned to expired tombstones. */
+  expired: number;
+  /** Expired/destroyed tombstones purged past `tombstoneUntil`. */
+  purgedTombstones: number;
+  /** Patch/blob ids orphaned by newly expired workspaces so callers can delete them. */
+  expiredSnapshotIds: string[];
+};
+
+/**
+ * First-class workspace resource store with atomic lease management, sliding
+ * idle TTL, admin max lifetime, and tombstone retention.
+ *
+ * Owner isolation rule: any lookup or mutation whose `owner` does not match
+ * the stored owner throws `WorkspaceError('workspace_not_found')` so callers
+ * cannot probe other users' workspace ids.
+ */
+export interface WorkspaceStore extends ExpiringStore {
+  create(input: CreateWorkspaceStoreInput): Promise<{ workspace: WorkspaceRecord; lease?: WorkspaceLease }>;
+  /** Returns the workspace (including expired/destroyed tombstones) for its owner, or throws `workspace_not_found`. */
+  inspect(workspaceId: string, owner: string, tombstoneTtlMs?: number): Promise<WorkspaceRecord>;
+  /** Lists workspaces owned by `owner`. By default excludes tombstones unless `includeTombstones` is true. */
+  listByOwner(
+    owner: string,
+    options?: { includeTombstones?: boolean; tombstoneTtlMs?: number },
+  ): Promise<WorkspaceRecord[]>;
+  /** Atomically claims (or idempotently renews for the same holder) a lease on an active workspace. */
+  claimLease(input: ClaimWorkspaceLeaseStoreInput): Promise<{ workspace: WorkspaceRecord; lease: WorkspaceLease }>;
+  /** Verifies an existing parent-delegated lease without claiming a new one. */
+  verifyLease(input: VerifyWorkspaceLeaseStoreInput): Promise<{ workspace: WorkspaceRecord; lease: WorkspaceLease }>;
+  /** Extends an active lease and slides idle expiry (capped by hardExpiresAt). */
+  heartbeatLease(input: HeartbeatWorkspaceLeaseStoreInput): Promise<WorkspaceLease>;
+  /** Commits a new chain-end snapshot metadata pointer; returns the previous snapshot patch id if replaced. */
+  saveSnapshot(
+    input: SaveWorkspaceSnapshotStoreInput,
+  ): Promise<{ workspace: WorkspaceRecord; previousSnapshotId?: string }>;
+  /** Releases a held lease; idempotent if already released. */
+  releaseLease(input: ReleaseWorkspaceLeaseStoreInput): Promise<WorkspaceRecord>;
+  /** Marks a workspace destroyed with tombstone retention; returns removed snapshot patch id if any. */
+  destroy(
+    input: DestroyWorkspaceStoreInput,
+  ): Promise<{ workspace: WorkspaceRecord; removedSnapshotId?: string }>;
+  /** Transitions expired active workspaces to tombstones and purges tombstones past `tombstoneUntil`. */
+  sweepWorkspaces(tombstoneTtlMs: number, nowMs?: number): Promise<WorkspaceSweepResult>;
+  sweepExpired(nowMs?: number): Promise<number>;
+}
+
 export type SweepExpiredResult = {
   runKeys: number;
   patches: number;
@@ -320,6 +448,7 @@ export type SweepExpiredResult = {
   runs: number;
   repoGrants: number;
   bundleDownloads: number;
+  workspaces: number;
 };
 
 export type OrchestratorStores = {
@@ -332,6 +461,7 @@ export type OrchestratorStores = {
   readonly runs: RunStore;
   readonly repoGrants: RepoGrantStore;
   readonly bundleDownloads: BundleDownloadStore;
+  readonly workspaces: WorkspaceStore;
   sweepExpired(nowMs?: number): Promise<SweepExpiredResult>;
   close(): Promise<void>;
 };

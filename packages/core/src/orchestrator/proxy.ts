@@ -1,5 +1,6 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { DEFAULT_MAX_PATCH_BYTES, type PatchRef } from '../config';
+import { isWorkspaceError, isWorkspaceId } from '../workspaceTypes';
 import { createStaticLlmAuthProvider, type LlmAuthProvider } from './llmAuth';
 import type { McpGateway } from './mcp/gateway';
 import { MemoryRunKeyStore, type RunKeyStore } from './store';
@@ -29,6 +30,15 @@ export type ProxyOptions = {
   savePatch?: (data: Buffer) => Promise<PatchRef>;
   /** Maximum accepted bytes on POST /patches (defaults to DEFAULT_MAX_PATCH_BYTES). */
   maxPatchBytes?: number;
+  /**
+   * Serves workspace snapshot upload (`POST /workspaces/:id/snapshots`) and
+   * download (`GET /workspaces/:id/snapshots/latest`) for holders of a live run key.
+   */
+  workspaceSnapshots?: {
+    save(args: { runId: string; workspaceId: string; leaseId: string; data: Buffer }): Promise<PatchRef>;
+    readLatest(args: { runId: string; workspaceId: string }): Promise<Buffer | undefined>;
+    maxBytes?: number;
+  };
   /**
    * MCP gateway. Absent means the gateway is disabled: `/mcp` returns 404 and
    * sandboxes are not given an `mcpUrl`. Present when MCP upstreams are
@@ -165,6 +175,84 @@ export class LlmProxy {
         return;
       } catch (error) {
         return this.deny(res, 403, (error as Error).message);
+      }
+    }
+    const wsSnapshotUpload =
+      req.method === 'POST' ? /^\/workspaces\/([^/]+)\/snapshots$/.exec(req.url?.split('?')[0] ?? '') : null;
+    if (wsSnapshotUpload && this.options.workspaceSnapshots) {
+      const holder = await this.runFromBearer(req);
+      if (!holder || holder.revoked || this.now() > holder.expiresAt) return this.deny(res, 401, 'unknown or expired key');
+      const workspaceId = decodeURIComponent(wsSnapshotUpload[1]);
+      if (!isWorkspaceId(workspaceId)) return this.deny(res, 404, 'workspace not found', 'workspace_not_found');
+      const leaseId = String(req.headers['x-workspace-lease-id'] ?? '').trim();
+      if (!leaseId) return this.deny(res, 400, 'missing x-workspace-lease-id header');
+      const limit = this.options.workspaceSnapshots.maxBytes ?? this.options.maxPatchBytes ?? DEFAULT_MAX_PATCH_BYTES;
+      const declared = Number(req.headers['content-length']);
+      if (Number.isFinite(declared) && declared > limit) {
+        return void this.deny(res, 413, `workspace snapshot is larger than ${limit} bytes`, 'snapshot_too_large');
+      }
+      const chunks: Buffer[] = [];
+      let total = 0;
+      for await (const part of req) {
+        const buf = Buffer.isBuffer(part) ? part : Buffer.from(part);
+        total += buf.byteLength;
+        if (total > limit) {
+          return void this.deny(res, 413, `workspace snapshot is larger than ${limit} bytes`, 'snapshot_too_large');
+        }
+        chunks.push(buf);
+      }
+      try {
+        const ref = await this.options.workspaceSnapshots.save({
+          runId: holder.runId,
+          workspaceId,
+          leaseId,
+          data: Buffer.concat(chunks, total),
+        });
+        res.writeHead(201, { 'content-type': 'application/json' });
+        return void res.end(JSON.stringify(ref));
+      } catch (error) {
+        if (isWorkspaceError(error)) {
+          const status =
+            error.code === 'snapshot_too_large'
+              ? 413
+              : error.code === 'workspace_not_found'
+                ? 404
+                : error.code === 'workspace_expired' || error.code === 'workspace_destroyed'
+                  ? 410
+                  : error.code === 'workspace_repo_denied'
+                    ? 403
+                    : 409;
+          return this.deny(res, status, error.message, error.code);
+        }
+        return this.deny(res, 400, (error as Error).message);
+      }
+    }
+    const wsSnapshotDownload =
+      req.method === 'GET' ? /^\/workspaces\/([^/]+)\/snapshots\/latest$/.exec(req.url?.split('?')[0] ?? '') : null;
+    if (wsSnapshotDownload && this.options.workspaceSnapshots) {
+      const holder = await this.runFromBearer(req);
+      if (!holder || holder.revoked || this.now() > holder.expiresAt) return this.deny(res, 401, 'unknown or expired key');
+      const workspaceId = decodeURIComponent(wsSnapshotDownload[1]);
+      if (!isWorkspaceId(workspaceId)) return this.deny(res, 404, 'workspace not found', 'workspace_not_found');
+      try {
+        const data = await this.options.workspaceSnapshots.readLatest({
+          runId: holder.runId,
+          workspaceId,
+        });
+        if (!data) return this.deny(res, 404, 'workspace snapshot not found');
+        res.writeHead(200, { 'content-type': 'application/gzip', 'content-length': data.byteLength });
+        return void res.end(data);
+      } catch (error) {
+        if (isWorkspaceError(error)) {
+          const status =
+            error.code === 'workspace_not_found'
+              ? 404
+              : error.code === 'workspace_expired' || error.code === 'workspace_destroyed'
+                ? 410
+                : 403;
+          return this.deny(res, status, error.message, error.code);
+        }
+        return this.deny(res, 500, (error as Error).message);
       }
     }
     if (req.method === 'POST' && req.url === '/patches' && this.options.savePatch) {

@@ -34,7 +34,21 @@ import {
   upsertGrantedRepos,
 } from './repoAccess';
 import { PatchStore } from './patchStore';
+import { MemoryWorkspaceStore } from './store/memory';
 import type { BundleDownloadStore, PatchStoreBackend, RepoGrantStore, RunStore } from './store';
+import {
+  isWorkspaceError,
+  WorkspaceService,
+  type ClaimWorkspaceArgs,
+  type CommitWorkspaceSnapshotArgs,
+  type CreateWorkspaceArgs,
+  type DestroyWorkspaceArgs,
+  type HeartbeatWorkspaceArgs,
+  type ReleaseWorkspaceArgs,
+  type VerifyWorkspaceLeaseArgs,
+  type WorkspaceLease,
+  type WorkspaceRecord,
+} from './workspace';
 
 export type IssueRunKeyArgs = {
   runId: string;
@@ -140,7 +154,27 @@ export function orchestratorActivities(
   runStore?: RunStore,
   exchange?: TokenExchangeService,
   audit?: RepoAuditStores,
+  workspaceService?: WorkspaceService,
 ) {
+  const workspaces =
+    workspaceService ??
+    new WorkspaceService({
+      workspaces: new MemoryWorkspaceStore(),
+      patches: patchStore,
+    });
+  const baseUrl = publicUrl.replace(/\/v1\/?$/, '');
+  const snapshotUrls = (record: WorkspaceRecord) => ({
+    snapshotUploadUrl: `${baseUrl}/workspaces/${encodeURIComponent(record.id)}/snapshots`,
+    ...(record.latestSnapshot
+      ? { snapshotUrl: `${baseUrl}/workspaces/${encodeURIComponent(record.id)}/snapshots/latest` }
+      : {}),
+  });
+  const mapWorkspaceError = (error: unknown): never => {
+    if (isWorkspaceError(error)) {
+      throw ApplicationFailure.nonRetryable(error.message, error.code);
+    }
+    throw error;
+  };
   return {
     async verifyGrant(args: VerifyGrantInput): Promise<VerifiedGrant & { upsertSearchAttributes?: boolean }> {
       const result = await grantVerifier.verify(args);
@@ -518,6 +552,87 @@ export function orchestratorActivities(
         await exchange?.forgetRun(args.runId);
       }
       return { usedTokens };
+    },
+    /** Creates a new first-class workspace (optionally with an initial lease). */
+    async createWorkspace(
+      args: CreateWorkspaceArgs,
+    ): Promise<{ workspace: WorkspaceRecord; lease?: WorkspaceLease; snapshotUploadUrl: string; snapshotUrl?: string }> {
+      try {
+        const created = await workspaces.create(args);
+        return { ...created, ...snapshotUrls(created.workspace) };
+      } catch (error) {
+        return mapWorkspaceError(error);
+      }
+    },
+    /** Claims a lease on an existing workspace and re-checks repository permissions. */
+    async claimWorkspaceLease(
+      args: ClaimWorkspaceArgs,
+    ): Promise<{ workspace: WorkspaceRecord; lease: WorkspaceLease; snapshotUploadUrl: string; snapshotUrl?: string }> {
+      try {
+        const claimed = await workspaces.claimLease(args);
+        return { ...claimed, ...snapshotUrls(claimed.workspace) };
+      } catch (error) {
+        return mapWorkspaceError(error);
+      }
+    },
+    /** Verifies a parent-delegated lease handed down to a child workflow without claiming a new lease. */
+    async verifyWorkspaceLease(
+      args: VerifyWorkspaceLeaseArgs,
+    ): Promise<{ workspace: WorkspaceRecord; lease: WorkspaceLease; snapshotUploadUrl: string; snapshotUrl?: string }> {
+      try {
+        const verified = await workspaces.verifyLease(args);
+        return { ...verified, ...snapshotUrls(verified.workspace) };
+      } catch (error) {
+        return mapWorkspaceError(error);
+      }
+    },
+    /** Renews an active workspace lease via activity heartbeat. */
+    async heartbeatWorkspaceLease(args: HeartbeatWorkspaceArgs): Promise<WorkspaceLease> {
+      try {
+        return await workspaces.heartbeatLease(args);
+      } catch (error) {
+        return mapWorkspaceError(error);
+      }
+    },
+    /** Advances the workspace's latestSnapshot pointer after a snapshot blob has been stored. */
+    async commitWorkspaceSnapshot(args: CommitWorkspaceSnapshotArgs): Promise<WorkspaceRecord> {
+      try {
+        return await workspaces.commitSnapshot(args);
+      } catch (error) {
+        return mapWorkspaceError(error);
+      }
+    },
+    /** Releases a held workspace lease. */
+    async releaseWorkspaceLease(args: ReleaseWorkspaceArgs): Promise<WorkspaceRecord> {
+      try {
+        return await workspaces.releaseLease(args);
+      } catch (error) {
+        return mapWorkspaceError(error);
+      }
+    },
+    /** Marks a workspace destroyed with tombstone retention and removes its snapshot blob. */
+    async destroyWorkspace(args: DestroyWorkspaceArgs): Promise<WorkspaceRecord> {
+      try {
+        return await workspaces.destroy(args);
+      } catch (error) {
+        return mapWorkspaceError(error);
+      }
+    },
+    /** Inspects one workspace owned by the caller (including expired/destroyed tombstones). */
+    async inspectWorkspace(args: { workspaceId: string; owner: string }): Promise<WorkspaceRecord> {
+      try {
+        return await workspaces.inspect(args.workspaceId, args.owner);
+      } catch (error) {
+        return mapWorkspaceError(error);
+      }
+    },
+    /** Lists workspaces owned by the caller without waking any sandbox. */
+    async listWorkspaces(args: { owner: string; includeTombstones?: boolean }): Promise<WorkspaceRecord[]> {
+      try {
+        return await workspaces.list(args.owner, { includeTombstones: args.includeTombstones });
+      } catch (error) {
+        return mapWorkspaceError(error);
+      }
     },
   };
 }
