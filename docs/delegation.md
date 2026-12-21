@@ -1,0 +1,57 @@
+# Delegation and Quota Workflows
+
+The orchestrator runs two Temporal workflows alongside `codeAgentWorkflow`:
+
+- **`delegationWorkflow`**: executes a multi-step delegation plan composed of sandbox agent steps (`kind: "agent"`) and child workflow invocations (`kind: "workflow"`), enforcing frozen budgets, timers, validated Updates, workspace handoff, encrypted offline-token exchange, and owner-verified result delivery.
+- **`userQuotaWorkflow`**: enforces per-user concurrency limits (default `2` active chains per user) with strict FIFO queueing via Temporal `signalWithStart`, cancellation while queued, dead-waiter skipping, and automatic `continueAsNew`.
+
+## Plan Execution and `invokeTarget`
+
+Each step in a delegation plan is either:
+
+1. **Agent step (`kind: "agent"`)**: runs in the chain's single shared workspace (`SandboxProvider.create` / `exec` / `verify`), carrying the same OpenCode `sessionId` across steps and capturing a chain-end snapshot on exit.
+2. **Child workflow step (`kind: "workflow"`)**: invoked strictly through `invokeTarget(target, input)`. The current implementation executes a Temporal child workflow in the same namespace with `WAIT_CANCELLATION_COMPLETED` and validates inputs and outputs at runtime against the target entity's versioned JSON Schema contract (`contracts/delegation.contract.json`, `contracts/code-agent.contract.json`). Moving to Temporal Nexus later only requires replacing `invokeTarget`.
+
+When a child workflow step sets `target.passWorkspaceLease: true`, `delegationWorkflow` passes the chain's `workspaceId`, `leaseId`, `existingHandle`, and `sessionId` into the child input so the child validates the parent's lease via `verifyWorkspaceLease` instead of colliding on `workspace_busy`.
+
+## Governance Rules and Timers
+
+All limits and `denyEntities` are frozen into the plan at confirmation time and re-checked on dynamically added steps:
+
+| Rule | Default | Behavior |
+|---|---|---|
+| Circuit breaker | `3` consecutive failures | Resets on any step success; tripping halts the chain (`reason: "circuit_breaker"`) and exposes `circuitBreakerTrippedAt` via `delegationStatus`. |
+| Step cap & DoD | `10` steps | Initial plan and `addStep` Updates cannot exceed `maxSteps`. Self-added steps require non-empty `dod` and `entityRef` and are re-checked against `limits.denyEntities`. |
+| Tool call cap | `40` calls | Counted from the orchestrator MCP call log (including upstream MCP `isError: true` responses) plus child-reported counts; reaching the cap stops the chain (`tool_call_budget_exceeded`). |
+| Token budget | `100,000` tokens | Enforced per step via `issueRunKey` remaining cap and accumulated across steps (`token_budget_exceeded`). |
+| Execution wall clock | `2` hours | Measures active step execution only; **pauses** during approval waits and quota queueing. Firing mid-step cancels the active step and exits with `execution_timeout`. |
+| Approval wait timeout | `24` hours | Independent timer per approval wait. Expiring stops the entire chain (`approval_timeout`). Workspace leases renew on a coarse 10-minute interval with a 25-minute wait TTL while paused. |
+| Plan TTL | `8` hours | Clamped to at most 8 hours from plan creation. Applies **while queued** in `userQuotaWorkflow`; expiring while queued cancels the quota request and exits with `plan_expired`. |
+| Concurrency quota | `2` active / user | Per-user `userQuotaWorkflow` (`delegation-quota:<owner>`) queues excess chains in strict FIFO order. Queued chains may be stopped/cancelled at any time. Proactive report chains set `quota.exempt: true` to bypass quota slots. |
+
+## Temporal Updates and Queries
+
+`delegationWorkflow` uses validated Temporal Updates (not signals) for human and upstream interactions:
+
+- **`approveStep`**: approves or rejects the currently pending step (`stepId` must match; duplicate decisions are rejected by the validator so an approved step executes at most once).
+- **`addStep`**: dynamically appends a step after validating `maxSteps`, non-empty `dod`, non-empty `entityRef`, uniqueness, and `limits.denyEntities`.
+- **`appendMessage`**: attaches a verbatim user message for subsequent agent steps without creating a separate sub-session.
+- **`stopDelegation`**: cancels the active step scope (if any) and gracefully finalizes the chain (snapshot, result delivery, token revocation, quota release).
+- **`delegationStatus`** (Query): returns live progress, `waitingForApproval`, `circuitBreakerTrippedAt`, `resultFinalized`, and `finalResult`.
+
+## Offline Token Handling and Security
+
+1. **Encrypted transit and storage**: The offline refresh token is sealed into a JWE compact ticket (`alg: "dir"`, `enc: "A256GCM"`, `TOKEN_EXCHANGE_KEY`) before entering `delegation.ticket`. Plaintext tokens never appear in workflow input, Temporal Event History, or sandbox activities.
+2. **Fresh per-call exchange and rotation**: `acceptDelegationAuth` stores only the JWE ciphertext with `offlineDelegation: true` in `RunStore`. On every MCP tool call and result delivery, `TokenExchangeService` exchanges the stored offline token for a fresh access token (without cross-call caching), atomically saves any rotated refresh token back into the encrypted JWE, and performs second-stage exchange via Backstage `keycloak-bearer /refresh` when configured.
+3. **Active revocation**: On every chain exit (completion, failure, stop, cancellation, timeout, or expiry), `revokeDelegationAuth` revokes the latest rotated refresh token at the IdP and wipes the stored ciphertext.
+4. **User SSO logout**: Signing out of the browser SSO session does **not** invalidate an active Keycloak `offline_access` token; revocation happens explicitly when the delegation ends or is stopped/cancelled, or when the Keycloak Offline Session Max lifetime expires.
+
+## Result Delivery
+
+At chain end (inside `CancellationScope.nonCancellable`), `delegationWorkflow` follows a strict finalization order:
+
+1. Capture the chain-end workspace snapshot (skipped if `workspace_lost` occurred so the previous snapshot stays intact) and release the workspace lease.
+2. Set `resultFinalized = true` and populate `finalResult` in `delegationStatus` **before** calling the delivery activity, so the receiving Backstage action can verify finalization while the workflow is still running.
+3. Call `deliverDelegationResult`, which exchanges a fresh Backstage user token for `owner`, verifies both the run's verified `initiator` and the token's `sub` claim match `owner`, and invokes `POST <DELEGATION_BACKSTAGE_BASE_URL>/api/<pluginId>/.backstage/actions/v1/actions/<actionId>/invoke` (defaults: `ai-chat` / `deliver-delegation-result`). That action is a non-destructive write (`destructive: false`) and requires write scope in the Backstage action scope gateway.
+4. Call `revokeDelegationAuth` **after** delivery completes (or fails), so fallback queries remain possible while the offline token is promptly revoked.
+5. Release or cancel the user's quota slot on `userQuotaWorkflow`.

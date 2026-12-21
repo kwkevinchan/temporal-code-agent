@@ -1,6 +1,11 @@
+import { Client, Connection } from '@temporalio/client';
 import { NativeConnection, Worker } from '@temporalio/worker';
 import { ORCHESTRATOR_QUEUE, parseLlmConfig } from './config';
 import { orchestratorActivities, type McpRuntime } from './orchestrator/activities';
+import {
+  createTemporalQuotaClient,
+  parseDelegationConfig,
+} from './orchestrator/delegationActivities';
 import { bundle } from './orchestrator/git';
 import {
   createGrantVerifierFromEnv,
@@ -43,6 +48,7 @@ export async function startOrchestrator(options: StartOrchestratorOptions = {}):
   const env = options.env ?? process.env;
   // Fail fast before opening connections when required LLM_* settings are missing.
   const llm = parseLlmConfig(env);
+  const delegationConfig = parseDelegationConfig(env);
 
   const workflowsPath = options.workflowsPath ?? env.WORKFLOWS_PATH;
   if (!workflowsPath) {
@@ -67,10 +73,12 @@ export async function startOrchestrator(options: StartOrchestratorOptions = {}):
     }
   }
 
-  const connection = await NativeConnection.connect({
-    address: env.TEMPORAL_ADDRESS ?? 'localhost:7233',
-  });
+  const address = env.TEMPORAL_ADDRESS ?? 'localhost:7233';
+  const connection = await NativeConnection.connect({ address });
   const namespace = env.TEMPORAL_NAMESPACE ?? 'default';
+  const clientConnection = await Connection.connect({ address });
+  const temporalClient = new Client({ connection: clientConnection, namespace });
+  const quotaClient = createTemporalQuotaClient(temporalClient);
 
   // The only process that sees the LLM key and the grant secret.
   const stores = await createOrchestratorStoresFromEnv(env);
@@ -193,6 +201,14 @@ export async function startOrchestrator(options: StartOrchestratorOptions = {}):
       exchange,
       { grants: stores.repoGrants, downloads: stores.bundleDownloads },
       workspaceService,
+      {
+        runStore: stores.runs,
+        exchange,
+        mcpCalls: stores.mcpCalls,
+        mcpConfig: mcpRuntime?.config,
+        quotaClient,
+        config: delegationConfig,
+      },
     ),
   });
   try {
@@ -200,6 +216,7 @@ export async function startOrchestrator(options: StartOrchestratorOptions = {}):
   } finally {
     await proxy.close();
     await stores.close();
+    await clientConnection.close();
   }
 }
 

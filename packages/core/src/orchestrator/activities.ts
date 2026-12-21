@@ -50,6 +50,10 @@ import {
   type WorkspaceLease,
   type WorkspaceRecord,
 } from './workspace';
+import {
+  createDelegationActivities,
+  type DelegationActivitiesDeps,
+} from './delegationActivities';
 
 export type IssueRunKeyArgs = {
   runId: string;
@@ -156,6 +160,7 @@ export function orchestratorActivities(
   exchange?: TokenExchangeService,
   audit?: RepoAuditStores,
   workspaceService?: WorkspaceService,
+  delegationDeps?: DelegationActivitiesDeps,
 ) {
   const workspaces =
     workspaceService ??
@@ -163,6 +168,12 @@ export function orchestratorActivities(
       workspaces: new MemoryWorkspaceStore(),
       patches: patchStore,
     });
+  const delegation = createDelegationActivities({
+    runStore,
+    exchange,
+    mcpConfig: mcp?.config,
+    ...delegationDeps,
+  });
   const baseUrl = publicUrl.replace(/\/v1\/?$/, '');
   const snapshotUrls = (record: WorkspaceRecord) => ({
     snapshotUploadUrl: `${baseUrl}/workspaces/${encodeURIComponent(record.id)}/snapshots`,
@@ -181,6 +192,7 @@ export function orchestratorActivities(
     throw error;
   };
   return {
+    ...delegation,
     async verifyGrant(args: VerifyGrantInput): Promise<VerifiedGrant & { upsertSearchAttributes?: boolean }> {
       const result = await grantVerifier.verify(args);
       // Optional field on the activity result; the GrantVerifier contract is unchanged.

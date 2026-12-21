@@ -14,6 +14,7 @@
     "start": "node entrypoint.mjs"
   },
   "devDependencies": {
+    "@temporalio/testing": "~1.24.0",
     "@types/node": "^24.0.0",
     "@types/pg": "^8.23.1",
     "typescript": "~5.8.0"

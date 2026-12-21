@@ -12,12 +12,28 @@ import {
 import { ORCHESTRATOR_QUEUE } from './config';
 import type { CodeAgentResult } from './coderResult';
 import { runCodeAgentWorkflow } from './codeAgent';
+import { runDelegationWorkflow, type InvokeTargetFn } from './delegation';
+import type { DelegationFinalResult, DelegationWorkflowInput, UserQuotaState, UserQuotaWorkflowInput } from './delegationTypes';
 import type { OrchestratorActivities } from './orchestrator/activities';
 import type { SandboxProvider } from './sandbox/provider';
+import { userQuotaWorkflow } from './userQuota';
 import type { WaitRuntime } from './wait';
 
-export type { CodeAgentResult };
+export type { CodeAgentResult, DelegationFinalResult, DelegationWorkflowInput, UserQuotaState, UserQuotaWorkflowInput };
 export { humanAnswer, pendingQuestion, pendingReauth, reauth, stopRun } from './wait';
+export {
+  addStep,
+  appendMessage,
+  approveStep,
+  cancelQuotaRequest,
+  delegationStatus,
+  quotaSlotGranted,
+  quotaState,
+  releaseQuotaSlot,
+  requestQuotaSlot,
+  stopDelegation,
+} from './delegationTypes';
+export { userQuotaWorkflow };
 
 export type SandboxProviderFactory = (deps: {
   discoverSandboxes: () => Promise<string[]>;
@@ -76,6 +92,33 @@ export function createCodeAgentWorkflow(createProvider: SandboxProviderFactory) 
       workflowInfo,
       nonCancellable: fn => CancellationScope.nonCancellable(fn),
       runtime: waitRuntime,
+    });
+  };
+}
+
+/**
+ * Creates a Temporal delegation workflow function wired to the orchestrator
+ * activities, sandbox provider, and `invokeTarget` child-workflow runner.
+ */
+export function createDelegationWorkflow(
+  createProvider: SandboxProviderFactory,
+  options: { invokeTarget?: InvokeTargetFn } = {},
+) {
+  const orchestrator = proxyActivities<OrchestratorActivities>({
+    taskQueue: ORCHESTRATOR_QUEUE,
+    startToCloseTimeout: '30 seconds',
+    retry: { maximumAttempts: 3 },
+  });
+
+  return async function delegationWorkflow(input: DelegationWorkflowInput): Promise<DelegationFinalResult> {
+    return runDelegationWorkflow(input, {
+      orchestrator,
+      sandboxProvider: createProvider({
+        discoverSandboxes: () => orchestrator.discoverSandboxes(),
+      }),
+      ...(options.invokeTarget ? { invokeTarget: options.invokeTarget } : {}),
+      workflowInfo,
+      nonCancellable: fn => CancellationScope.nonCancellable(fn),
     });
   };
 }

@@ -174,7 +174,8 @@ export class TokenExchangeService {
 
   /**
    * User access token for this run, refreshed when it expires within
-   * {@link TOKEN_REFRESH_SKEW_SECONDS}. `upstream` is recorded if a refresh fails.
+   * {@link TOKEN_REFRESH_SKEW_SECONDS} (or immediately when `opts.force` is true
+   * or when the stored ticket is refresh-token-only). `upstream` is recorded if a refresh fails.
    */
   async userAccessToken(runId: string, upstream?: string, opts?: { force?: boolean }): Promise<UserTokenResult> {
     return this.options.runs.lockRun<UserTokenResult>(
@@ -182,7 +183,7 @@ export class TokenExchangeService {
       async (record): Promise<{ result: UserTokenResult; update?: RunLockUpdate }> => {
         const opened = this.openStored(record);
         if (!opened) return { result: { ok: false as const, reason: 'no-auth' as const } };
-        if (!opts?.force && !this.needsRefresh(opened.payload.accessToken)) {
+        if (!opts?.force && opened.payload.accessToken && !this.needsRefresh(opened.payload.accessToken)) {
           return { result: { ok: true as const, accessToken: opened.payload.accessToken } };
         }
         if (!opened.payload.refreshToken) {
@@ -224,11 +225,58 @@ export class TokenExchangeService {
     return { ok: false, message: reason === 'reauth' ? REAUTH_MESSAGE : NO_USER_AUTH_MESSAGE(targetName) };
   }
 
+  /**
+   * Mints a fresh Backstage user token from the run's stored offline/refresh token
+   * via Keycloak refresh + `keycloak-bearer /refresh` secondary exchange.
+   * Plaintext tokens stay inside the orchestrator and are tracked for redaction.
+   */
+  async exchangeBackstageToken(
+    runId: string,
+    backstageAuthUrl: string,
+    opts?: { freshPerCall?: boolean },
+  ): Promise<
+    | { ok: true; token: string; expiresAt?: number }
+    | { ok: false; reason: 'no-auth' | 'reauth' | 'temporary'; message: string }
+  > {
+    if (!this.options.adapter.exchangeSecondaryToken) {
+      return {
+        ok: false,
+        reason: 'temporary',
+        message: 'Secondary Backstage token exchange is not supported by the configured adapter.',
+      };
+    }
+    const user = await this.userAccessToken(runId, 'backstage', { force: opts?.freshPerCall ?? true });
+    if (!user.ok) {
+      const msg = this.userTokenFailure('backstage', user.reason);
+      return { ok: false, reason: user.reason, message: msg.ok ? '' : msg.message };
+    }
+    try {
+      const secondary = await this.options.adapter.exchangeSecondaryToken(user.accessToken, backstageAuthUrl);
+      this.track(secondary.token, runId);
+      return { ok: true, token: secondary.token, ...(secondary.expiresAt !== undefined ? { expiresAt: secondary.expiresAt } : {}) };
+    } catch {
+      return { ok: false, reason: 'temporary', message: 'Backstage token exchange failed.' };
+    }
+  }
+
   /** Bearer header for one upstream, from the in-memory cache or a fresh exchange. */
-  async authorizationHeader(runId: string, target: ExchangeTarget): Promise<UpstreamTokenResult> {
-    const cached = this.cached(runId, target.name);
-    if (cached) return { ok: true, headers: { Authorization: `Bearer ${cached}` } };
-    const user = await this.userAccessToken(runId, target.name);
+  async authorizationHeader(
+    runId: string,
+    target: ExchangeTarget,
+    opts?: { freshPerCall?: boolean },
+  ): Promise<UpstreamTokenResult> {
+    let freshPerCall = opts?.freshPerCall === true;
+    if (!freshPerCall) {
+      const runRecord = await this.options.runs.find(runId, { includeExpired: true });
+      if (runRecord?.extra.offlineDelegation === true) {
+        freshPerCall = true;
+      }
+    }
+    if (!freshPerCall) {
+      const cached = this.cached(runId, target.name);
+      if (cached) return { ok: true, headers: { Authorization: `Bearer ${cached}` } };
+    }
+    const user = await this.userAccessToken(runId, target.name, freshPerCall ? { force: true } : undefined);
     if (!user.ok) {
       return this.userTokenFailure(target.name, user.reason);
     }
@@ -241,11 +289,19 @@ export class TokenExchangeService {
           return { ok: false, message: `Upstream "${target.name}" two-stage exchange is not supported by the configured adapter.` };
         }
         const secondary = await this.options.adapter.exchangeSecondaryToken(user.accessToken, target.backstageAuthUrl);
-        this.remember(runId, target.name, secondary.token, secondary.expiresAt);
+        if (freshPerCall) {
+          this.track(secondary.token, runId);
+        } else {
+          this.remember(runId, target.name, secondary.token, secondary.expiresAt);
+        }
         return { ok: true, headers: { Authorization: `Bearer ${secondary.token}` } };
       }
       const exchanged = await this.options.adapter.exchangeToken(user.accessToken, target);
-      this.remember(runId, target.name, exchanged.accessToken, exchanged.expiresAt);
+      if (freshPerCall) {
+        this.track(exchanged.accessToken, runId);
+      } else {
+        this.remember(runId, target.name, exchanged.accessToken, exchanged.expiresAt);
+      }
       return { ok: true, headers: { Authorization: `Bearer ${exchanged.accessToken}` } };
     } catch (error) {
       // RFC 8693 token exchange reports a revoked/inactive subject_token as
@@ -262,7 +318,11 @@ export class TokenExchangeService {
         }
         try {
           const retried = await this.options.adapter.exchangeToken(refreshed.accessToken, target);
-          this.remember(runId, target.name, retried.accessToken, retried.expiresAt);
+          if (freshPerCall) {
+            this.track(retried.accessToken, runId);
+          } else {
+            this.remember(runId, target.name, retried.accessToken, retried.expiresAt);
+          }
           return { ok: true, headers: { Authorization: `Bearer ${retried.accessToken}` } };
         } catch {
           return { ok: false, message: `Upstream "${target.name}" token exchange failed.` };
@@ -277,7 +337,7 @@ export class TokenExchangeService {
     if (!ticket) return undefined;
     try {
       const opened = decryptTicket(this.options.config.key, ticket);
-      this.track(opened.payload.accessToken, record?.runId);
+      if (opened.payload.accessToken) this.track(opened.payload.accessToken, record?.runId);
       if (opened.payload.refreshToken) this.track(opened.payload.refreshToken, record?.runId);
       return opened;
     } catch {
