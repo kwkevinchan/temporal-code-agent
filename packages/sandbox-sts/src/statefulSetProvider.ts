@@ -3,7 +3,12 @@ import {
   proxyActivities,
   type ActivityOptions,
 } from '@temporalio/workflow';
-import { sandboxQueue, type AgentResult, type VerifyResult } from '@temporal-code-agent/core/config';
+import {
+  sandboxQueue,
+  type AgentResult,
+  type SnapshotWorkspaceResult,
+  type VerifyResult,
+} from '@temporal-code-agent/core/config';
 import type * as SandboxActivities from './activities';
 import {
   isSandboxUnavailableError,
@@ -11,6 +16,7 @@ import {
   type SandboxExecInput,
   type SandboxHandle,
   type SandboxProvider,
+  type SandboxSnapshotInput,
   type SandboxVerifyInput,
 } from '@temporal-code-agent/core/provider';
 
@@ -49,6 +55,11 @@ function sandboxProxies(queue: string) {
       cancellationType: ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
       retry: { maximumAttempts: 1 },
     }),
+    snapshot: proxy({
+      startToCloseTimeout: '5 minutes',
+      heartbeatTimeout: '2 minutes',
+      retry: { maximumAttempts: 1 },
+    }),
     cleanup: proxy({
       startToCloseTimeout: '1 minute',
       retry: { maximumAttempts: 1 },
@@ -64,6 +75,7 @@ export type StatefulSetSandboxProviderOptions = {
     prepare: Pick<typeof SandboxActivities, 'prepareWorkspace'>;
     agent: Pick<typeof SandboxActivities, 'runAgent'>;
     verify?: Pick<typeof SandboxActivities, 'verifyWorkspace'>;
+    snapshot?: Pick<typeof SandboxActivities, 'snapshotWorkspace'>;
     cleanup?: Pick<typeof SandboxActivities, 'cleanupWorkspace'>;
   };
 };
@@ -94,7 +106,7 @@ export function createStatefulSetSandboxProvider(
   }
 
   function queueFor(handle: SandboxHandle): string {
-    const queue = queueByHandle.get(handle.id);
+    const queue = queueByHandle.get(handle.id) ?? handle.sandboxQueue;
     if (!queue) {
       throw new Error(`unknown sandbox handle: ${handle.id}`);
     }
@@ -112,6 +124,9 @@ export function createStatefulSetSandboxProvider(
         id: `${queue}/${input.workspaceKey}/${input.taskId}`,
         path: prepared.path,
         sha: prepared.sha,
+        sandboxQueue: queue,
+        ...(input.workspaceId ? { workspaceId: input.workspaceId } : {}),
+        ...(prepared.opencodeSessionId ? { opencodeSessionId: prepared.opencodeSessionId } : {}),
       };
       queueByHandle.set(handle.id, queue);
       return handle;
@@ -141,8 +156,22 @@ export function createStatefulSetSandboxProvider(
       );
     },
 
+    async snapshot(handle: SandboxHandle, input: SandboxSnapshotInput): Promise<SnapshotWorkspaceResult> {
+      const queue = queueFor(handle);
+      const snapshotProxy = activitiesForQueue(queue).snapshot;
+      if (!snapshotProxy) {
+        throw new Error(`snapshot activity not configured for queue: ${queue}`);
+      }
+      return invoke(queue, () =>
+        snapshotProxy.snapshotWorkspace({
+          ...input,
+          path: handle.path,
+        }),
+      );
+    },
+
     async kill(handle: SandboxHandle): Promise<void> {
-      const queue = queueByHandle.get(handle.id);
+      const queue = queueByHandle.get(handle.id) ?? handle.sandboxQueue;
       queueByHandle.delete(handle.id);
       if (queue && !failedQueues.has(queue)) {
         const cleanupProxy = activitiesForQueue(queue).cleanup;

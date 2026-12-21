@@ -39,29 +39,47 @@ test('input that could escape the workspace or inject options is refused', async
   assert.equal(check({ ...good, checkoutBranch: 'code-agent/ws-1' }).name, 'name');
 });
 
-test('only workspaces idle for 24 hours are collected', async () => {
+test('collectGarbage reclaims idle tasks per taskId even under a frequently used workspaceKey', async () => {
   const { collectGarbage } = await import('./workspace');
   const root = process.env.WORKSPACE_ROOT!;
-  const age = async (key: string, hours: number) => {
-    const dir = join(root, 'sessions', key);
-    await mkdir(join(dir, 'task1'), { recursive: true });
+  const ageTask = async (key: string, taskId: string, hours: number) => {
+    const taskDir = join(root, 'sessions', key, taskId);
+    await mkdir(taskDir, { recursive: true });
+    await writeFile(join(root, 'sessions', key, `${taskId}.source.json`), JSON.stringify({ repo: 'owner/name' }));
     const when = new Date(Date.now() - hours * 3600_000);
-    await utimes(dir, when, when);
+    await utimes(taskDir, when, when);
   };
-  await age('old', 25);
-  await age('fresh', 23);
-  await mkdir(join(root, 'refs', 'old', 'task'), { recursive: true });
-  await writeFile(join(root, 'refs', 'old', 'task', 'keep.txt'), 'old-ref\n');
+  await ageTask('old', 'task1', 25);
+  await ageTask('fresh', 'task1', 23);
+  // Frequently used key with one expired task and one active task: parent dir mtime is fresh,
+  // yet the expired task must still be collected.
+  await ageTask('busy', 'oldtask', 25);
+  await ageTask('busy', 'newtask', 1);
+
+  await mkdir(join(root, 'refs', 'old', 'task1'), { recursive: true });
+  await writeFile(join(root, 'refs', 'old', 'task1', 'keep.txt'), 'old-ref\n');
   await run('chmod', ['-R', 'a-w', join(root, 'refs', 'old')]);
-  await mkdir(join(root, 'refs', 'fresh', 'task'), { recursive: true });
-  await writeFile(join(root, 'refs', 'fresh', 'task', 'keep.txt'), 'fresh-ref\n');
+  await mkdir(join(root, 'refs', 'fresh', 'task1'), { recursive: true });
+  await writeFile(join(root, 'refs', 'fresh', 'task1', 'keep.txt'), 'fresh-ref\n');
+  await mkdir(join(root, 'refs', 'busy', 'oldtask'), { recursive: true });
+  await writeFile(join(root, 'refs', 'busy', 'oldtask', 'keep.txt'), 'busy-old-ref\n');
+  await mkdir(join(root, 'refs', 'busy', 'newtask'), { recursive: true });
+  await writeFile(join(root, 'refs', 'busy', 'newtask', 'keep.txt'), 'busy-new-ref\n');
   await mkdir(join(root, 'refs', 'orphan', 'task'), { recursive: true });
   await writeFile(join(root, 'refs', 'orphan', 'task', 'keep.txt'), 'orphan-ref\n');
-  assert.deepEqual(await collectGarbage(), ['old']);
-  await stat(join(root, 'sessions', 'fresh'));
+
+  const removed = (await collectGarbage()).sort();
+  assert.deepEqual(removed, ['busy/oldtask', 'old/task1']);
+
+  await stat(join(root, 'sessions', 'fresh', 'task1'));
+  await stat(join(root, 'sessions', 'busy', 'newtask'));
+  await assert.rejects(stat(join(root, 'sessions', 'busy', 'oldtask')));
+  await assert.rejects(stat(join(root, 'sessions', 'busy', 'oldtask.source.json')));
   await assert.rejects(stat(join(root, 'sessions', 'old')));
   await assert.rejects(stat(join(root, 'refs', 'old')));
-  assert.equal(await readFile(join(root, 'refs', 'fresh', 'task', 'keep.txt'), 'utf8'), 'fresh-ref\n');
+  await assert.rejects(stat(join(root, 'refs', 'busy', 'oldtask')));
+  assert.equal(await readFile(join(root, 'refs', 'busy', 'newtask', 'keep.txt'), 'utf8'), 'busy-new-ref\n');
+  assert.equal(await readFile(join(root, 'refs', 'fresh', 'task1', 'keep.txt'), 'utf8'), 'fresh-ref\n');
   await assert.rejects(stat(join(root, 'refs', 'orphan')));
 });
 

@@ -1,4 +1,12 @@
-import type { AgentResult, PrepareInput, RunAgentInput, VerifyInput, VerifyResult } from '../config';
+import type {
+  AgentResult,
+  PrepareInput,
+  RunAgentInput,
+  SnapshotWorkspaceInput,
+  SnapshotWorkspaceResult,
+  VerifyInput,
+  VerifyResult,
+} from '../config';
 
 /**
  * Returns true when an activity error indicates the selected sandbox died,
@@ -31,6 +39,12 @@ export type SandboxHandle = {
   id: string;
   path: string;
   sha: string;
+  /** Restored OpenCode session id when a snapshot was applied during provisioning. */
+  opencodeSessionId?: string;
+  /** First-class workspace id bound to this handle, if any. */
+  workspaceId?: string;
+  /** Sandbox task queue hosting this handle, when applicable. */
+  sandboxQueue?: string;
 };
 
 export type SandboxCreateInput = PrepareInput;
@@ -38,6 +52,8 @@ export type SandboxCreateInput = PrepareInput;
 export type SandboxExecInput = Omit<RunAgentInput, 'path'>;
 
 export type SandboxVerifyInput = Omit<VerifyInput, 'path'>;
+
+export type SandboxSnapshotInput = Omit<SnapshotWorkspaceInput, 'path'>;
 
 /**
  * Abstraction over sandbox execution backends (StatefulSet + per-shard task
@@ -55,6 +71,9 @@ export interface SandboxProvider {
 
   /** Runs repository verification commands inside the same provisioned sandbox workspace. */
   verify(handle: SandboxHandle, input: SandboxVerifyInput): Promise<VerifyResult>;
+
+  /** Captures and uploads a chain-end workspace snapshot (diff + OpenCode session). */
+  snapshot?(handle: SandboxHandle, input: SandboxSnapshotInput): Promise<SnapshotWorkspaceResult>;
 
   /** Releases sandbox resources after a run finishes, fails, or is cancelled. */
   kill(handle: SandboxHandle): Promise<void>;

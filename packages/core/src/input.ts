@@ -7,6 +7,7 @@ import {
   type AgentRole,
 } from './config';
 import { truncateHeadTail } from './truncate';
+import { isWorkspaceId, isWorkspaceLeaseId, type WorkspaceRunInput } from './workspaceTypes';
 
 /**
  * Neutral delegation metadata supplied by an upstream caller (such as a
@@ -29,11 +30,15 @@ export type DelegationEnvelope = {
 export type CodeAgentInput = {
   role: AgentRole;
   workspaceKey: string;
+  /** Target repository; empty string when running in scratch-only mode (`workspace.scratch: true`). */
   repo: string;
+  /** Base branch; empty string when running in scratch-only mode (`workspace.scratch: true`). */
   baseBranch: string;
   spec: string;
   /** Optional neutral delegation metadata, grant, and encrypted user ticket. */
   delegation?: DelegationEnvelope;
+  /** Optional first-class workspace binding, parent-delegated lease, or scratch mode. */
+  workspace?: WorkspaceRunInput;
   /** Optional shell commands for the workflow verify step; overrides .code-agent.json and auto-detection. */
   verifyCommands?: string[];
   /** Optional repo-relative working directory for verify commands. */
@@ -53,7 +58,8 @@ export type CodeAgentInput = {
   humanAnswerTimeoutHours?: number;
 };
 
-const FIELDS = ['role', 'workspaceKey', 'repo', 'baseBranch', 'spec'] as const;
+const REQUIRED_FIELDS = ['role', 'workspaceKey', 'spec'] as const;
+const REPO_FIELDS = ['repo', 'baseBranch'] as const;
 const MAX_ALLOWED_VERIFY_ATTEMPTS = 10;
 const MAX_ALLOWED_REVISIONS = 10;
 
@@ -79,6 +85,57 @@ function parseDelegation(value: unknown): DelegationEnvelope {
   return out;
 }
 
+function parseWorkspaceInput(value: unknown): WorkspaceRunInput {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new Error('workspace must be an object');
+  }
+  const rec = value as Record<string, unknown>;
+  const out: WorkspaceRunInput = {};
+  if (rec.workspaceId !== undefined) {
+    if (typeof rec.workspaceId !== 'string' || !isWorkspaceId(rec.workspaceId.trim())) {
+      throw new Error('workspace.workspaceId must be a valid workspace id (ws-<32 hex>)');
+    }
+    out.workspaceId = rec.workspaceId.trim();
+  }
+  if (rec.leaseId !== undefined) {
+    if (typeof rec.leaseId !== 'string' || !isWorkspaceLeaseId(rec.leaseId.trim())) {
+      throw new Error('workspace.leaseId must be a valid lease id (lease-<32 hex>)');
+    }
+    if (!out.workspaceId) {
+      throw new Error('workspace.leaseId requires workspace.workspaceId');
+    }
+    out.leaseId = rec.leaseId.trim();
+  }
+  if (rec.scratch !== undefined) {
+    if (typeof rec.scratch !== 'boolean') {
+      throw new Error('workspace.scratch must be a boolean');
+    }
+    out.scratch = rec.scratch;
+  }
+  if (rec.sessionId !== undefined) {
+    if (typeof rec.sessionId !== 'string' || !rec.sessionId.trim()) {
+      throw new Error('workspace.sessionId must be a non-empty string');
+    }
+    out.sessionId = rec.sessionId.trim();
+  }
+  if (rec.existingHandle !== undefined) {
+    if (typeof rec.existingHandle !== 'object' || rec.existingHandle === null || Array.isArray(rec.existingHandle)) {
+      throw new Error('workspace.existingHandle must be an object');
+    }
+    const h = rec.existingHandle as Record<string, unknown>;
+    if (typeof h.id !== 'string' || !h.id.trim() || typeof h.path !== 'string' || !h.path.trim() || typeof h.sha !== 'string') {
+      throw new Error('workspace.existingHandle must include non-empty id, path, and string sha');
+    }
+    out.existingHandle = {
+      id: h.id.trim(),
+      path: h.path.trim(),
+      sha: h.sha,
+      ...(typeof h.sandboxQueue === 'string' && h.sandboxQueue.trim() ? { sandboxQueue: h.sandboxQueue.trim() } : {}),
+    };
+  }
+  return out;
+}
+
 /**
  * Validates and normalizes the structured workflow input object (`args[0]`).
  */
@@ -88,7 +145,10 @@ export function readInput(args: unknown[]): CodeAgentInput {
     throw new Error('The workflow input must be a JSON object.');
   }
   const body = first as Record<string, unknown>;
-  const missing = FIELDS.filter(key => typeof body[key] !== 'string' || !body[key]);
+  const workspace = optional(body.workspace, parseWorkspaceInput);
+  const scratchOnly = workspace?.scratch === true && !body.repo && !body.baseBranch;
+  const fieldsToCheck = scratchOnly ? REQUIRED_FIELDS : [...REQUIRED_FIELDS, ...REPO_FIELDS];
+  const missing = fieldsToCheck.filter(key => typeof body[key] !== 'string' || !body[key]);
   if (missing.length > 0) throw new Error(`Missing input: ${missing.join(', ')}`);
   const role: AgentRole | undefined =
     body.role === 'researcher' || body.role === 'coder' ? body.role : undefined;
@@ -127,7 +187,7 @@ export function readInput(args: unknown[]): CodeAgentInput {
     if (role !== 'coder') throw new Error('targetBranch is only valid for coder runs');
     return value;
   });
-  if (targetBranch && isAgentBranch(String(body.baseBranch))) {
+  if (targetBranch && isAgentBranch(String(body.baseBranch ?? ''))) {
     throw new Error('baseBranch must not be a code-agent/* branch when targetBranch is set');
   }
   const maxRevisions = optional(body.maxRevisions, value => {
@@ -170,10 +230,11 @@ export function readInput(args: unknown[]): CodeAgentInput {
   return {
     role,
     workspaceKey: body.workspaceKey as string,
-    repo: body.repo as string,
-    baseBranch: body.baseBranch as string,
+    repo: typeof body.repo === 'string' ? body.repo : '',
+    baseBranch: typeof body.baseBranch === 'string' ? body.baseBranch : '',
     spec,
     ...(delegation && Object.keys(delegation).length > 0 ? { delegation } : {}),
+    ...(workspace && Object.keys(workspace).length > 0 ? { workspace } : {}),
     ...(verifyCommands ? { verifyCommands } : {}),
     ...(verifyCwd ? { verifyCwd } : {}),
     ...(maxVerifyAttempts !== undefined ? { maxVerifyAttempts } : {}),

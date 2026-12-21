@@ -1,0 +1,58 @@
+# Workspaces and Snapshots
+
+Workspaces are first-class orchestrator resources (`ws-<32 hex>`) that let multi-step runs and follow-up chains share files, git changes, and an OpenCode session without pinning execution permanently to a single pod.
+
+## Lifecycle
+
+- **Scratch workspaces**: A run may start with `workspace: { scratch: true }` and no `repo`/`baseBranch`. The sandbox provisions an empty directory under `sessions/<workspaceKey>/<taskId>`. Later steps can clone a repository into the workspace while preserving the same OpenCode session.
+- **Create / Resume**:
+  - Starting without a `workspaceId` creates a new workspace and returns its opaque id (`ws-<32 hex>`).
+  - Resuming with an existing `workspaceId` verifies ownership (`owner` from verified caller identity), re-checks repository permissions, claims an exclusive lease, and restores the latest committed snapshot before running.
+- **Owner isolation**: Any lookup or mutation whose caller does not match the workspace's `owner` returns `workspace_not_found`, avoiding workspace id probing across users.
+- **Leases and parent delegation**:
+  - Leases live in the orchestrator store (`orchestrator_workspaces` in Postgres) and are renewed via activity heartbeats (`WORKSPACE_LEASE_HEARTBEAT_MS`, default 30 s; lease TTL `WORKSPACE_LEASE_TTL_MS`, default 2 min), independent of network traffic.
+  - Only one chain may hold an active lease at a time; a concurrent claimant receives `workspace_busy`.
+  - When a parent workflow delegates a step to a child `codeAgentWorkflow`, the parent passes both `workspace.workspaceId` and `workspace.leaseId` (and optionally `workspace.existingHandle`). The child validates the parent's lease via `verifyWorkspaceLease` instead of calling `claimWorkspaceLease`, so it never collides with `workspace_busy`, and leaves final snapshotting and lease release to the parent.
+- **Chain-end snapshots**:
+  - Snapshots are captured only when a chain ends (on success, failure, cancellation, or timeout), never mid-chain.
+  - Format: gzipped JSON envelope (`application/gzip`) stored in the orchestrator patch/blob store (`orchestrator_patches` in Postgres, respecting `WORKSPACE_SNAPSHOT_MAX_BYTES`, default 20 MiB).
+  - Contents:
+    - Git workspaces: `baseCommit` + binary `git diff` (staged, unstaged, and untracked files; excludes `.gitignore` entries and `.code-agent/question.md` / `.code-agent/memory.md`).
+    - Scratch workspaces: relative file entries and modes (excludes `.git`, `node_modules`, `.gitignore` patterns, sidecars, and symlinks).
+    - OpenCode session: `opencode session export <sessionId>` JSON.
+  - If snapshot capture or upload fails (including `snapshot_too_large`), the previous committed snapshot is preserved untouched and the lease is still released.
+- **Cross-pod restoration**:
+  - Git diffs are re-applied with `git apply --binary` regardless of the new pod's worktree path.
+  - OpenCode sessions are restored via `opencode session import` and resumed explicitly with `opencode run -s <sessionId>` (never `--continue`, which matches by working directory).
+- **Lost in-progress worktrees**:
+  - If an in-progress worktree disappears on the sandbox pod (for example, routing to a pod that does not have it), sandbox activities fail immediately with non-retryable `workspace_lost`. The workflow fails without auto-retrying, reports which step lost the worktree, and leaves the previous chain-end snapshot intact.
+- **TTL and tombstones**:
+  - Idle expiry: `WORKSPACE_IDLE_TTL_DAYS` (default `7` days since last activity).
+  - Admin hard maximum lifetime: `WORKSPACE_MAX_LIFETIME_DAYS` (default `30` days from creation, regardless of heartbeats).
+  - Expired or explicitly destroyed workspaces transition to tombstones (`expired` or `destroyed`) for `WORKSPACE_TOMBSTONE_DAYS` (default `30` days) while freeing their snapshot blobs, so owners receive explicit `workspace_expired` / `workspace_destroyed` errors before final purge.
+
+## Error Codes
+
+| Code | Meaning |
+|---|---|
+| `workspace_not_found` | Workspace does not exist, was purged past tombstone retention, or belongs to a different owner. |
+| `workspace_busy` | Another execution currently holds a live lease on this workspace. |
+| `workspace_expired` | Workspace exceeded its idle TTL or admin hard lifetime (tombstone present). |
+| `workspace_destroyed` | Workspace was explicitly destroyed (tombstone present). |
+| `workspace_lease_lost` | Provided `leaseId` does not match the active lease or has already expired. |
+| `workspace_lost` | In-progress worktree disappeared on the sandbox pod; chain fails without auto-retry and keeps the previous snapshot. |
+| `snapshot_too_large` | Gzipped snapshot exceeded `WORKSPACE_SNAPSHOT_MAX_BYTES`; previous snapshot is preserved. |
+| `workspace_repo_denied` | Repository permission re-check failed when resuming the workspace. |
+
+## Task-Level Sandbox Garbage Collection
+
+`collectGarbage` inspects each individual task directory (`sessions/<workspaceKey>/<taskId>`) by its own mtime rather than the parent `<workspaceKey>` directory mtime. Under a frequently used `workspaceKey`, expired tasks (default 24 hours idle), their `<taskId>.source.json` files, and matching or orphaned `refs/<workspaceKey>/<taskId>` directories are reclaimed without disturbing active tasks.
+
+## STS Soft Guard (Not Hard Isolation)
+
+The StatefulSet sandbox provider (`@temporal-code-agent/sandbox-sts`) enables a soft guard inside OpenCode for `coder` runs:
+
+- `external_directory` stays `deny` (except read-only `refsDir/**` when reference repositories are granted).
+- `bash` defaults to `deny` (`*`) with a narrow allowlist of standard development and inspection commands (extendable via `SANDBOX_BASH_EXTRA_ALLOW`) followed by explicit deny patterns blocking obvious parent traversal (`*../*`), shared PVC browsing (`*/workspace/*`), system paths, network clients (`curl`, `wget`, `ssh`, `scp`, `nc`), and environment dumps (`env`, `printenv`).
+
+**Important security boundary**: This STS soft guard is **accident prevention only, not security isolation**. All runs scheduled onto a StatefulSet pod execute under the same container UID and share the same `/workspace` PVC; any process running in the pod can technically read other worktrees on the shared PVC. Hard per-user isolation requires a dedicated per-user sandbox provider (such as an `agent-sandbox` provider with one isolated sandbox per user).

@@ -14,7 +14,16 @@ test('OpenCode config omits mcp and the gateway tool rule when mcpUrl is absent'
   assert.equal(researcher.permission.edit, 'deny');
   assert.equal(researcher.permission.bash, 'deny');
   assert.equal(coder.permission.edit, 'allow');
-  assert.equal(coder.permission.bash, 'allow');
+  assert.equal(typeof coder.permission.bash, 'object');
+  const bashRules = coder.permission.bash as Record<string, string>;
+  assert.equal(bashRules['*'], 'deny');
+  assert.equal(bashRules['git status*'], 'allow');
+  assert.equal(bashRules['npm *'], 'allow');
+  assert.equal(bashRules['node *'], 'allow');
+  assert.equal(bashRules['*../*'], 'deny');
+  assert.equal(bashRules['*/workspace/*'], 'deny');
+  assert.equal(bashRules['*curl *'], 'deny');
+  assert.equal(bashRules['printenv*'], 'deny');
   for (const config of [researcher, coder]) {
     assert.equal('code-agent_*' in config.permission, false);
     assert.equal('request_repo_access' in config.permission, false);
@@ -70,7 +79,11 @@ test('a reference directory is readable and not writable, and the prompt names i
 
   const coder = buildOpenCodeConfig({ ...base, role: 'coder', refsDir, mcpUrl: 'http://orchestrator:8080/mcp' });
   assert.deepEqual(coder.permission.edit, { '*': 'allow', '*../*refs*': 'deny' });
-  assert.deepEqual(coder.permission.bash, { '*': 'allow', [`*${refsDir}*`]: 'deny' });
+  const coderBash = coder.permission.bash as Record<string, string>;
+  assert.equal(coderBash['*'], 'deny');
+  assert.equal(coderBash[`*${refsDir}*`], 'deny');
+  assert.equal(coderBash['*../*'], 'deny');
+  assert.equal(coderBash['npm *'], 'allow');
   assert.equal('request_repo_access' in coder.permission, false);
   assert.equal(coder.permission.external_directory && typeof coder.permission.external_directory === 'object', true);
 });

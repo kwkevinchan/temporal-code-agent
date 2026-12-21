@@ -112,3 +112,27 @@ export function parseOpenCode(output: string): string {
 export function bashLog(output: string, max = 30): string[] {
   return readOpenCode(output, max).bash;
 }
+
+/**
+ * Extracts the OpenCode session id from `opencode run --format json` events.
+ * Returns the last non-empty session id seen in the stream, or `undefined` if absent.
+ */
+export function extractSessionId(output: string): string | undefined {
+  let found: string | undefined;
+  for (const line of output.split('\n')) {
+    let event: any;
+    try {
+      event = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    const candidate =
+      (typeof event?.sessionID === 'string' && event.sessionID.trim()) ||
+      (typeof event?.sessionId === 'string' && event.sessionId.trim()) ||
+      (typeof event?.part?.sessionID === 'string' && event.part.sessionID.trim()) ||
+      (typeof event?.part?.sessionId === 'string' && event.part.sessionId.trim()) ||
+      '';
+    if (candidate) found = candidate;
+  }
+  return found;
+}

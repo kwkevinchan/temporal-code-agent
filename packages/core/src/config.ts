@@ -254,16 +254,29 @@ export const AGENT_COMMITTER_EMAIL = 'code-agent@users.noreply.github.com';
 
 export type PrepareInput = {
   workspaceKey: string;
-  repo: string;
-  baseBranch: string;
+  /** Target repository (`owner/name` or `group/.../name`); optional when `scratch: true`. */
+  repo?: string;
+  /** Base branch to check out; optional when `scratch: true`. */
+  baseBranch?: string;
   taskId: string;
+  /** When true and `repo` is omitted, starts from an empty scratch directory. */
+  scratch?: boolean;
+  /** Optional first-class workspace id associated with this worktree. */
+  workspaceId?: string;
+  /** When set, downloads and restores the latest gzip workspace snapshot after provisioning. */
+  snapshotUrl?: string;
   /** When set, the sandbox checks out this branch instead of `baseBranch` (revise mode). */
   checkoutBranch?: string;
   /** For a private repo: the orchestrator serves a one-branch bundle here; the run key is the bearer. */
   bundleUrl?: string;
   runKey?: string;
 };
-export type Prepared = { path: string; sha: string };
+export type Prepared = {
+  path: string;
+  sha: string;
+  /** Restored OpenCode session id when a snapshot containing an exported session was applied. */
+  opencodeSessionId?: string;
+};
 
 export type AgentRole = 'researcher' | 'coder';
 
@@ -280,8 +293,37 @@ export type RunAgentInput = {
    * repository access is off.
    */
   mcpUrl?: string;
+  /** OpenCode session id to resume via `-s <sessionId>` (never `--continue`). */
+  sessionId?: string;
+  /** When true, fail with `workspace_lost` if `path` does not exist on the sandbox pod. */
+  expectExistingWorktree?: boolean;
   maxSeconds: number;
 };
+
+export type SnapshotWorkspaceInput = {
+  workspaceKey: string;
+  workspaceId: string;
+  leaseId: string;
+  path: string;
+  snapshotUploadUrl: string;
+  runKey: string;
+  sessionId?: string;
+  repo?: string;
+  baseBranch?: string;
+  maxBytes?: number;
+};
+
+export type SnapshotWorkspaceResult = {
+  patchRef: PatchRef;
+  kind: 'scratch' | 'git';
+  repo?: string;
+  baseBranch?: string;
+  baseCommit?: string;
+  opencodeSessionId?: string;
+  compression: 'gzip';
+  createdAt: number;
+};
+
 export const DEFAULT_MAX_VERIFY_ATTEMPTS = 3;
 export const DEFAULT_MAX_REVISIONS = 3;
 
@@ -323,6 +365,8 @@ export type AgentResult = {
    * Optional so existing activity results keep replaying.
    */
   memoryCandidates?: string;
+  /** OpenCode session id observed during this run, for cross-step or snapshot resumption. */
+  sessionId?: string;
 };
 
 export type VerifyInput = {

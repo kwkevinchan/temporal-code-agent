@@ -18,9 +18,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Add `@temporal-code-agent/auth-keycloak` adapter package for Keycloak OAuth2 token refresh/exchange/revocation and Backstage `keycloak-bearer` two-stage exchange, keeping `@temporal-code-agent/core` IdP-agnostic.
 - Publish versioned JSON Schema contract at `contracts/code-agent.contract.json` and embed the matching `spec.contract` block in `examples/backstage/entities.yaml`.
 - Abort queued workspace `flock` waiters with retryable `SandboxShutdown` on cancellation and invoke `cleanupWorkspace` from `StatefulSetSandboxProvider.kill`.
+- Add first-class workspace resources (`orchestrator_workspaces` in Postgres + in-memory store) with opaque ids, owner isolation, atomic leases, heartbeats, parent-to-child lease delegation (`verifyWorkspaceLease`), sliding idle TTL / hard lifetime / tombstones, structured error codes (`workspace_not_found`, `workspace_busy`, `workspace_expired`, `workspace_destroyed`, `workspace_lease_lost`, `workspace_lost`, `snapshot_too_large`, `workspace_repo_denied`), scratch workspaces, and chain-end gzip snapshots with cross-path `git apply` + OpenCode `session export`/`import` (`-s <sessionId>`).
 
 ### Changed
 
+- Switch sandbox `collectGarbage` to expire idle worktrees per `<taskId>` instead of by parent `<workspaceKey>` directory mtime.
+- Narrow OpenCode `bash` permissions on `sandbox-sts` coder runs to a default-deny soft guard allowlist plus explicit traversal/PVC/network deny rules (extendable via `SANDBOX_BASH_EXTRA_ALLOW`; documented as accident prevention, not hard isolation).
 - Return HTTP `403` with `error.code: "token_limit_reached"` instead of `429` from the orchestrator proxy when a run reaches `maxTokens`, avoiding unnecessary retry backoff in OpenCode / AI SDK; `OpenCodeRunner` reports this as a non-retryable `TokenLimitReached` `ApplicationFailure`.
 
 ### Fixed
