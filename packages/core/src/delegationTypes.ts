@@ -498,8 +498,8 @@ export function resolvePlanExpiresAt(input: Pick<DelegationWorkflowInput, 'creat
  * Extracts the confirmed `entityRef -> DelegationTarget` map from an initial
  * confirmed plan, excluding any nested `delegationWorkflow` target. Used by
  * orchestrator-side agent `addStep` callers so self-added `kind: "workflow"`
- * steps can only target entities already resolved from the confirmed plan
- * (or catalog) rather than agent-supplied arbitrary workflow types.
+ * steps can only target entities already resolved from the confirmed plan,
+ * rather than agent-supplied arbitrary workflow types.
  */
 export function collectConfirmedWorkflowTargets(steps: readonly DelegationStep[]): Record<string, DelegationTarget> {
   const targets: Record<string, DelegationTarget> = {};
