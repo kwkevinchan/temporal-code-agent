@@ -59,6 +59,26 @@
       "types": "./dist/orchestrator/workspace.d.ts",
       "default": "./dist/orchestrator/workspace.js"
     },
+    "./delegation": {
+      "types": "./dist/delegation.d.ts",
+      "default": "./dist/delegation.js"
+    },
+    "./delegationTypes": {
+      "types": "./dist/delegationTypes.d.ts",
+      "default": "./dist/delegationTypes.js"
+    },
+    "./userQuota": {
+      "types": "./dist/userQuota.d.ts",
+      "default": "./dist/userQuota.js"
+    },
+    "./contractValidator": {
+      "types": "./dist/contractValidator.d.ts",
+      "default": "./dist/contractValidator.js"
+    },
+    "./delegationActivities": {
+      "types": "./dist/orchestrator/delegationActivities.d.ts",
+      "default": "./dist/orchestrator/delegationActivities.js"
+    },
     "./main": {
       "types": "./dist/main.d.ts",
       "default": "./dist/main.js"
@@ -78,6 +98,11 @@
       "ticket": ["dist/orchestrator/mcp/ticket.d.ts"],
       "workspaceTypes": ["dist/workspaceTypes.d.ts"],
       "workspace": ["dist/orchestrator/workspace.d.ts"],
+      "delegation": ["dist/delegation.d.ts"],
+      "delegationTypes": ["dist/delegationTypes.d.ts"],
+      "userQuota": ["dist/userQuota.d.ts"],
+      "contractValidator": ["dist/contractValidator.d.ts"],
+      "delegationActivities": ["dist/orchestrator/delegationActivities.d.ts"],
       "main": ["dist/main.d.ts"]
     }
   },
@@ -89,6 +114,7 @@
   },
   "dependencies": {
     "@temporalio/activity": "~1.24.0",
+    "@temporalio/client": "~1.24.0",
     "@temporalio/worker": "~1.24.0",
     "@temporalio/workflow": "~1.24.0",
     "pg": "^8.23.1"

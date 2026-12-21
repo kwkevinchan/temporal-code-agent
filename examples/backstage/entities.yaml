@@ -39,7 +39,7 @@ spec:
         description: Run a coding or research task inside an isolated sandbox workspace and optionally open or revise a pull/merge request.
         inputSchema:
           type: object
-          required: [role, workspaceKey, repo, baseBranch, spec]
+          required: [role, workspaceKey, spec]
           additionalProperties: false
           properties:
             role:
@@ -76,6 +76,43 @@ spec:
                 ticket:
                   type: string
                   minLength: 1
+            workspace:
+              type: object
+              additionalProperties: false
+              properties:
+                workspaceId:
+                  type: string
+                  pattern: '^ws-[0-9a-f]{32}$'
+                leaseId:
+                  type: string
+                  pattern: '^lease-[0-9a-f]{32}$'
+                scratch:
+                  type: boolean
+                sessionId:
+                  type: string
+                  minLength: 1
+                existingHandle:
+                  type: object
+                  required: [id, path, sha]
+                  additionalProperties: false
+                  properties:
+                    id:
+                      type: string
+                      minLength: 1
+                    path:
+                      type: string
+                      minLength: 1
+                    sha:
+                      type: string
+                    sandboxQueue:
+                      type: string
+                      minLength: 1
+                    workspaceId:
+                      type: string
+                      pattern: '^ws-[0-9a-f]{32}$'
+                    opencodeSessionId:
+                      type: string
+                      minLength: 1
             verifyCommands:
               type: array
               minItems: 1
@@ -128,6 +165,13 @@ spec:
             usedTokens:
               type: integer
               minimum: 0
+            toolCalls:
+              type: integer
+              minimum: 0
+            workspaceId:
+              type: string
+            sessionId:
+              type: string
             reason:
               type: string
   messages:
@@ -177,3 +221,288 @@ spec:
   #   can filter on the ApprovalGroups search attribute.
   # - temporal.control.allowedUpdates must include humanAnswer and stopRun when
   #   that list is set.
+---
+apiVersion: temporal.io/v1alpha1
+kind: TemporalWorkflow
+metadata:
+  name: delegation
+  title: Delegation Workflow
+  description: Generic multi-step delegation workflow with per-user FIFO concurrency quotas, frozen budgets, and owner-verified result delivery.
+spec:
+  owner: guests
+  workflowType: delegationWorkflow
+  taskQueue: code-agent
+  namespace: default
+  lifecycle: experimental
+  contract:
+    version: '1.0.0'
+    operations:
+      - name: execute
+        description: Execute a multi-step delegation plan (sandbox agent steps and/or child workflow invocations) under per-user FIFO concurrency quotas, frozen budgets, validated Updates, encrypted offline-token exchange, and owner-verified result delivery.
+        inputSchema:
+          type: object
+          required: [owner, workspaceKey, brief, steps]
+          additionalProperties: false
+          properties:
+            delegationId:
+              type: string
+              minLength: 1
+            owner:
+              type: string
+              minLength: 1
+            workspaceKey:
+              type: string
+              minLength: 1
+              maxLength: 63
+              pattern: '^[a-z0-9][a-z0-9-]{0,62}$'
+            brief:
+              type: object
+              required: [instructions]
+              additionalProperties: false
+              properties:
+                instructions:
+                  type: string
+                  minLength: 1
+                userMessage:
+                  type: string
+                memorySnippets:
+                  type: array
+                  items:
+                    type: string
+                skills:
+                  type: array
+                  items:
+                    type: string
+                attachments:
+                  type: array
+                  items:
+                    type: object
+                    required: [name]
+                    additionalProperties: false
+                    properties:
+                      name:
+                        type: string
+                        minLength: 1
+                      content:
+                        type: string
+                      url:
+                        type: string
+            workspace:
+              type: object
+              additionalProperties: false
+              properties:
+                workspaceId:
+                  type: string
+                  pattern: '^ws-[0-9a-f]{32}$'
+                scratch:
+                  type: boolean
+            steps:
+              type: array
+              minItems: 1
+              maxItems: 10
+              items:
+                type: object
+                required: [id, title, kind]
+                properties:
+                  id:
+                    type: string
+                    minLength: 1
+                  title:
+                    type: string
+                    minLength: 1
+                  kind:
+                    type: string
+                    enum: [agent, workflow]
+                  entityRef:
+                    type: string
+                    minLength: 1
+                  dod:
+                    type: string
+                    minLength: 1
+                  requiresApproval:
+                    type: boolean
+                  selfAdded:
+                    type: boolean
+            limits:
+              type: object
+              additionalProperties: false
+              properties:
+                maxSteps:
+                  type: integer
+                  minimum: 1
+                  maximum: 10
+                maxToolCalls:
+                  type: integer
+                  minimum: 1
+                  maximum: 40
+                maxTokens:
+                  type: integer
+                  minimum: 1
+                  maximum: 100000
+                maxExecutionMs:
+                  type: integer
+                  minimum: 1
+                  maximum: 7200000
+                approvalTimeoutMs:
+                  type: integer
+                  minimum: 1
+                  maximum: 86400000
+                circuitBreakerThreshold:
+                  type: integer
+                  minimum: 1
+                  maximum: 3
+                denyEntities:
+                  type: array
+                  items:
+                    type: string
+                    minLength: 1
+            planExpiresAt:
+              type: [string, number]
+            createdAt:
+              type: number
+            delegation:
+              type: object
+              additionalProperties: false
+              properties:
+                requestedBy:
+                  type: string
+                  minLength: 1
+                approvedBy:
+                  type: string
+                  minLength: 1
+                grant:
+                  type: string
+                  minLength: 1
+                ticket:
+                  type: string
+                  minLength: 1
+            quota:
+              type: object
+              additionalProperties: false
+              properties:
+                workflowId:
+                  type: string
+                  minLength: 1
+                maxConcurrent:
+                  type: integer
+                  minimum: 1
+                  maximum: 20
+                exempt:
+                  type: boolean
+            resultDelivery:
+              type: object
+              required: [conversationId]
+              additionalProperties: false
+              properties:
+                pluginId:
+                  type: string
+                  minLength: 1
+                actionId:
+                  type: string
+                  minLength: 1
+                conversationId:
+                  type: string
+                  minLength: 1
+        outputSchema:
+          type: object
+          required:
+            - delegationId
+            - owner
+            - status
+            - summary
+            - steps
+            - usedTokens
+            - toolCalls
+            - executionMs
+            - circuitBreakerTripped
+          additionalProperties: false
+          properties:
+            delegationId:
+              type: string
+            owner:
+              type: string
+            status:
+              type: string
+              enum: [completed, failed, stopped, cancelled, timed_out, expired]
+            reason:
+              type: string
+            summary:
+              type: string
+            workspaceId:
+              type: string
+            sessionId:
+              type: string
+            steps:
+              type: array
+            usedTokens:
+              type: integer
+              minimum: 0
+            toolCalls:
+              type: integer
+              minimum: 0
+            executionMs:
+              type: integer
+              minimum: 0
+            circuitBreakerTripped:
+              type: boolean
+            circuitBreakerTrippedAt:
+              type: number
+            lostWorktreeStepId:
+              type: string
+            resultDelivered:
+              type: boolean
+            deliveryError:
+              type: string
+  messages:
+    updates:
+      - name: approveStep
+        description: Approve or reject a pending delegation step (validated Temporal Update).
+        inputSchema:
+          type: object
+          required: [stepId, decision]
+          properties:
+            stepId:
+              type: string
+              minLength: 1
+            decision:
+              type: string
+              enum: [approve, reject]
+            reason:
+              type: string
+            decidedBy:
+              type: string
+        userField: decidedBy
+      - name: addStep
+        description: Append a self-added step with required Definition of Done and target entityRef.
+        inputSchema:
+          type: object
+          required: [step]
+          properties:
+            step:
+              type: object
+            addedBy:
+              type: string
+        userField: addedBy
+      - name: appendMessage
+        description: Append a verbatim user message for subsequent steps in the running delegation.
+        inputSchema:
+          type: object
+          required: [message]
+          properties:
+            message:
+              type: string
+              minLength: 1
+            from:
+              type: string
+        userField: from
+      - name: stopDelegation
+        description: Stop the delegation chain gracefully (validated Temporal Update).
+        inputSchema:
+          type: object
+          properties:
+            reason:
+              type: string
+              pattern: '\S'
+            stoppedBy:
+              type: string
+        userField: stoppedBy

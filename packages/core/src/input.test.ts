@@ -133,6 +133,6 @@ test('contracts/code-agent.contract.json defines versioned execute input/output 
   assert.equal(contract.version, '1.0.0');
   assert.equal(contract.operations.length, 1);
   assert.equal(contract.operations[0].name, 'execute');
-  assert.deepEqual(contract.operations[0].inputSchema.required, ['role', 'workspaceKey', 'repo', 'baseBranch', 'spec']);
+  assert.deepEqual(contract.operations[0].inputSchema.required, ['role', 'workspaceKey', 'spec']);
   assert.deepEqual(contract.operations[0].outputSchema.required, ['summary', 'artifacts', 'usedTokens']);
 });

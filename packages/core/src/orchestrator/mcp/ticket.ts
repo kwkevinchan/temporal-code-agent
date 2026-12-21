@@ -24,7 +24,8 @@ export type TicketHeader = {
 
 /** Plaintext inside the ticket. Never log or persist this object. */
 export type TicketPayload = {
-  accessToken: string;
+  /** Present for standard user tickets; optional for offline-only delegation tickets that carry `refreshToken`. */
+  accessToken?: string;
   refreshToken?: string;
 };
 
@@ -97,6 +98,18 @@ export function readJwtExp(token: string): number | undefined {
   try {
     const json = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as { exp?: unknown };
     return typeof json.exp === 'number' && Number.isFinite(json.exp) ? json.exp : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Read a JWT `sub` claim without verifying the signature. */
+export function readJwtSub(token: string): string | undefined {
+  const parts = token.split('.');
+  if (parts.length < 2 || !parts[1]) return undefined;
+  try {
+    const json = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as { sub?: unknown };
+    return typeof json.sub === 'string' && json.sub.trim() ? json.sub.trim() : undefined;
   } catch {
     return undefined;
   }
@@ -187,15 +200,20 @@ function parsePayload(text: string): TicketPayload {
     throw new TicketError('jwe payload is not an object', 'invalid');
   }
   const body = parsed as Record<string, unknown>;
-  if (typeof body.accessToken !== 'string' || !body.accessToken) {
-    throw new TicketError('jwe payload has no access token', 'invalid');
+  if (body.accessToken !== undefined && typeof body.accessToken !== 'string') {
+    throw new TicketError('jwe access token is not a string', 'invalid');
   }
   if (body.refreshToken !== undefined && typeof body.refreshToken !== 'string') {
     throw new TicketError('jwe refresh token is not a string', 'invalid');
   }
+  const accessToken = typeof body.accessToken === 'string' && body.accessToken ? body.accessToken : undefined;
+  const refreshToken = typeof body.refreshToken === 'string' && body.refreshToken ? body.refreshToken : undefined;
+  if (!accessToken && !refreshToken) {
+    throw new TicketError('jwe payload has no access token or refresh token', 'invalid');
+  }
   return {
-    accessToken: body.accessToken,
-    ...(typeof body.refreshToken === 'string' && body.refreshToken ? { refreshToken: body.refreshToken } : {}),
+    ...(accessToken ? { accessToken } : {}),
+    ...(refreshToken ? { refreshToken } : {}),
   };
 }
 

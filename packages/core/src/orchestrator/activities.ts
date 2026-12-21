@@ -50,6 +50,12 @@ import {
   type WorkspaceLease,
   type WorkspaceRecord,
 } from './workspace';
+import {
+  createDelegationActivities,
+  INTERNAL_CHILD_GRANT_PREFIX,
+  type DelegationActivitiesDeps,
+} from './delegationActivities';
+import type { DelegationTarget } from '../delegationTypes';
 
 export type IssueRunKeyArgs = {
   runId: string;
@@ -67,6 +73,12 @@ export type IssueRunKeyArgs = {
    */
   repo?: string;
   branch?: string;
+  /** Optional per-run MCP tool call ceiling enforced in real time by the MCP gateway. */
+  maxToolCalls?: number;
+  /** Parent delegation workflow id recorded on the run row so sandbox agents can invoke addStep. */
+  delegationWorkflowId?: string;
+  /** Confirmed plan workflow targets keyed by entityRef for orchestrator-side agent addStep target resolution. */
+  delegationAllowedTargets?: Record<string, DelegationTarget>;
 };
 
 export type McpRuntime = {
@@ -156,6 +168,7 @@ export function orchestratorActivities(
   exchange?: TokenExchangeService,
   audit?: RepoAuditStores,
   workspaceService?: WorkspaceService,
+  delegationDeps?: DelegationActivitiesDeps,
 ) {
   const workspaces =
     workspaceService ??
@@ -163,6 +176,12 @@ export function orchestratorActivities(
       workspaces: new MemoryWorkspaceStore(),
       patches: patchStore,
     });
+  const { _verifyInternalChildGrant, ...delegation } = createDelegationActivities({
+    runStore,
+    exchange,
+    mcpConfig: mcp?.config,
+    ...delegationDeps,
+  });
   const baseUrl = publicUrl.replace(/\/v1\/?$/, '');
   const snapshotUrls = (record: WorkspaceRecord) => ({
     snapshotUploadUrl: `${baseUrl}/workspaces/${encodeURIComponent(record.id)}/snapshots`,
@@ -181,8 +200,12 @@ export function orchestratorActivities(
     throw error;
   };
   return {
+    ...delegation,
     async verifyGrant(args: VerifyGrantInput): Promise<VerifiedGrant & { upsertSearchAttributes?: boolean }> {
-      const result = await grantVerifier.verify(args);
+      const result =
+        typeof args.grant === 'string' && args.grant.startsWith(INTERNAL_CHILD_GRANT_PREFIX)
+          ? await _verifyInternalChildGrant(args)
+          : await grantVerifier.verify(args);
       // Optional field on the activity result; the GrantVerifier contract is unchanged.
       // Omit when on (the default) so existing histories keep matching. Workflow code
       // cannot catch a failed upsert of an unregistered attribute, so operators turn
@@ -217,6 +240,26 @@ export function orchestratorActivities(
         });
         await runStore.extendExpiry(args.runId, args.ttlSeconds * 1000);
         await runStore.setWaiting(args.runId, null);
+        if (
+          (typeof args.maxToolCalls === 'number' && Number.isInteger(args.maxToolCalls) && args.maxToolCalls > 0) ||
+          (typeof args.delegationWorkflowId === 'string' && args.delegationWorkflowId.trim().length > 0) ||
+          args.delegationAllowedTargets !== undefined
+        ) {
+          await runStore.lockRun(args.runId, async record => {
+            if (!record) return { result: undefined };
+            const extra = { ...record.extra };
+            if (typeof args.maxToolCalls === 'number' && Number.isInteger(args.maxToolCalls) && args.maxToolCalls > 0) {
+              extra.runMaxCalls = args.maxToolCalls;
+            }
+            if (typeof args.delegationWorkflowId === 'string' && args.delegationWorkflowId.trim()) {
+              extra.delegationWorkflowId = args.delegationWorkflowId.trim();
+            }
+            if (args.delegationAllowedTargets !== undefined) {
+              extra.delegationAllowedTargets = args.delegationAllowedTargets;
+            }
+            return { result: undefined, update: { extra } };
+          });
+        }
         if (repoAccessEnabled() && args.repo && args.branch) {
           await ensureRunRepoList(runStore, audit?.grants, {
             runId: args.runId,
@@ -226,7 +269,10 @@ export function orchestratorActivities(
         }
         if (!mcp) return issued;
         // Repository access serves the built-in tool even when no upstream is configured.
-        if (servableUpstreams(mcp.config, stored.upstreams).length === 0 && !repoAccessEnabled()) return issued;
+        const hasDelegationTool = Boolean(args.delegationWorkflowId?.trim());
+        if (servableUpstreams(mcp.config, stored.upstreams).length === 0 && !repoAccessEnabled() && !hasDelegationTool) {
+          return issued;
+        }
         return { ...issued, mcpUrl: mcp.publicUrl };
       }
       if (!mcp || !args.mcp) return issued;
@@ -547,9 +593,13 @@ export function orchestratorActivities(
         return { result: undefined, update: { extra } };
       });
     },
-    async revokeRunKey(args: RevokeRunKeyArgs): Promise<{ usedTokens: number }> {
+    async revokeRunKey(args: RevokeRunKeyArgs): Promise<{ usedTokens: number; toolCalls?: number }> {
       const revoked = await proxy?.revoke(args.runId);
-      if (!runStore) return { usedTokens: revoked?.used ?? 0 };
+      const toolCalls = delegationDeps?.mcpCalls
+        ? (await delegationDeps.mcpCalls.usage(args.runId)).calls
+        : 0;
+      const toolMeta = toolCalls > 0 ? { toolCalls } : {};
+      if (!runStore) return { usedTokens: revoked?.used ?? 0, ...toolMeta };
       let usedTokens: number;
       if (revoked?.key) {
         const acc = await runStore.accumulateUsage(args.runId, revoked.key, revoked.used);
@@ -570,7 +620,7 @@ export function orchestratorActivities(
         // Final revoke: the run ended. Drop its in-memory tokens and stored ticket.
         await exchange?.forgetRun(args.runId);
       }
-      return { usedTokens };
+      return { usedTokens, ...toolMeta };
     },
     /** Creates a new first-class workspace (optionally with an initial lease). */
     async createWorkspace(args: CreateWorkspaceArgs): Promise<{
