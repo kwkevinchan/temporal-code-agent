@@ -4,6 +4,7 @@ import { truncateHeadTail } from '@temporal-code-agent/core/truncate';
 import type { AgentRunInput, AgentRunResult, AgentRunner } from '@temporal-code-agent/core/agentRunner';
 import {
   bashLog,
+  extractSessionId,
   formatOpenCodeError,
   openCodeErrors,
   parseOpenCode,
@@ -47,6 +48,139 @@ const TOOL_RULES = {
   task: 'deny',
 } as const;
 
+/**
+ * Narrow shell allowlist for STS soft guard (accident prevention, NOT hard isolation:
+ * all runs on the same StatefulSet pod share a UID and PVC).
+ * Hard isolation belongs to per-user sandboxes (agent-sandbox provider).
+ */
+export const DEFAULT_STS_BASH_ALLOWLIST: readonly string[] = [
+  'git status*',
+  'git diff*',
+  'git log*',
+  'git show*',
+  'git branch*',
+  'git checkout*',
+  'git add*',
+  'git reset*',
+  'git restore*',
+  'git rev-parse*',
+  'npm *',
+  'npx *',
+  'yarn *',
+  'pnpm *',
+  'node *',
+  'tsc *',
+  'go *',
+  'cargo *',
+  'rustc *',
+  'pytest*',
+  'python3 *',
+  'python *',
+  'make*',
+  'ls',
+  'ls *',
+  'pwd',
+  'cat *',
+  'head *',
+  'tail *',
+  'wc *',
+  'grep *',
+  'rg *',
+  'find *',
+  'diff *',
+  'mkdir *',
+  'cp *',
+  'mv *',
+  'rm *',
+  'touch *',
+  'echo *',
+  'printf *',
+  'sed *',
+  'awk *',
+  'sort *',
+  'uniq *',
+  'jq *',
+  'test *',
+  'true',
+  'false',
+] as const;
+
+function commandDenyPatterns(cmd: string): string[] {
+  // Require whitespace (space/tab) or end-of-string after `cmd` rather than `|` or `)`
+  // so quoted regex alternations such as `grep -E "wget|curl|nc" src` and
+  // `rg "(curl|wget)" src` are not falsely denied. OpenCode's BashTool parses commands
+  // with tree-sitter and evaluates each subcommand individually, while these leading
+  // boundaries (` `, `\t`, `\n`, `|`, `;`, `&`, `(`, `{`, `` ` ``) also cover whole-string
+  // matching across subshells, pipelines, tabs, and newline-separated commands.
+  const patterns: string[] = [
+    cmd,
+    `${cmd} *`,
+    `${cmd}\t*`,
+    `*/${cmd}`,
+    `*/${cmd} *`,
+    `*/${cmd}\t*`,
+  ];
+  for (const sep of [' ', '\t', '\n', '|', ';', '&', '(', '{', '`']) {
+    patterns.push(`*${sep}${cmd}`, `*${sep}${cmd} *`, `*${sep}${cmd}\t*`);
+  }
+  return patterns;
+}
+
+/**
+ * Patterns denied even when a command prefix matches the allowlist.
+ * Placed after allow entries so OpenCode's last-match-wins rules block obvious
+ * cross-directory traversal, shared PVC browsing, network exfiltration, and env dumps.
+ */
+export const DEFAULT_STS_BASH_DENYLIST: readonly string[] = [
+  '*../*',
+  '*/workspace/*',
+  '*/etc/*',
+  '*/proc/*',
+  '*/sys/*',
+  '*/var/*',
+  ...commandDenyPatterns('curl'),
+  ...commandDenyPatterns('wget'),
+  ...commandDenyPatterns('ssh'),
+  ...commandDenyPatterns('scp'),
+  ...commandDenyPatterns('nc'),
+  'env',
+  'env *',
+  'printenv*',
+] as const;
+
+function parseExtraBashAllow(raw: string | undefined): string[] {
+  if (!raw?.trim()) return [];
+  return raw
+    .split(',')
+    .map(entry => entry.trim())
+    .filter(Boolean);
+}
+
+/**
+ * Builds the OpenCode `permission.bash` rule map for coder runs on STS sandboxes:
+ * default-deny (`*`), followed by the narrow allowlist (plus optional
+ * `SANDBOX_BASH_EXTRA_ALLOW`), followed by explicit deny patterns and `refsDir`.
+ */
+export function buildStsBashPermissions(options: {
+  refsDir?: string;
+  extraAllow?: readonly string[];
+} = {}): Record<string, string> {
+  const rules: Record<string, string> = { '*': 'deny' };
+  for (const pattern of DEFAULT_STS_BASH_ALLOWLIST) {
+    rules[pattern] = 'allow';
+  }
+  for (const pattern of options.extraAllow ?? []) {
+    rules[pattern] = 'allow';
+  }
+  for (const pattern of DEFAULT_STS_BASH_DENYLIST) {
+    rules[pattern] = 'deny';
+  }
+  if (options.refsDir) {
+    rules[`*${options.refsDir}*`] = 'deny';
+  }
+  return rules;
+}
+
 // Added only when the run has the MCP gateway. OpenCode names MCP tools `<server>_<tool>`;
 // hyphens in the server name stay. Both roles may call the gateway; the gateway still blocks write tools.
 const MCP_TOOL_RULES = { 'code-agent_*': 'allow' } as const;
@@ -78,14 +212,14 @@ export type OpenCodeConfig = {
 };
 
 /**
- * OpenCode config for one run. The run key is never written into the document;
- * the MCP and provider blocks both use `{env:LLM_RUN_KEY}`.
- */
-/**
  * Read and search the reference directory. Edit and shell writes stay denied there.
  * `external_directory` stays deny for every other path.
  */
-function referencePermissions(refsDir: string, writes: boolean): Record<string, PermissionValue> {
+function referencePermissions(
+  refsDir: string,
+  writes: boolean,
+  extraBashAllow?: readonly string[],
+): Record<string, PermissionValue> {
   const read = { [`${refsDir}/**`]: 'allow' };
   return {
     external_directory: { '*': 'deny', [`${refsDir}/**`]: 'allow' },
@@ -99,7 +233,7 @@ function referencePermissions(refsDir: string, writes: boolean): Record<string, 
           // matches. The reference directory is outside the worktree, and every
           // path to it starts with "..".
           edit: { '*': 'allow', '*../*refs*': 'deny' },
-          bash: { '*': 'allow', [`*${refsDir}*`]: 'deny' },
+          bash: buildStsBashPermissions({ refsDir, extraAllow: extraBashAllow }),
         }
       : {}),
   };
@@ -147,8 +281,10 @@ export function promptFor(
 
 export function buildOpenCodeConfig(
   input: Pick<AgentRunInput, 'role' | 'llmBaseUrl' | 'runKey' | 'mcpUrl' | 'refsDir'>,
+  options: { extraBashAllow?: readonly string[] } = {},
 ): OpenCodeConfig {
   const writes = input.role === 'coder';
+  const extraAllow = options.extraBashAllow ?? parseExtraBashAllow(process.env.SANDBOX_BASH_EXTRA_ALLOW);
   const config: OpenCodeConfig = {
     $schema: 'https://opencode.ai/config.json',
     autoupdate: false,
@@ -157,8 +293,8 @@ export function buildOpenCodeConfig(
     permission: {
       ...TOOL_RULES,
       ...(input.mcpUrl ? MCP_TOOL_RULES : {}),
-      ...(writes ? { edit: 'allow', bash: 'allow' } : {}),
-      ...(input.refsDir ? referencePermissions(input.refsDir, writes) : {}),
+      ...(writes ? { edit: 'allow', bash: buildStsBashPermissions({ extraAllow }) } : {}),
+      ...(input.refsDir ? referencePermissions(input.refsDir, writes, extraAllow) : {}),
     },
     provider: {
       orchestrator: {
@@ -188,7 +324,7 @@ export function buildOpenCodeConfig(
 /**
  * `AgentRunner` implementation backed by the `opencode` CLI.
  * Preserves the exact OpenCode configuration, prompts, permission rules,
- * process-group cancellation, and JSON output parsing.
+ * process-group cancellation, `-s <sessionId>` resumption, and JSON output parsing.
  */
 export class OpenCodeRunner implements AgentRunner {
   readonly name = 'opencode';
@@ -213,22 +349,22 @@ export class OpenCodeRunner implements AgentRunner {
       LLM_RUN_KEY: input.runKey,
     };
 
+    const args = ['run', '--format', 'json', '--model', 'orchestrator/model', '--dir', input.workdir];
+    // Resume across paths/pods strictly via `-s <sessionId>` (never `--continue`, which matches cwd).
+    if (input.sessionId) {
+      args.push('-s', input.sessionId);
+    }
+    args.push(
+      promptFor(input.role, input.spec, input.refsDir, {
+        repoMemory: input.role === 'coder' && repoMemoryEnabled(),
+        researcherPrompt: process.env.AGENT_PROMPT_RESEARCHER,
+        coderPrompt: process.env.AGENT_PROMPT_CODER,
+      }),
+    );
+
     const proc = await this.execProc({
       command: 'opencode',
-      args: [
-        'run',
-        '--format',
-        'json',
-        '--model',
-        'orchestrator/model',
-        '--dir',
-        input.workdir,
-        promptFor(input.role, input.spec, input.refsDir, {
-          repoMemory: input.role === 'coder' && repoMemoryEnabled(),
-          researcherPrompt: process.env.AGENT_PROMPT_RESEARCHER,
-          coderPrompt: process.env.AGENT_PROMPT_CODER,
-        }),
-      ],
+      args,
       env,
       timeoutMs: input.maxSeconds * 1000,
       signal: input.signal,
@@ -277,9 +413,11 @@ export class OpenCodeRunner implements AgentRunner {
       throw new Error(truncateHeadTail(message, MAX_ERROR_MESSAGE_CHARS));
     }
     const writes = input.role === 'coder';
+    const sessionId = extractSessionId(stdout) ?? input.sessionId;
     return {
       summary: truncateHeadTail(answer, 2000),
       bashLog: writes ? bashLog(stdout) : [],
+      ...(sessionId ? { sessionId } : {}),
     };
   }
 }

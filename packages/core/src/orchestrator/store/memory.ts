@@ -1,9 +1,21 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
+import {
+  DEFAULT_WORKSPACE_TOMBSTONE_DAYS,
+  WorkspaceError,
+  isWorkspaceId,
+  type WorkspaceLease,
+  type WorkspaceRecord,
+  type WorkspaceSnapshotMeta,
+} from '../../workspaceTypes';
 import { callCountsTowardLimit, limitRejection } from '../mcp/limits';
 import { PatchStore, type PatchStoreOptions } from '../patchStore';
 import type {
   BundleDownloadRecord,
   BundleDownloadStore,
+  ClaimWorkspaceLeaseStoreInput,
+  CreateWorkspaceStoreInput,
+  DestroyWorkspaceStoreInput,
+  HeartbeatWorkspaceLeaseStoreInput,
   JtiStore,
   McpCallDraft,
   McpCallLogRecord,
@@ -14,6 +26,7 @@ import type {
   McpRunRegister,
   McpRunStore,
   OrchestratorStores,
+  ReleaseWorkspaceLeaseStoreInput,
   RepoGrantDraft,
   RepoGrantRecord,
   RepoGrantStore,
@@ -24,6 +37,10 @@ import type {
   RunRegister,
   RunStore,
   RunWaitState,
+  SaveWorkspaceSnapshotStoreInput,
+  VerifyWorkspaceLeaseStoreInput,
+  WorkspaceStore,
+  WorkspaceSweepResult,
 } from './types';
 import { MCP_CALL_RETENTION_MS } from './types';
 
@@ -486,18 +503,421 @@ export class MemoryMcpCallLogStore implements McpCallLogStore {
   }
 }
 
+const DEFAULT_TOMBSTONE_TTL_MS = DEFAULT_WORKSPACE_TOMBSTONE_DAYS * 24 * 3600_000;
+
+function copySnapshot(snap: WorkspaceSnapshotMeta | null): WorkspaceSnapshotMeta | null {
+  if (!snap) return null;
+  return { ...snap, patchRef: { ...snap.patchRef } };
+}
+
+function copyLease(lease: WorkspaceLease | null): WorkspaceLease | null {
+  return lease ? { ...lease } : null;
+}
+
+function copyWorkspace(record: WorkspaceRecord): WorkspaceRecord {
+  return {
+    ...record,
+    lease: copyLease(record.lease),
+    latestSnapshot: copySnapshot(record.latestSnapshot),
+  };
+}
+
+function isWorkspaceExpiredAt(record: WorkspaceRecord, nowMs: number): boolean {
+  if (record.status !== 'active') return false;
+  if (nowMs >= record.hardExpiresAt) return true;
+  const hasLiveLease = record.lease !== null && record.lease.expiresAt > nowMs;
+  return !hasLiveLease && nowMs >= record.idleExpiresAt;
+}
+
+export class MemoryWorkspaceStore implements WorkspaceStore {
+  private readonly workspaces = new Map<string, WorkspaceRecord>();
+  private readonly chains = new Map<string, Promise<unknown>>();
+
+  constructor(private readonly now: () => number = Date.now) {}
+
+  async create(input: CreateWorkspaceStoreInput): Promise<{ workspace: WorkspaceRecord; lease?: WorkspaceLease }> {
+    const owner = input.owner.trim();
+    if (!owner) throw new WorkspaceError('workspace_not_found', 'workspace owner is required');
+    const nowMs = this.now();
+    const id = `ws-${randomBytes(16).toString('hex')}`;
+    const hardExpiresAt = nowMs + input.maxLifetimeMs;
+    const idleExpiresAt = Math.min(nowMs + input.idleTtlMs, hardExpiresAt);
+    const lease: WorkspaceLease | null = input.initialLease
+      ? {
+          leaseId: `lease-${randomBytes(16).toString('hex')}`,
+          holder: input.initialLease.holder,
+          expiresAt: Math.min(nowMs + input.initialLease.leaseTtlMs, hardExpiresAt),
+          heartbeatAt: nowMs,
+          ...(input.initialLease.sandboxQueue ? { sandboxQueue: input.initialLease.sandboxQueue } : {}),
+          ...(input.initialLease.worktreePath ? { worktreePath: input.initialLease.worktreePath } : {}),
+        }
+      : null;
+
+    const record: WorkspaceRecord = {
+      id,
+      owner,
+      status: 'active',
+      ...(input.repo ? { repo: input.repo } : {}),
+      ...(input.baseBranch ? { baseBranch: input.baseBranch } : {}),
+      createdAt: nowMs,
+      updatedAt: nowMs,
+      lastActivityAt: nowMs,
+      idleExpiresAt,
+      hardExpiresAt,
+      lease,
+      latestSnapshot: null,
+    };
+    this.workspaces.set(id, record);
+    return {
+      workspace: copyWorkspace(record),
+      ...(lease ? { lease: { ...lease } } : {}),
+    };
+  }
+
+  async inspect(
+    workspaceId: string,
+    owner: string,
+    tombstoneTtlMs = DEFAULT_TOMBSTONE_TTL_MS,
+  ): Promise<WorkspaceRecord> {
+    if (!isWorkspaceId(workspaceId)) {
+      throw new WorkspaceError('workspace_not_found', `workspace ${workspaceId} not found`);
+    }
+    return this.lock(workspaceId, async () => {
+      const nowMs = this.now();
+      const record = this.requireOwned(workspaceId, owner, nowMs, tombstoneTtlMs);
+      return copyWorkspace(record);
+    });
+  }
+
+  async listByOwner(
+    owner: string,
+    options: { includeTombstones?: boolean; tombstoneTtlMs?: number } = {},
+  ): Promise<WorkspaceRecord[]> {
+    const nowMs = this.now();
+    const tombstoneTtlMs = options.tombstoneTtlMs ?? DEFAULT_TOMBSTONE_TTL_MS;
+    const out: WorkspaceRecord[] = [];
+    for (const [id, record] of this.workspaces) {
+      if (record.owner !== owner) continue;
+      if (this.applyExpiryTransition(record, nowMs, tombstoneTtlMs)) {
+        // Tombstone expired past retention: remove lazily.
+        this.workspaces.delete(id);
+        continue;
+      }
+      if (!options.includeTombstones && record.status !== 'active') continue;
+      out.push(copyWorkspace(record));
+    }
+    out.sort((a, b) => b.lastActivityAt - a.lastActivityAt);
+    return out;
+  }
+
+  async claimLease(
+    input: ClaimWorkspaceLeaseStoreInput,
+  ): Promise<{ workspace: WorkspaceRecord; lease: WorkspaceLease }> {
+    if (!isWorkspaceId(input.workspaceId)) {
+      throw new WorkspaceError('workspace_not_found', `workspace ${input.workspaceId} not found`);
+    }
+    return this.lock(input.workspaceId, async () => {
+      const nowMs = this.now();
+      const record = this.requireActive(input.workspaceId, input.owner, nowMs, input.tombstoneTtlMs);
+      const current = record.lease;
+      if (current && current.expiresAt > nowMs) {
+        if (current.holder !== input.holder) {
+          throw new WorkspaceError(
+            'workspace_busy',
+            `workspace ${input.workspaceId} is currently leased by another execution`,
+          );
+        }
+        // Idempotent retry by the same holder: extend existing lease.
+        const renewed: WorkspaceLease = {
+          ...current,
+          expiresAt: Math.min(nowMs + input.leaseTtlMs, record.hardExpiresAt),
+          heartbeatAt: nowMs,
+          ...(input.sandboxQueue ? { sandboxQueue: input.sandboxQueue } : {}),
+          ...(input.worktreePath ? { worktreePath: input.worktreePath } : {}),
+        };
+        record.lease = renewed;
+        record.lastActivityAt = nowMs;
+        record.updatedAt = nowMs;
+        record.idleExpiresAt = Math.min(nowMs + input.idleTtlMs, record.hardExpiresAt);
+        return { workspace: copyWorkspace(record), lease: { ...renewed } };
+      }
+
+      const lease: WorkspaceLease = {
+        leaseId: `lease-${randomBytes(16).toString('hex')}`,
+        holder: input.holder,
+        expiresAt: Math.min(nowMs + input.leaseTtlMs, record.hardExpiresAt),
+        heartbeatAt: nowMs,
+        ...(input.sandboxQueue ? { sandboxQueue: input.sandboxQueue } : {}),
+        ...(input.worktreePath ? { worktreePath: input.worktreePath } : {}),
+      };
+      record.lease = lease;
+      record.lastActivityAt = nowMs;
+      record.updatedAt = nowMs;
+      record.idleExpiresAt = Math.min(nowMs + input.idleTtlMs, record.hardExpiresAt);
+      return { workspace: copyWorkspace(record), lease: { ...lease } };
+    });
+  }
+
+  async verifyLease(
+    input: VerifyWorkspaceLeaseStoreInput,
+  ): Promise<{ workspace: WorkspaceRecord; lease: WorkspaceLease }> {
+    if (!isWorkspaceId(input.workspaceId)) {
+      throw new WorkspaceError('workspace_not_found', `workspace ${input.workspaceId} not found`);
+    }
+    return this.lock(input.workspaceId, async () => {
+      const nowMs = this.now();
+      const record = this.requireActive(input.workspaceId, input.owner, nowMs, input.tombstoneTtlMs);
+      if (!record.lease || record.lease.leaseId !== input.leaseId || record.lease.expiresAt <= nowMs) {
+        throw new WorkspaceError(
+          'workspace_lease_lost',
+          `lease ${input.leaseId} on workspace ${input.workspaceId} is missing or expired`,
+        );
+      }
+      if (
+        input.expectedWorktreePath !== undefined &&
+        record.lease.worktreePath !== input.expectedWorktreePath
+      ) {
+        throw new WorkspaceError(
+          'workspace_lease_lost',
+          `worktree path does not match active lease binding on workspace ${input.workspaceId}`,
+        );
+      }
+      if (
+        input.expectedSandboxQueue !== undefined &&
+        record.lease.sandboxQueue !== input.expectedSandboxQueue
+      ) {
+        throw new WorkspaceError(
+          'workspace_lease_lost',
+          `sandbox queue does not match active lease binding on workspace ${input.workspaceId}`,
+        );
+      }
+      return { workspace: copyWorkspace(record), lease: { ...record.lease } };
+    });
+  }
+
+  async heartbeatLease(input: HeartbeatWorkspaceLeaseStoreInput): Promise<WorkspaceLease> {
+    if (!isWorkspaceId(input.workspaceId)) {
+      throw new WorkspaceError('workspace_not_found', `workspace ${input.workspaceId} not found`);
+    }
+    return this.lock(input.workspaceId, async () => {
+      const nowMs = this.now();
+      const record = this.requireActive(input.workspaceId, input.owner, nowMs, input.tombstoneTtlMs);
+      if (!record.lease || record.lease.leaseId !== input.leaseId || record.lease.expiresAt <= nowMs) {
+        throw new WorkspaceError(
+          'workspace_lease_lost',
+          `lease ${input.leaseId} on workspace ${input.workspaceId} is missing or expired`,
+        );
+      }
+      const next: WorkspaceLease = {
+        ...record.lease,
+        expiresAt: Math.min(nowMs + input.leaseTtlMs, record.hardExpiresAt),
+        heartbeatAt: nowMs,
+        ...(input.sandboxQueue !== undefined ? { sandboxQueue: input.sandboxQueue } : {}),
+        ...(input.worktreePath !== undefined ? { worktreePath: input.worktreePath } : {}),
+      };
+      record.lease = next;
+      record.lastActivityAt = nowMs;
+      record.updatedAt = nowMs;
+      record.idleExpiresAt = Math.min(nowMs + input.idleTtlMs, record.hardExpiresAt);
+      return { ...next };
+    });
+  }
+
+  async saveSnapshot(
+    input: SaveWorkspaceSnapshotStoreInput,
+  ): Promise<{ workspace: WorkspaceRecord; previousSnapshotId?: string }> {
+    if (!isWorkspaceId(input.workspaceId)) {
+      throw new WorkspaceError('workspace_not_found', `workspace ${input.workspaceId} not found`);
+    }
+    return this.lock(input.workspaceId, async () => {
+      const nowMs = this.now();
+      const record = this.requireActive(input.workspaceId, input.owner, nowMs, DEFAULT_TOMBSTONE_TTL_MS);
+      if (!record.lease || record.lease.leaseId !== input.leaseId || record.lease.expiresAt <= nowMs) {
+        throw new WorkspaceError(
+          'workspace_lease_lost',
+          `lease ${input.leaseId} on workspace ${input.workspaceId} is missing or expired`,
+        );
+      }
+      const previousSnapshotId = record.latestSnapshot?.patchRef.id;
+      record.latestSnapshot = copySnapshot(input.snapshot);
+      if (input.repo !== undefined) record.repo = input.repo;
+      if (input.baseBranch !== undefined) record.baseBranch = input.baseBranch;
+      record.lastActivityAt = nowMs;
+      record.updatedAt = nowMs;
+      return {
+        workspace: copyWorkspace(record),
+        ...(previousSnapshotId && previousSnapshotId !== input.snapshot.patchRef.id
+          ? { previousSnapshotId }
+          : {}),
+      };
+    });
+  }
+
+  async releaseLease(input: ReleaseWorkspaceLeaseStoreInput): Promise<WorkspaceRecord> {
+    if (!isWorkspaceId(input.workspaceId)) {
+      throw new WorkspaceError('workspace_not_found', `workspace ${input.workspaceId} not found`);
+    }
+    return this.lock(input.workspaceId, async () => {
+      const nowMs = this.now();
+      const record = this.requireOwned(input.workspaceId, input.owner, nowMs, DEFAULT_TOMBSTONE_TTL_MS);
+      if (!record.lease) return copyWorkspace(record);
+      if (record.lease.leaseId !== input.leaseId && record.lease.expiresAt > nowMs) {
+        throw new WorkspaceError(
+          'workspace_lease_lost',
+          `lease ${input.leaseId} does not match current lease on workspace ${input.workspaceId}`,
+        );
+      }
+      record.lease = null;
+      record.lastActivityAt = nowMs;
+      record.updatedAt = nowMs;
+      if (record.status === 'active') {
+        record.idleExpiresAt = Math.min(nowMs + input.idleTtlMs, record.hardExpiresAt);
+      }
+      return copyWorkspace(record);
+    });
+  }
+
+  async destroy(
+    input: DestroyWorkspaceStoreInput,
+  ): Promise<{ workspace: WorkspaceRecord; removedSnapshotId?: string }> {
+    if (!isWorkspaceId(input.workspaceId)) {
+      throw new WorkspaceError('workspace_not_found', `workspace ${input.workspaceId} not found`);
+    }
+    return this.lock(input.workspaceId, async () => {
+      const nowMs = this.now();
+      const record = this.requireOwned(input.workspaceId, input.owner, nowMs, input.tombstoneTtlMs);
+      if (record.status === 'destroyed') {
+        return { workspace: copyWorkspace(record) };
+      }
+      if (record.status === 'active' && record.lease && record.lease.expiresAt > nowMs && !input.force) {
+        throw new WorkspaceError(
+          'workspace_busy',
+          `workspace ${input.workspaceId} is currently in use and cannot be destroyed`,
+        );
+      }
+      const removedSnapshotId = record.latestSnapshot?.patchRef.id;
+      record.status = 'destroyed';
+      record.lease = null;
+      record.latestSnapshot = null;
+      record.updatedAt = nowMs;
+      record.tombstoneUntil = nowMs + input.tombstoneTtlMs;
+      return {
+        workspace: copyWorkspace(record),
+        ...(removedSnapshotId ? { removedSnapshotId } : {}),
+      };
+    });
+  }
+
+  async sweepWorkspaces(tombstoneTtlMs: number, nowMs = this.now()): Promise<WorkspaceSweepResult> {
+    let expired = 0;
+    let purgedTombstones = 0;
+    const expiredSnapshotIds: string[] = [];
+    for (const [id, record] of this.workspaces) {
+      if (record.status === 'active' && isWorkspaceExpiredAt(record, nowMs)) {
+        if (record.latestSnapshot) expiredSnapshotIds.push(record.latestSnapshot.patchRef.id);
+        record.status = 'expired';
+        record.lease = null;
+        record.latestSnapshot = null;
+        record.updatedAt = nowMs;
+        record.tombstoneUntil = nowMs + tombstoneTtlMs;
+        expired += 1;
+      } else if (
+        record.status !== 'active' &&
+        record.tombstoneUntil !== undefined &&
+        record.tombstoneUntil <= nowMs
+      ) {
+        this.workspaces.delete(id);
+        purgedTombstones += 1;
+      }
+    }
+    return { expired, purgedTombstones, expiredSnapshotIds };
+  }
+
+  async sweepExpired(nowMs = this.now()): Promise<number> {
+    const res = await this.sweepWorkspaces(DEFAULT_TOMBSTONE_TTL_MS, nowMs);
+    return res.expired + res.purgedTombstones;
+  }
+
+  /**
+   * Transitions an expired active workspace to a tombstone, or returns `true`
+   * when an existing tombstone has passed `tombstoneUntil` and should be deleted.
+   */
+  private applyExpiryTransition(record: WorkspaceRecord, nowMs: number, tombstoneTtlMs: number): boolean {
+    if (record.status === 'active' && isWorkspaceExpiredAt(record, nowMs)) {
+      record.status = 'expired';
+      record.lease = null;
+      record.latestSnapshot = null;
+      record.updatedAt = nowMs;
+      record.tombstoneUntil = nowMs + tombstoneTtlMs;
+      return false;
+    }
+    if (record.status !== 'active' && record.tombstoneUntil !== undefined && record.tombstoneUntil <= nowMs) {
+      return true;
+    }
+    return false;
+  }
+
+  private requireOwned(
+    workspaceId: string,
+    owner: string,
+    nowMs: number,
+    tombstoneTtlMs: number,
+  ): WorkspaceRecord {
+    const record = this.workspaces.get(workspaceId);
+    if (!record || record.owner !== owner) {
+      throw new WorkspaceError('workspace_not_found', `workspace ${workspaceId} not found`);
+    }
+    if (this.applyExpiryTransition(record, nowMs, tombstoneTtlMs)) {
+      this.workspaces.delete(workspaceId);
+      throw new WorkspaceError('workspace_not_found', `workspace ${workspaceId} not found`);
+    }
+    return record;
+  }
+
+  private requireActive(
+    workspaceId: string,
+    owner: string,
+    nowMs: number,
+    tombstoneTtlMs: number,
+  ): WorkspaceRecord {
+    const record = this.requireOwned(workspaceId, owner, nowMs, tombstoneTtlMs);
+    if (record.status === 'expired') {
+      throw new WorkspaceError('workspace_expired', `workspace ${workspaceId} has expired`);
+    }
+    if (record.status === 'destroyed') {
+      throw new WorkspaceError('workspace_destroyed', `workspace ${workspaceId} has been destroyed`);
+    }
+    return record;
+  }
+
+  private lock<T>(workspaceId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.chains.get(workspaceId) ?? Promise.resolve();
+    const run = prev.then(fn, fn);
+    const tail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.chains.set(workspaceId, tail);
+    void tail.then(() => {
+      if (this.chains.get(workspaceId) === tail) this.chains.delete(workspaceId);
+    });
+    return run;
+  }
+}
+
 export function createMemoryOrchestratorStores(
   options: { now?: () => number; patchStore?: PatchStoreOptions } = {},
 ): OrchestratorStores {
   const now = options.now ?? Date.now;
   const runKeys = new MemoryRunKeyStore(now);
-  const patches = new PatchStore(options.patchStore);
+  const patches = new PatchStore({ now, ...options.patchStore });
   const jtis = new MemoryJtiStore(now);
   const mcpRuns = new MemoryMcpRunStore(now);
   const mcpCalls = new MemoryMcpCallLogStore(now);
   const runs = new MemoryRunStore(now);
   const repoGrants = new MemoryRepoGrantStore(now);
   const bundleDownloads = new MemoryBundleDownloadStore(now);
+  const workspaces = new MemoryWorkspaceStore(now);
   runs.onExtended((runId, expiresAt) => {
     repoGrants.alignExpiry(runId, expiresAt);
     bundleDownloads.alignExpiry(runId, expiresAt);
@@ -513,7 +933,10 @@ export function createMemoryOrchestratorStores(
     runs,
     repoGrants,
     bundleDownloads,
+    workspaces,
     async sweepExpired(nowMs = now()) {
+      const wsSweep = await workspaces.sweepWorkspaces(DEFAULT_TOMBSTONE_TTL_MS, nowMs);
+      await Promise.all(wsSweep.expiredSnapshotIds.map(id => patches.remove(id).catch(() => {})));
       const [rk, p, j, mcp, calls, runRows, grants, downloads] = await Promise.all([
         runKeys.sweepExpired(nowMs),
         patches.sweep(undefined, nowMs).then(r => r.length),
@@ -533,6 +956,7 @@ export function createMemoryOrchestratorStores(
         runs: runRows,
         repoGrants: grants,
         bundleDownloads: downloads,
+        workspaces: wsSweep.expired + wsSweep.purgedTombstones,
       };
     },
     async close() {},

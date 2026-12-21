@@ -2,15 +2,30 @@ import { randomBytes } from 'node:crypto';
 import { Pool, type PoolClient } from 'pg';
 import type { PatchRef } from '../../config';
 import {
+  DEFAULT_WORKSPACE_TOMBSTONE_DAYS,
+  WorkspaceError,
+  isWorkspaceId,
+  type WorkspaceLease,
+  type WorkspaceRecord,
+  type WorkspaceSnapshotMeta,
+  type WorkspaceStatus,
+} from '../../workspaceTypes';
+import {
   checkPatchRef,
   configuredMaxPatchBytes,
   isPatchId,
   newPatchRef,
   verifyPatchBytes,
+  type PatchReadOptions,
+  type PatchSaveOptions,
 } from '../patchStore';
 import type {
   BundleDownloadRecord,
   BundleDownloadStore,
+  ClaimWorkspaceLeaseStoreInput,
+  CreateWorkspaceStoreInput,
+  DestroyWorkspaceStoreInput,
+  HeartbeatWorkspaceLeaseStoreInput,
   JtiStore,
   McpCallDraft,
   McpCallLogRecord,
@@ -22,6 +37,7 @@ import type {
   McpRunStore,
   OrchestratorStores,
   PatchStoreBackend,
+  ReleaseWorkspaceLeaseStoreInput,
   RepoGrantDraft,
   RepoGrantRecord,
   RepoGrantRequester,
@@ -33,12 +49,17 @@ import type {
   RunRegister,
   RunStore,
   RunWaitState,
+  SaveWorkspaceSnapshotStoreInput,
+  VerifyWorkspaceLeaseStoreInput,
+  WorkspaceStore,
+  WorkspaceSweepResult,
 } from './types';
 import { limitRejection } from '../mcp/limits';
 import { MCP_CALL_RETENTION_MS } from './types';
 
 const DEFAULT_PATCH_TTL_MS = 24 * 3600_000;
 const DEFAULT_SWEEP_INTERVAL_MS = 15 * 60_000;
+const DEFAULT_TOMBSTONE_TTL_MS = DEFAULT_WORKSPACE_TOMBSTONE_DAYS * 24 * 3600_000;
 
 export type PostgresStoreOptions = {
   databaseUrl: string;
@@ -173,6 +194,28 @@ async function initSchema(pool: Pool): Promise<void> {
           ON orchestrator_bundle_downloads (run_id);
         CREATE INDEX IF NOT EXISTS idx_orchestrator_bundle_downloads_expires_at
           ON orchestrator_bundle_downloads (expires_at);
+
+        CREATE TABLE IF NOT EXISTS orchestrator_workspaces (
+          id TEXT PRIMARY KEY,
+          owner TEXT NOT NULL,
+          status TEXT NOT NULL,
+          repo TEXT,
+          base_branch TEXT,
+          created_at TIMESTAMPTZ NOT NULL,
+          updated_at TIMESTAMPTZ NOT NULL,
+          last_activity_at TIMESTAMPTZ NOT NULL,
+          idle_expires_at TIMESTAMPTZ NOT NULL,
+          hard_expires_at TIMESTAMPTZ NOT NULL,
+          tombstone_until TIMESTAMPTZ,
+          lease JSONB,
+          latest_snapshot JSONB
+        );
+        CREATE INDEX IF NOT EXISTS idx_orchestrator_workspaces_owner
+          ON orchestrator_workspaces (owner);
+        CREATE INDEX IF NOT EXISTS idx_orchestrator_workspaces_status_expiry
+          ON orchestrator_workspaces (status, idle_expires_at, hard_expires_at);
+        CREATE INDEX IF NOT EXISTS idx_orchestrator_workspaces_tombstone
+          ON orchestrator_workspaces (tombstone_until);
       `);
     } finally {
       await client.query('SELECT pg_advisory_unlock($1)', [SCHEMA_INIT_LOCK_ID]).catch(() => {});
@@ -258,9 +301,9 @@ export class PostgresPatchStore extends ExpiringTableStore implements PatchStore
     this.patchTtlMs = options.patchTtlMs ?? DEFAULT_PATCH_TTL_MS;
   }
 
-  async save(data: Buffer): Promise<PatchRef> {
-    const ref = newPatchRef(data, this.maxBytes);
-    const expiresAt = new Date(this.now() + this.patchTtlMs);
+  async save(data: Buffer, options?: PatchSaveOptions): Promise<PatchRef> {
+    const ref = newPatchRef(data, options?.maxBytes ?? this.maxBytes, options);
+    const expiresAt = new Date(this.now() + (options?.ttlMs ?? this.patchTtlMs));
     await this.pool.query(
       `INSERT INTO orchestrator_patches (id, data, bytes, sha256, expires_at)
        VALUES ($1, $2, $3, $4, $5)`,
@@ -269,8 +312,8 @@ export class PostgresPatchStore extends ExpiringTableStore implements PatchStore
     return ref;
   }
 
-  async readVerified(ref: PatchRef): Promise<Buffer> {
-    checkPatchRef(ref, this.maxBytes);
+  async readVerified(ref: PatchRef, options?: PatchReadOptions): Promise<Buffer> {
+    checkPatchRef(ref, options?.maxBytes ?? this.maxBytes);
     const res = await this.pool.query(
       `SELECT data FROM orchestrator_patches WHERE id = $1 AND expires_at > $2`,
       [ref.id, new Date(this.now())],
@@ -804,6 +847,529 @@ export class PostgresMcpCallLogStore implements McpCallLogStore {
   }
 }
 
+type WorkspaceRow = {
+  id: string;
+  owner: string;
+  status: string;
+  repo: string | null;
+  base_branch: string | null;
+  created_at: Date;
+  updated_at: Date;
+  last_activity_at: Date;
+  idle_expires_at: Date;
+  hard_expires_at: Date;
+  tombstone_until: Date | null;
+  lease: WorkspaceLease | null;
+  latest_snapshot: WorkspaceSnapshotMeta | null;
+};
+
+function workspaceFromRow(row: WorkspaceRow): WorkspaceRecord {
+  return {
+    id: row.id,
+    owner: row.owner,
+    status: row.status as WorkspaceStatus,
+    ...(row.repo ? { repo: row.repo } : {}),
+    ...(row.base_branch ? { baseBranch: row.base_branch } : {}),
+    createdAt: row.created_at.getTime(),
+    updatedAt: row.updated_at.getTime(),
+    lastActivityAt: row.last_activity_at.getTime(),
+    idleExpiresAt: row.idle_expires_at.getTime(),
+    hardExpiresAt: row.hard_expires_at.getTime(),
+    ...(row.tombstone_until ? { tombstoneUntil: row.tombstone_until.getTime() } : {}),
+    lease: row.lease ? { ...row.lease } : null,
+    latestSnapshot: row.latest_snapshot
+      ? { ...row.latest_snapshot, patchRef: { ...row.latest_snapshot.patchRef } }
+      : null,
+  };
+}
+
+function isPgWorkspaceExpiredAt(record: WorkspaceRecord, nowMs: number): boolean {
+  if (record.status !== 'active') return false;
+  if (nowMs >= record.hardExpiresAt) return true;
+  const hasLiveLease = record.lease !== null && record.lease.expiresAt > nowMs;
+  return !hasLiveLease && nowMs >= record.idleExpiresAt;
+}
+
+export class PostgresWorkspaceStore implements WorkspaceStore {
+  constructor(
+    private readonly pool: Pool,
+    private readonly now: () => number = Date.now,
+  ) {}
+
+  async create(input: CreateWorkspaceStoreInput): Promise<{ workspace: WorkspaceRecord; lease?: WorkspaceLease }> {
+    const owner = input.owner.trim();
+    if (!owner) throw new WorkspaceError('workspace_not_found', 'workspace owner is required');
+    const nowMs = this.now();
+    const id = `ws-${randomBytes(16).toString('hex')}`;
+    const hardExpiresAt = nowMs + input.maxLifetimeMs;
+    const idleExpiresAt = Math.min(nowMs + input.idleTtlMs, hardExpiresAt);
+    const lease: WorkspaceLease | null = input.initialLease
+      ? {
+          leaseId: `lease-${randomBytes(16).toString('hex')}`,
+          holder: input.initialLease.holder,
+          expiresAt: Math.min(nowMs + input.initialLease.leaseTtlMs, hardExpiresAt),
+          heartbeatAt: nowMs,
+          ...(input.initialLease.sandboxQueue ? { sandboxQueue: input.initialLease.sandboxQueue } : {}),
+          ...(input.initialLease.worktreePath ? { worktreePath: input.initialLease.worktreePath } : {}),
+        }
+      : null;
+
+    const res = await this.pool.query<WorkspaceRow>(
+      `INSERT INTO orchestrator_workspaces (
+         id, owner, status, repo, base_branch,
+         created_at, updated_at, last_activity_at,
+         idle_expires_at, hard_expires_at, tombstone_until,
+         lease, latest_snapshot
+       )
+       VALUES ($1, $2, 'active', $3, $4, $5, $5, $5, $6, $7, NULL, $8::jsonb, NULL)
+       RETURNING *`,
+      [
+        id,
+        owner,
+        input.repo ?? null,
+        input.baseBranch ?? null,
+        new Date(nowMs),
+        new Date(idleExpiresAt),
+        new Date(hardExpiresAt),
+        lease ? JSON.stringify(lease) : null,
+      ],
+    );
+    const workspace = workspaceFromRow(res.rows[0]);
+    return { workspace, ...(lease ? { lease: { ...lease } } : {}) };
+  }
+
+  async inspect(
+    workspaceId: string,
+    owner: string,
+    tombstoneTtlMs = DEFAULT_TOMBSTONE_TTL_MS,
+  ): Promise<WorkspaceRecord> {
+    if (!isWorkspaceId(workspaceId)) {
+      throw new WorkspaceError('workspace_not_found', `workspace ${workspaceId} not found`);
+    }
+    return this.withRowLock(workspaceId, owner, tombstoneTtlMs, async (_client, record) => ({
+      value: record,
+    }));
+  }
+
+  async listByOwner(
+    owner: string,
+    options: { includeTombstones?: boolean; tombstoneTtlMs?: number } = {},
+  ): Promise<WorkspaceRecord[]> {
+    const nowMs = this.now();
+    const tombstoneTtlMs = options.tombstoneTtlMs ?? DEFAULT_TOMBSTONE_TTL_MS;
+    await this.sweepWorkspaces(tombstoneTtlMs, nowMs);
+    const res = await this.pool.query<WorkspaceRow>(
+      options.includeTombstones
+        ? `SELECT * FROM orchestrator_workspaces
+           WHERE owner = $1
+             AND (status = 'active' OR tombstone_until IS NULL OR tombstone_until > $2)
+           ORDER BY last_activity_at DESC`
+        : `SELECT * FROM orchestrator_workspaces
+           WHERE owner = $1 AND status = 'active'
+           ORDER BY last_activity_at DESC`,
+      options.includeTombstones ? [owner, new Date(nowMs)] : [owner],
+    );
+    return res.rows.map(workspaceFromRow);
+  }
+
+  async claimLease(
+    input: ClaimWorkspaceLeaseStoreInput,
+  ): Promise<{ workspace: WorkspaceRecord; lease: WorkspaceLease }> {
+    if (!isWorkspaceId(input.workspaceId)) {
+      throw new WorkspaceError('workspace_not_found', `workspace ${input.workspaceId} not found`);
+    }
+    return this.withRowLock(input.workspaceId, input.owner, input.tombstoneTtlMs, async (client, record, nowMs) => {
+      if (record.status === 'expired') {
+        return { error: new WorkspaceError('workspace_expired', `workspace ${input.workspaceId} has expired`) };
+      }
+      if (record.status === 'destroyed') {
+        return { error: new WorkspaceError('workspace_destroyed', `workspace ${input.workspaceId} has been destroyed`) };
+      }
+      const current = record.lease;
+      let nextLease: WorkspaceLease;
+      if (current && current.expiresAt > nowMs) {
+        if (current.holder !== input.holder) {
+          return {
+            error: new WorkspaceError(
+              'workspace_busy',
+              `workspace ${input.workspaceId} is currently leased by another execution`,
+            ),
+          };
+        }
+        nextLease = {
+          ...current,
+          expiresAt: Math.min(nowMs + input.leaseTtlMs, record.hardExpiresAt),
+          heartbeatAt: nowMs,
+          ...(input.sandboxQueue ? { sandboxQueue: input.sandboxQueue } : {}),
+          ...(input.worktreePath ? { worktreePath: input.worktreePath } : {}),
+        };
+      } else {
+        nextLease = {
+          leaseId: `lease-${randomBytes(16).toString('hex')}`,
+          holder: input.holder,
+          expiresAt: Math.min(nowMs + input.leaseTtlMs, record.hardExpiresAt),
+          heartbeatAt: nowMs,
+          ...(input.sandboxQueue ? { sandboxQueue: input.sandboxQueue } : {}),
+          ...(input.worktreePath ? { worktreePath: input.worktreePath } : {}),
+        };
+      }
+      const nextIdle = Math.min(nowMs + input.idleTtlMs, record.hardExpiresAt);
+      const updated = await client.query<WorkspaceRow>(
+        `UPDATE orchestrator_workspaces
+         SET lease = $2::jsonb,
+             last_activity_at = $3,
+             updated_at = $3,
+             idle_expires_at = $4
+         WHERE id = $1
+         RETURNING *`,
+        [input.workspaceId, JSON.stringify(nextLease), new Date(nowMs), new Date(nextIdle)],
+      );
+      return { value: { workspace: workspaceFromRow(updated.rows[0]), lease: { ...nextLease } } };
+    });
+  }
+
+  async verifyLease(
+    input: VerifyWorkspaceLeaseStoreInput,
+  ): Promise<{ workspace: WorkspaceRecord; lease: WorkspaceLease }> {
+    if (!isWorkspaceId(input.workspaceId)) {
+      throw new WorkspaceError('workspace_not_found', `workspace ${input.workspaceId} not found`);
+    }
+    return this.withRowLock(input.workspaceId, input.owner, input.tombstoneTtlMs, async (_client, record, nowMs) => {
+      if (record.status === 'expired') {
+        return { error: new WorkspaceError('workspace_expired', `workspace ${input.workspaceId} has expired`) };
+      }
+      if (record.status === 'destroyed') {
+        return { error: new WorkspaceError('workspace_destroyed', `workspace ${input.workspaceId} has been destroyed`) };
+      }
+      if (!record.lease || record.lease.leaseId !== input.leaseId || record.lease.expiresAt <= nowMs) {
+        return {
+          error: new WorkspaceError(
+            'workspace_lease_lost',
+            `lease ${input.leaseId} on workspace ${input.workspaceId} is missing or expired`,
+          ),
+        };
+      }
+      if (
+        input.expectedWorktreePath !== undefined &&
+        record.lease.worktreePath !== input.expectedWorktreePath
+      ) {
+        return {
+          error: new WorkspaceError(
+            'workspace_lease_lost',
+            `worktree path does not match active lease binding on workspace ${input.workspaceId}`,
+          ),
+        };
+      }
+      if (
+        input.expectedSandboxQueue !== undefined &&
+        record.lease.sandboxQueue !== input.expectedSandboxQueue
+      ) {
+        return {
+          error: new WorkspaceError(
+            'workspace_lease_lost',
+            `sandbox queue does not match active lease binding on workspace ${input.workspaceId}`,
+          ),
+        };
+      }
+      return { value: { workspace: record, lease: { ...record.lease } } };
+    });
+  }
+
+  async heartbeatLease(input: HeartbeatWorkspaceLeaseStoreInput): Promise<WorkspaceLease> {
+    if (!isWorkspaceId(input.workspaceId)) {
+      throw new WorkspaceError('workspace_not_found', `workspace ${input.workspaceId} not found`);
+    }
+    return this.withRowLock(input.workspaceId, input.owner, input.tombstoneTtlMs, async (client, record, nowMs) => {
+      if (record.status === 'expired') {
+        return { error: new WorkspaceError('workspace_expired', `workspace ${input.workspaceId} has expired`) };
+      }
+      if (record.status === 'destroyed') {
+        return { error: new WorkspaceError('workspace_destroyed', `workspace ${input.workspaceId} has been destroyed`) };
+      }
+      if (!record.lease || record.lease.leaseId !== input.leaseId || record.lease.expiresAt <= nowMs) {
+        return {
+          error: new WorkspaceError(
+            'workspace_lease_lost',
+            `lease ${input.leaseId} on workspace ${input.workspaceId} is missing or expired`,
+          ),
+        };
+      }
+      const next: WorkspaceLease = {
+        ...record.lease,
+        expiresAt: Math.min(nowMs + input.leaseTtlMs, record.hardExpiresAt),
+        heartbeatAt: nowMs,
+        ...(input.sandboxQueue !== undefined ? { sandboxQueue: input.sandboxQueue } : {}),
+        ...(input.worktreePath !== undefined ? { worktreePath: input.worktreePath } : {}),
+      };
+      const nextIdle = Math.min(nowMs + input.idleTtlMs, record.hardExpiresAt);
+      await client.query(
+        `UPDATE orchestrator_workspaces
+         SET lease = $2::jsonb,
+             last_activity_at = $3,
+             updated_at = $3,
+             idle_expires_at = $4
+         WHERE id = $1`,
+        [input.workspaceId, JSON.stringify(next), new Date(nowMs), new Date(nextIdle)],
+      );
+      return { value: { ...next } };
+    });
+  }
+
+  async saveSnapshot(
+    input: SaveWorkspaceSnapshotStoreInput,
+  ): Promise<{ workspace: WorkspaceRecord; previousSnapshotId?: string }> {
+    if (!isWorkspaceId(input.workspaceId)) {
+      throw new WorkspaceError('workspace_not_found', `workspace ${input.workspaceId} not found`);
+    }
+    return this.withRowLock(
+      input.workspaceId,
+      input.owner,
+      DEFAULT_TOMBSTONE_TTL_MS,
+      async (client, record, nowMs) => {
+        if (record.status === 'expired') {
+          return { error: new WorkspaceError('workspace_expired', `workspace ${input.workspaceId} has expired`) };
+        }
+        if (record.status === 'destroyed') {
+          return { error: new WorkspaceError('workspace_destroyed', `workspace ${input.workspaceId} has been destroyed`) };
+        }
+        if (!record.lease || record.lease.leaseId !== input.leaseId || record.lease.expiresAt <= nowMs) {
+          return {
+            error: new WorkspaceError(
+              'workspace_lease_lost',
+              `lease ${input.leaseId} on workspace ${input.workspaceId} is missing or expired`,
+            ),
+          };
+        }
+        const previousSnapshotId = record.latestSnapshot?.patchRef.id;
+        const nextRepo = input.repo !== undefined ? input.repo : (record.repo ?? null);
+        const nextBranch = input.baseBranch !== undefined ? input.baseBranch : (record.baseBranch ?? null);
+        const updated = await client.query<WorkspaceRow>(
+          `UPDATE orchestrator_workspaces
+           SET latest_snapshot = $2::jsonb,
+               repo = $3,
+               base_branch = $4,
+               last_activity_at = $5,
+               updated_at = $5
+           WHERE id = $1
+           RETURNING *`,
+          [input.workspaceId, JSON.stringify(input.snapshot), nextRepo, nextBranch, new Date(nowMs)],
+        );
+        return {
+          value: {
+            workspace: workspaceFromRow(updated.rows[0]),
+            ...(previousSnapshotId && previousSnapshotId !== input.snapshot.patchRef.id
+              ? { previousSnapshotId }
+              : {}),
+          },
+        };
+      },
+    );
+  }
+
+  async releaseLease(input: ReleaseWorkspaceLeaseStoreInput): Promise<WorkspaceRecord> {
+    if (!isWorkspaceId(input.workspaceId)) {
+      throw new WorkspaceError('workspace_not_found', `workspace ${input.workspaceId} not found`);
+    }
+    return this.withRowLock(
+      input.workspaceId,
+      input.owner,
+      DEFAULT_TOMBSTONE_TTL_MS,
+      async (client, record, nowMs) => {
+        if (!record.lease) return { value: record };
+        if (record.lease.leaseId !== input.leaseId && record.lease.expiresAt > nowMs) {
+          return {
+            error: new WorkspaceError(
+              'workspace_lease_lost',
+              `lease ${input.leaseId} does not match current lease on workspace ${input.workspaceId}`,
+            ),
+          };
+        }
+        const nextIdle =
+          record.status === 'active' ? Math.min(nowMs + input.idleTtlMs, record.hardExpiresAt) : record.idleExpiresAt;
+        const updated = await client.query<WorkspaceRow>(
+          `UPDATE orchestrator_workspaces
+           SET lease = NULL,
+               last_activity_at = $2,
+               updated_at = $2,
+               idle_expires_at = $3
+           WHERE id = $1
+           RETURNING *`,
+          [input.workspaceId, new Date(nowMs), new Date(nextIdle)],
+        );
+        return { value: workspaceFromRow(updated.rows[0]) };
+      },
+    );
+  }
+
+  async destroy(
+    input: DestroyWorkspaceStoreInput,
+  ): Promise<{ workspace: WorkspaceRecord; removedSnapshotId?: string }> {
+    if (!isWorkspaceId(input.workspaceId)) {
+      throw new WorkspaceError('workspace_not_found', `workspace ${input.workspaceId} not found`);
+    }
+    return this.withRowLock(input.workspaceId, input.owner, input.tombstoneTtlMs, async (client, record, nowMs) => {
+      if (record.status === 'destroyed') {
+        return { value: { workspace: record } };
+      }
+      if (record.status === 'active' && record.lease && record.lease.expiresAt > nowMs && !input.force) {
+        return {
+          error: new WorkspaceError(
+            'workspace_busy',
+            `workspace ${input.workspaceId} is currently in use and cannot be destroyed`,
+          ),
+        };
+      }
+      const removedSnapshotId = record.latestSnapshot?.patchRef.id;
+      const tombstoneUntil = new Date(nowMs + input.tombstoneTtlMs);
+      const updated = await client.query<WorkspaceRow>(
+        `UPDATE orchestrator_workspaces
+         SET status = 'destroyed',
+             lease = NULL,
+             latest_snapshot = NULL,
+             updated_at = $2,
+             tombstone_until = $3
+         WHERE id = $1
+         RETURNING *`,
+        [input.workspaceId, new Date(nowMs), tombstoneUntil],
+      );
+      return {
+        value: {
+          workspace: workspaceFromRow(updated.rows[0]),
+          ...(removedSnapshotId ? { removedSnapshotId } : {}),
+        },
+      };
+    });
+  }
+
+  async sweepWorkspaces(tombstoneTtlMs: number, nowMs = this.now()): Promise<WorkspaceSweepResult> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const nowDate = new Date(nowMs);
+      const tombstoneUntil = new Date(nowMs + tombstoneTtlMs);
+
+      // Select active workspaces that are past hardExpiresAt or past idleExpiresAt without a live lease.
+      const candidates = await client.query<WorkspaceRow>(
+        `SELECT * FROM orchestrator_workspaces
+         WHERE status = 'active'
+           AND (hard_expires_at <= $1 OR idle_expires_at <= $1)
+         FOR UPDATE`,
+        [nowDate],
+      );
+      const expiredIds: string[] = [];
+      const expiredSnapshotIds: string[] = [];
+      for (const row of candidates.rows) {
+        const record = workspaceFromRow(row);
+        if (!isPgWorkspaceExpiredAt(record, nowMs)) continue;
+        expiredIds.push(record.id);
+        if (record.latestSnapshot) expiredSnapshotIds.push(record.latestSnapshot.patchRef.id);
+      }
+      if (expiredIds.length > 0) {
+        await client.query(
+          `UPDATE orchestrator_workspaces
+           SET status = 'expired',
+               lease = NULL,
+               latest_snapshot = NULL,
+               updated_at = $2,
+               tombstone_until = $3
+           WHERE id = ANY($1::text[])`,
+          [expiredIds, nowDate, tombstoneUntil],
+        );
+      }
+
+      const purged = await client.query(
+        `DELETE FROM orchestrator_workspaces
+         WHERE status IN ('expired', 'destroyed')
+           AND tombstone_until IS NOT NULL
+           AND tombstone_until <= $1`,
+        [nowDate],
+      );
+      await client.query('COMMIT');
+      return {
+        expired: expiredIds.length,
+        purgedTombstones: purged.rowCount ?? 0,
+        expiredSnapshotIds,
+      };
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async sweepExpired(nowMs = this.now()): Promise<number> {
+    const res = await this.sweepWorkspaces(DEFAULT_TOMBSTONE_TTL_MS, nowMs);
+    return res.expired + res.purgedTombstones;
+  }
+
+  /**
+   * Serializes access to one workspace row with `SELECT ... FOR UPDATE`, applies
+   * any lazy expiry or tombstone purge transition, and commits transitions even
+   * when returning a domain `WorkspaceError` (such as `workspace_expired`).
+   */
+  private async withRowLock<T>(
+    workspaceId: string,
+    owner: string,
+    tombstoneTtlMs: number,
+    fn: (
+      client: PoolClient,
+      record: WorkspaceRecord,
+      nowMs: number,
+    ) => Promise<{ value: T; error?: never } | { value?: never; error: WorkspaceError }>,
+  ): Promise<T> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const nowMs = this.now();
+      const res = await client.query<WorkspaceRow>(
+        `SELECT * FROM orchestrator_workspaces WHERE id = $1 FOR UPDATE`,
+        [workspaceId],
+      );
+      const row = res.rows[0];
+      if (!row || row.owner !== owner) {
+        await client.query('COMMIT');
+        throw new WorkspaceError('workspace_not_found', `workspace ${workspaceId} not found`);
+      }
+      let record = workspaceFromRow(row);
+      if (record.status === 'active' && isPgWorkspaceExpiredAt(record, nowMs)) {
+        const updated = await client.query<WorkspaceRow>(
+          `UPDATE orchestrator_workspaces
+           SET status = 'expired',
+               lease = NULL,
+               latest_snapshot = NULL,
+               updated_at = $2,
+               tombstone_until = $3
+           WHERE id = $1
+           RETURNING *`,
+          [workspaceId, new Date(nowMs), new Date(nowMs + tombstoneTtlMs)],
+        );
+        record = workspaceFromRow(updated.rows[0]);
+      } else if (
+        record.status !== 'active' &&
+        record.tombstoneUntil !== undefined &&
+        record.tombstoneUntil <= nowMs
+      ) {
+        await client.query(`DELETE FROM orchestrator_workspaces WHERE id = $1`, [workspaceId]);
+        await client.query('COMMIT');
+        throw new WorkspaceError('workspace_not_found', `workspace ${workspaceId} not found`);
+      }
+
+      const outcome = await fn(client, record, nowMs);
+      await client.query('COMMIT');
+      if (outcome.error) throw outcome.error;
+      return outcome.value as T;
+    } catch (error) {
+      if (!(error instanceof WorkspaceError)) {
+        await client.query('ROLLBACK').catch(() => {});
+      }
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+}
+
 export async function createPostgresOrchestratorStores(
   options: PostgresStoreOptions,
 ): Promise<OrchestratorStores> {
@@ -827,8 +1393,11 @@ export async function createPostgresOrchestratorStores(
   const runs = new PostgresRunStore(pool, now);
   const repoGrants = new PostgresRepoGrantStore(pool, now);
   const bundleDownloads = new PostgresBundleDownloadStore(pool, now);
+  const workspaces = new PostgresWorkspaceStore(pool, now);
 
   const sweepExpired = async (nowMs = now()) => {
+    const wsSweep = await workspaces.sweepWorkspaces(DEFAULT_TOMBSTONE_TTL_MS, nowMs);
+    await Promise.all(wsSweep.expiredSnapshotIds.map(id => patches.remove(id).catch(() => {})));
     const [rk, p, j, mcp, calls, runRows, grants, downloads] = await Promise.all([
       runKeys.sweepExpired(nowMs),
       patches.sweepExpired(nowMs),
@@ -848,6 +1417,7 @@ export async function createPostgresOrchestratorStores(
       runs: runRows,
       repoGrants: grants,
       bundleDownloads: downloads,
+      workspaces: wsSweep.expired + wsSweep.purgedTombstones,
     };
   };
 
@@ -870,6 +1440,7 @@ export async function createPostgresOrchestratorStores(
     runs,
     repoGrants,
     bundleDownloads,
+    workspaces,
     sweepExpired,
     async close() {
       if (timer) clearInterval(timer);

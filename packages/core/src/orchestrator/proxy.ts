@@ -1,5 +1,6 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { DEFAULT_MAX_PATCH_BYTES, type PatchRef } from '../config';
+import { isWorkspaceError, isWorkspaceId } from '../workspaceTypes';
 import { createStaticLlmAuthProvider, type LlmAuthProvider } from './llmAuth';
 import type { McpGateway } from './mcp/gateway';
 import { MemoryRunKeyStore, type RunKeyStore } from './store';
@@ -23,12 +24,34 @@ export type ProxyOptions = {
   fetchImpl?: typeof fetch;
   /** Backing store for run keys and token usage (defaults to in-memory). */
   runKeyStore?: RunKeyStore;
-  /** Serves GET /bundle/<repo>/<encoded-branch> (supports multi-level GitLab groups) to a holder of a live run key. */
-  bundle?: (repo: string, branch: string) => Promise<Buffer>;
+  /** Serves GET /bundle/<repo>/<encoded-branch>[?baseCommit=<sha>] to a holder of a live run key. */
+  bundle?: (repo: string, branch: string, baseCommit?: string) => Promise<Buffer>;
+  /**
+   * Validates an optional `?baseCommit=<sha>` query parameter on `GET /bundle/...`.
+   * Fail-closed: whenever `baseCommit` is supplied, the proxy refuses the request
+   * with 403 unless this callback returns `undefined`.
+   */
+  authorizeBundleBaseCommit?: (
+    runId: string,
+    repo: string,
+    branch: string,
+    baseCommit: string,
+  ) => Promise<string | undefined>;
   /** Accepts POST /patches from a holder of a live run key so patches stay out of workflow history. */
   savePatch?: (data: Buffer) => Promise<PatchRef>;
   /** Maximum accepted bytes on POST /patches (defaults to DEFAULT_MAX_PATCH_BYTES). */
   maxPatchBytes?: number;
+  /**
+   * Serves workspace snapshot upload (`POST /workspaces/:id/snapshots`),
+   * download (`GET /workspaces/:id/snapshots/latest`), and lease heartbeat
+   * (`POST /workspaces/:id/heartbeat`) for holders of a live run key.
+   */
+  workspaceSnapshots?: {
+    save(args: { runId: string; workspaceId: string; leaseId: string; data: Buffer }): Promise<PatchRef>;
+    readLatest(args: { runId: string; workspaceId: string }): Promise<Buffer | undefined>;
+    heartbeat?(args: { runId: string; workspaceId: string; leaseId: string }): Promise<unknown>;
+    maxBytes?: number;
+  };
   /**
    * MCP gateway. Absent means the gateway is disabled: `/mcp` returns 404 and
    * sandboxes are not given an `mcpUrl`. Present when MCP upstreams are
@@ -143,18 +166,29 @@ export class LlmProxy {
       res.writeHead(200, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) });
       return void res.end(body);
     }
-    const bundle = req.method === 'GET' ? /^\/bundle\/(.+)\/([^/]+)$/.exec(req.url ?? '') : null;
+    const [reqPath, reqQuery] = (req.url ?? '').split('?');
+    const bundle = req.method === 'GET' ? /^\/bundle\/(.+)\/([^/]+)$/.exec(reqPath) : null;
     if (bundle && this.options.bundle) {
       const holder = await this.runFromBearer(req);
       if (!holder || holder.revoked || this.now() > holder.expiresAt) return this.deny(res, 401, 'unknown or expired key');
       const repo = bundle[1];
       const branch = decodeURIComponent(bundle[2]);
+      const params = reqQuery ? new URLSearchParams(reqQuery) : undefined;
+      const hasBaseCommit = params?.has('baseCommit') === true;
+      const baseCommit = hasBaseCommit ? params!.get('baseCommit')?.trim() ?? '' : undefined;
       if (this.options.repoAccess) {
         const denial = await this.options.repoAccess.authorizeBundle(holder.runId, repo, branch);
         if (denial) return this.deny(res, 403, denial);
       }
+      if (hasBaseCommit) {
+        if (!baseCommit || !this.options.authorizeBundleBaseCommit) {
+          return this.deny(res, 403, 'baseCommit is not authorized for this run');
+        }
+        const commitDenial = await this.options.authorizeBundleBaseCommit(holder.runId, repo, branch, baseCommit);
+        if (commitDenial) return this.deny(res, 403, commitDenial);
+      }
       try {
-        const data = await this.options.bundle(repo, branch);
+        const data = await this.options.bundle(repo, branch, baseCommit);
         res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': data.length });
         res.end(data);
         if (this.options.repoAccess?.recordDownload) {
@@ -165,6 +199,114 @@ export class LlmProxy {
         return;
       } catch (error) {
         return this.deny(res, 403, (error as Error).message);
+      }
+    }
+    const wsHeartbeat =
+      req.method === 'POST' ? /^\/workspaces\/([^/]+)\/heartbeat$/.exec(reqPath) : null;
+    if (wsHeartbeat && this.options.workspaceSnapshots?.heartbeat) {
+      const holder = await this.runFromBearer(req);
+      if (!holder || holder.revoked || this.now() > holder.expiresAt) return this.deny(res, 401, 'unknown or expired key');
+      const workspaceId = decodeURIComponent(wsHeartbeat[1]);
+      if (!isWorkspaceId(workspaceId)) return this.deny(res, 404, 'workspace not found', 'workspace_not_found');
+      const leaseId = String(req.headers['x-workspace-lease-id'] ?? '').trim();
+      if (!leaseId) return this.deny(res, 400, 'missing x-workspace-lease-id header');
+      try {
+        const lease = await this.options.workspaceSnapshots.heartbeat({
+          runId: holder.runId,
+          workspaceId,
+          leaseId,
+        });
+        res.writeHead(200, { 'content-type': 'application/json' });
+        return void res.end(JSON.stringify(lease));
+      } catch (error) {
+        if (isWorkspaceError(error)) {
+          const status =
+            error.code === 'workspace_not_found'
+              ? 404
+              : error.code === 'workspace_expired' || error.code === 'workspace_destroyed'
+                ? 410
+                : 409;
+          return this.deny(res, status, error.message, error.code);
+        }
+        return this.deny(res, 400, (error as Error).message);
+      }
+    }
+    const wsSnapshotUpload =
+      req.method === 'POST' ? /^\/workspaces\/([^/]+)\/snapshots$/.exec(req.url?.split('?')[0] ?? '') : null;
+    if (wsSnapshotUpload && this.options.workspaceSnapshots) {
+      const holder = await this.runFromBearer(req);
+      if (!holder || holder.revoked || this.now() > holder.expiresAt) return this.deny(res, 401, 'unknown or expired key');
+      const workspaceId = decodeURIComponent(wsSnapshotUpload[1]);
+      if (!isWorkspaceId(workspaceId)) return this.deny(res, 404, 'workspace not found', 'workspace_not_found');
+      const leaseId = String(req.headers['x-workspace-lease-id'] ?? '').trim();
+      if (!leaseId) return this.deny(res, 400, 'missing x-workspace-lease-id header');
+      const limit = this.options.workspaceSnapshots.maxBytes ?? this.options.maxPatchBytes ?? DEFAULT_MAX_PATCH_BYTES;
+      const declared = Number(req.headers['content-length']);
+      if (Number.isFinite(declared) && declared > limit) {
+        return void this.deny(res, 413, `workspace snapshot is larger than ${limit} bytes`, 'snapshot_too_large');
+      }
+      const chunks: Buffer[] = [];
+      let total = 0;
+      for await (const part of req) {
+        const buf = Buffer.isBuffer(part) ? part : Buffer.from(part);
+        total += buf.byteLength;
+        if (total > limit) {
+          return void this.deny(res, 413, `workspace snapshot is larger than ${limit} bytes`, 'snapshot_too_large');
+        }
+        chunks.push(buf);
+      }
+      try {
+        const ref = await this.options.workspaceSnapshots.save({
+          runId: holder.runId,
+          workspaceId,
+          leaseId,
+          data: Buffer.concat(chunks, total),
+        });
+        res.writeHead(201, { 'content-type': 'application/json' });
+        return void res.end(JSON.stringify(ref));
+      } catch (error) {
+        if (isWorkspaceError(error)) {
+          const status =
+            error.code === 'snapshot_too_large'
+              ? 413
+              : error.code === 'workspace_not_found'
+                ? 404
+                : error.code === 'workspace_expired' || error.code === 'workspace_destroyed'
+                  ? 410
+                  : error.code === 'workspace_repo_denied'
+                    ? 403
+                    : 409;
+          return this.deny(res, status, error.message, error.code);
+        }
+        return this.deny(res, 400, (error as Error).message);
+      }
+    }
+    const wsSnapshotDownload =
+      req.method === 'GET' ? /^\/workspaces\/([^/]+)\/snapshots\/latest$/.exec(req.url?.split('?')[0] ?? '') : null;
+    if (wsSnapshotDownload && this.options.workspaceSnapshots) {
+      const holder = await this.runFromBearer(req);
+      if (!holder || holder.revoked || this.now() > holder.expiresAt) return this.deny(res, 401, 'unknown or expired key');
+      const workspaceId = decodeURIComponent(wsSnapshotDownload[1]);
+      if (!isWorkspaceId(workspaceId)) return this.deny(res, 404, 'workspace not found', 'workspace_not_found');
+      try {
+        const data = await this.options.workspaceSnapshots.readLatest({
+          runId: holder.runId,
+          workspaceId,
+        });
+        if (!data) return this.deny(res, 404, 'workspace snapshot not found');
+        res.writeHead(200, { 'content-type': 'application/gzip', 'content-length': data.byteLength });
+        return void res.end(data);
+      } catch (error) {
+        if (isWorkspaceError(error)) {
+          const status =
+            error.code === 'workspace_not_found'
+              ? 404
+              : error.code === 'workspace_expired' || error.code === 'workspace_destroyed'
+                ? 410
+                : 403;
+          return this.deny(res, status, error.message, error.code);
+        }
+        return this.deny(res, 500, (error as Error).message);
       }
     }
     if (req.method === 'POST' && req.url === '/patches' && this.options.savePatch) {

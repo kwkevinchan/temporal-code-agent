@@ -66,6 +66,23 @@ export function parseMaxPatchBytes(raw: string | undefined): number {
   return parsed;
 }
 
+/**
+ * Resolves the gzipped workspace snapshot byte limit. Uses `WORKSPACE_SNAPSHOT_MAX_BYTES`
+ * when set (may be larger or smaller than `MAX_PATCH_BYTES`), otherwise falls back to
+ * `MAX_PATCH_BYTES` (`DEFAULT_MAX_PATCH_BYTES` = 20 MiB).
+ */
+export function parseSnapshotMaxBytes(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.WORKSPACE_SNAPSHOT_MAX_BYTES;
+  if (raw !== undefined && raw.trim() !== '') {
+    const parsed = Number(raw);
+    if (!Number.isInteger(parsed) || parsed <= 0) {
+      throw new Error(`WORKSPACE_SNAPSHOT_MAX_BYTES must be a positive integer, got "${raw}"`);
+    }
+    return parsed;
+  }
+  return parseMaxPatchBytes(env.MAX_PATCH_BYTES);
+}
+
 /** Default seconds before expiry to proactively refresh an LLM OAuth access token. */
 export const DEFAULT_LLM_OAUTH_REFRESH_SKEW_SECONDS = 60;
 
@@ -252,18 +269,45 @@ export const MEMORY_STALE_DAYS = 180;
 export const AGENT_COMMITTER_NAME = 'code-agent';
 export const AGENT_COMMITTER_EMAIL = 'code-agent@users.noreply.github.com';
 
+/**
+ * Optional orchestrator lease heartbeat binding passed to long-running sandbox
+ * activities so the activity heartbeat timer renews the workspace lease while
+ * prepare / agent / verify / snapshot are in flight.
+ */
+export type WorkspaceActivityLease = {
+  heartbeatUrl: string;
+  leaseId: string;
+  runKey: string;
+  intervalMs?: number;
+};
+
 export type PrepareInput = {
   workspaceKey: string;
-  repo: string;
-  baseBranch: string;
+  /** Target repository (`owner/name` or `group/.../name`); optional when `scratch: true`. */
+  repo?: string;
+  /** Base branch to check out; optional when `scratch: true`. */
+  baseBranch?: string;
   taskId: string;
+  /** When true and `repo` is omitted, starts from an empty scratch directory. */
+  scratch?: boolean;
+  /** Optional first-class workspace id associated with this worktree. */
+  workspaceId?: string;
+  /** When set, downloads and restores the latest gzip workspace snapshot after provisioning. */
+  snapshotUrl?: string;
+  /** Optional lease heartbeat config renewed while cloning/restoring. */
+  workspaceLease?: WorkspaceActivityLease;
   /** When set, the sandbox checks out this branch instead of `baseBranch` (revise mode). */
   checkoutBranch?: string;
   /** For a private repo: the orchestrator serves a one-branch bundle here; the run key is the bearer. */
   bundleUrl?: string;
   runKey?: string;
 };
-export type Prepared = { path: string; sha: string };
+export type Prepared = {
+  path: string;
+  sha: string;
+  /** Restored OpenCode session id when a snapshot containing an exported session was applied. */
+  opencodeSessionId?: string;
+};
 
 export type AgentRole = 'researcher' | 'coder';
 
@@ -280,8 +324,41 @@ export type RunAgentInput = {
    * repository access is off.
    */
   mcpUrl?: string;
+  /** OpenCode session id to resume via `-s <sessionId>` (never `--continue`). */
+  sessionId?: string;
+  /** When true, fail with `workspace_lost` if `path` does not exist on the sandbox pod. */
+  expectExistingWorktree?: boolean;
+  /** Optional lease heartbeat config renewed during agent execution. */
+  workspaceLease?: WorkspaceActivityLease;
   maxSeconds: number;
 };
+
+export type SnapshotWorkspaceInput = {
+  workspaceKey: string;
+  workspaceId: string;
+  leaseId: string;
+  path: string;
+  snapshotUploadUrl: string;
+  runKey: string;
+  sessionId?: string;
+  repo?: string;
+  baseBranch?: string;
+  maxBytes?: number;
+  /** Optional lease heartbeat config renewed while packing/uploading snapshot. */
+  workspaceLease?: WorkspaceActivityLease;
+};
+
+export type SnapshotWorkspaceResult = {
+  patchRef: PatchRef;
+  kind: 'scratch' | 'git';
+  repo?: string;
+  baseBranch?: string;
+  baseCommit?: string;
+  opencodeSessionId?: string;
+  compression: 'gzip';
+  createdAt: number;
+};
+
 export const DEFAULT_MAX_VERIFY_ATTEMPTS = 3;
 export const DEFAULT_MAX_REVISIONS = 3;
 
@@ -323,6 +400,8 @@ export type AgentResult = {
    * Optional so existing activity results keep replaying.
    */
   memoryCandidates?: string;
+  /** OpenCode session id observed during this run, for cross-step or snapshot resumption. */
+  sessionId?: string;
 };
 
 export type VerifyInput = {
@@ -332,6 +411,7 @@ export type VerifyInput = {
   cwd?: string;
   maxSeconds?: number;
   maxOutputChars?: number;
+  workspaceLease?: WorkspaceActivityLease;
 };
 
 export type VerifyStepResult = {

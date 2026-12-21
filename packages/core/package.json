@@ -51,6 +51,14 @@
       "types": "./dist/orchestrator/mcp/ticket.d.ts",
       "default": "./dist/orchestrator/mcp/ticket.js"
     },
+    "./workspaceTypes": {
+      "types": "./dist/workspaceTypes.d.ts",
+      "default": "./dist/workspaceTypes.js"
+    },
+    "./workspace": {
+      "types": "./dist/orchestrator/workspace.d.ts",
+      "default": "./dist/orchestrator/workspace.js"
+    },
     "./main": {
       "types": "./dist/main.d.ts",
       "default": "./dist/main.js"
@@ -68,6 +76,8 @@
       "activities": ["dist/orchestrator/activities.d.ts"],
       "tokenExchange": ["dist/orchestrator/mcp/tokenExchange.d.ts"],
       "ticket": ["dist/orchestrator/mcp/ticket.d.ts"],
+      "workspaceTypes": ["dist/workspaceTypes.d.ts"],
+      "workspace": ["dist/orchestrator/workspace.d.ts"],
       "main": ["dist/main.d.ts"]
     }
   },

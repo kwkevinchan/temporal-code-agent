@@ -99,6 +99,7 @@ LLM_BASE_URL=... LLM_API_KEY=... LLM_MODEL=... docker compose -f deploy/docker-c
 - [Repository memory](./docs/repository-memory.md) — Durable `.ai-chat/memory/*.md` conventions and post-push memory commits (`REPO_MEMORY_ENABLED`)
 - [MCP gateway](./docs/mcp-gateway.md) — Gateway schema, upstream access rules, limits, call log, and per-call write-tool approvals
 - [Token exchange](./docs/token-exchange.md) — User ticket token exchange (`TOKEN_EXCHANGE_ENABLED`), re-login wait (`ReauthPending`), and two-stage Backstage token exchange
+- [Workspaces and snapshots](./docs/workspaces.md) — First-class workspaces, scratch mode, leases, gzip snapshots with OpenCode session restoration, task-level GC, and STS soft guard boundaries
 - [Upgrading](./docs/upgrading.md) — Required pre-upgrade steps, default chart diff, database tables, and compatibility notes (`v0.0.1` → `v0.1.0`)
 - [Changelog](./CHANGELOG.md) — Release history
 - Trigger and integration examples: [Backstage `TemporalWorkflow` entity](./examples/backstage/entities.yaml), [Backstage MCP gateway sample](./examples/backstage/mcp-gateway.md), [GitHub Actions](./examples/github-action/README.md), and [GitLab CI](./.gitlab/code-agent/README.md)

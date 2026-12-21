@@ -4,9 +4,10 @@ import { execFile, spawn } from 'node:child_process';
 import { createWriteStream } from 'node:fs';
 import { promisify } from 'node:util';
 import { mkdir, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { BRANCH_RE, DEFAULT_MAX_PATCH_BYTES, isRepoPath } from '@temporal-code-agent/core/config';
 import type { PrepareInput, Prepared } from '@temporal-code-agent/core/config';
+import { restoreWorkspaceSnapshot, type RestoreWorkspaceSnapshotOptions } from './snapshot';
 
 const run = promisify(execFile);
 export const ROOT = process.env.WORKSPACE_ROOT ?? '/workspace';
@@ -27,7 +28,7 @@ const mkdirp = (...parts: string[]) => mkdir(join(ROOT, ...parts), { recursive: 
 
 /** Branch the sandbox worktree should check out (`checkoutBranch` in revise mode). */
 export function checkoutRef(input: PrepareInput): string {
-  return input.checkoutBranch ?? input.baseBranch;
+  return input.checkoutBranch ?? input.baseBranch ?? '';
 }
 
 function assertBranch(name: string, label: string) {
@@ -60,12 +61,17 @@ export function referenceRepoDirName(repo: string): string {
   return `${flat.slice(0, MAX_REF_PREFIX_LEN)}-${digest}`;
 }
 
-export function check(input: PrepareInput) {
+export function checkWorkspaceKeys(input: Pick<PrepareInput, 'workspaceKey' | 'taskId'>) {
   if (!KEY.test(input.workspaceKey)) throw new Error('workspaceKey: lowercase letters, digits and "-" only');
   if (!KEY.test(input.taskId)) throw new Error('bad taskId');
-  if (!isRepoPath(input.repo)) {
+}
+
+export function check(input: PrepareInput) {
+  checkWorkspaceKeys(input);
+  if (!input.repo || !isRepoPath(input.repo)) {
     throw new Error('repo must look like owner/name or group/.../name');
   }
+  if (!input.baseBranch) throw new Error('bad baseBranch');
   assertBranch(input.baseBranch, 'baseBranch');
   if (input.checkoutBranch !== undefined) assertBranch(input.checkoutBranch, 'checkoutBranch');
   const parts = input.repo.split('/');
@@ -75,14 +81,76 @@ export function check(input: PrepareInput) {
 const git = (cwd: string, ...args: string[]) => run('git', args, { cwd, env: GIT_ENV, maxBuffer: 16 << 20 });
 export const lockFile = (workspaceKey: string) => join(ROOT, 'locks', `${workspaceKey}.lock`);
 
-/** One bare mirror per repo, one detached worktree per task. */
-export async function prepare(input: PrepareInput): Promise<Prepared> {
+export async function isGitDirectory(dir: string): Promise<boolean> {
+  try {
+    const out = await git(dir, 'rev-parse', '--is-inside-work-tree');
+    return out.stdout.trim() === 'true';
+  } catch {
+    return false;
+  }
+}
+
+async function maybeDownloadAndRestoreSnapshot(
+  path: string,
+  input: Pick<PrepareInput, 'snapshotUrl' | 'runKey'>,
+  restoreOptions?: Pick<RestoreWorkspaceSnapshotOptions, 'importSession' | 'sessionOptions'>,
+): Promise<{ opencodeSessionId?: string }> {
+  if (!input.snapshotUrl) return {};
+  const response = await fetch(input.snapshotUrl, {
+    headers: { authorization: `Bearer ${input.runKey ?? ''}` },
+    signal: AbortSignal.timeout(60_000),
+  });
+  if (response.status === 404) return {};
+  if (!response.ok) {
+    throw new Error(`snapshot download failed: ${response.status} ${(await response.text()).slice(0, 200)}`);
+  }
+  const archive = Buffer.from(await response.arrayBuffer());
+  const restored = await restoreWorkspaceSnapshot({
+    workdir: path,
+    archive,
+    ...restoreOptions,
+  });
+  return restored.opencodeSessionId ? { opencodeSessionId: restored.opencodeSessionId } : {};
+}
+
+/**
+ * Provisions an empty scratch workspace (`sessions/<workspaceKey>/<taskId>`).
+ * Optionally restores a previously captured snapshot (files + OpenCode session).
+ */
+export async function prepareScratch(
+  input: Pick<PrepareInput, 'workspaceKey' | 'taskId' | 'workspaceId' | 'snapshotUrl' | 'runKey'>,
+  restoreOptions?: Pick<RestoreWorkspaceSnapshotOptions, 'importSession' | 'sessionOptions'>,
+): Promise<Prepared> {
+  checkWorkspaceKeys(input);
+  const path = join(ROOT, 'sessions', input.workspaceKey, input.taskId);
+  await mkdirp('locks');
+  await mkdirp('sessions', input.workspaceKey);
+  await run('chmod', ['-R', 'u+w', path]).catch(() => {});
+  await rm(path, { recursive: true, force: true });
+  await mkdir(path, { recursive: true });
+  await writeFile(
+    join(ROOT, 'sessions', input.workspaceKey, `${input.taskId}.source.json`),
+    JSON.stringify({ kind: 'scratch', ...(input.workspaceId ? { workspaceId: input.workspaceId } : {}) }),
+  );
+  const restored = await maybeDownloadAndRestoreSnapshot(path, input, restoreOptions);
+  return { path, sha: '', ...restored };
+}
+
+/** One bare mirror per repo, one detached worktree per task (or an empty scratch workspace). */
+export async function prepare(
+  input: PrepareInput,
+  restoreOptions?: Pick<RestoreWorkspaceSnapshotOptions, 'importSession' | 'sessionOptions'>,
+): Promise<Prepared> {
+  if (input.scratch && !input.repo) {
+    return prepareScratch(input, restoreOptions);
+  }
   const { owner, name } = check(input);
-  if (!input.bundleUrl && !isRepoPath(input.repo, 2)) {
+  const repo = input.repo!;
+  if (!input.bundleUrl && !isRepoPath(repo, 2)) {
     throw new Error('multi-segment repository paths require bundleUrl');
   }
   const branch = checkoutRef(input);
-  const mirrorKey = repoMirrorKey(input.repo);
+  const mirrorKey = repoMirrorKey(repo);
   const mirror = join(ROOT, 'mirrors', `${mirrorKey}.git`);
   const path = join(ROOT, 'sessions', input.workspaceKey, input.taskId);
   await mkdirp('mirrors');
@@ -100,7 +168,15 @@ export async function prepare(input: PrepareInput): Promise<Prepared> {
       await writeFile(file, Buffer.from(await response.arrayBuffer()));
       try {
         if (!exists) await run('git', ['init', '--bare', '--quiet', mirror], { env: GIT_ENV });
-        await git(mirror, 'fetch', '--quiet', '--force', file, `refs/heads/${branch}:refs/heads/${branch}`);
+        const refspecs = [`refs/heads/${branch}:refs/heads/${branch}`];
+        const listed = await run('git', ['bundle', 'list-heads', file], { env: GIT_ENV }).catch(() => ({ stdout: '' }));
+        for (const line of listed.stdout.split('\n')) {
+          const ref = line.trim().split(/\s+/)[1];
+          if (ref && ref.startsWith('refs/code-agent-base/')) {
+            refspecs.push(`+${ref}:${ref}`);
+          }
+        }
+        await git(mirror, 'fetch', '--quiet', '--force', file, ...refspecs);
       } finally {
         await rm(file, { force: true });
       }
@@ -115,12 +191,13 @@ export async function prepare(input: PrepareInput): Promise<Prepared> {
     await rm(path, { recursive: true, force: true });
     await git(mirror, 'worktree', 'add', '--detach', path, `refs/heads/${branch}`);
   });
-  const sha = (await git(path, 'rev-parse', 'HEAD')).stdout.trim();
   await writeFile(
     join(ROOT, 'sessions', input.workspaceKey, `${input.taskId}.source.json`),
-    JSON.stringify({ repo: input.repo, branch }),
+    JSON.stringify({ repo, branch, ...(input.workspaceId ? { workspaceId: input.workspaceId } : {}) }),
   );
-  return { path, sha };
+  const restored = await maybeDownloadAndRestoreSnapshot(path, input, restoreOptions);
+  const sha = (await git(path, 'rev-parse', 'HEAD')).stdout.trim();
+  return { path, sha, ...restored };
 }
 
 export type ReferenceSync = {
@@ -415,32 +492,87 @@ export async function changedFiles(path: string): Promise<string[]> {
 }
 
 async function removeTree(dir: string) {
+  await run('chmod', ['u+w', dirname(dir)]).catch(() => {});
   await run('chmod', ['-R', 'u+w', dir]).catch(() => {});
   await rm(dir, { recursive: true, force: true });
 }
 
 /**
- * Removes sessions idle for `maxAgeMs`, then prunes the worktrees they left.
- * Reference checkouts for a removed session, and reference directories whose
- * session directory is already gone, are removed too. Killing a sandbox does
- * not remove them; this 24h sweep does.
+ * Removes idle task worktrees (`sessions/<workspaceKey>/<taskId>`) based on
+ * each task directory's own mtime rather than the parent `<workspaceKey>`
+ * directory mtime, so old tasks under a frequently used `workspaceKey` are
+ * reclaimed. Also removes matching `<taskId>.source.json` metadata, matching
+ * and orphaned `refs/<workspaceKey>/<taskId>` directories, empty parent
+ * directories, and prunes stale git worktree records from mirrors.
  */
 export async function collectGarbage(maxAgeMs = 24 * 3600_000, now = Date.now()): Promise<string[]> {
   const removed: string[] = [];
   const sessions = join(ROOT, 'sessions');
-  const sessionKeys = new Set(await readdir(sessions).catch(() => [] as string[]));
+  const liveTasksByKey = new Map<string, Set<string>>();
+  const sessionKeys = await readdir(sessions).catch(() => [] as string[]);
+
   for (const key of sessionKeys) {
-    const dir = join(sessions, key);
-    const idle = now - (await stat(dir)).mtimeMs;
-    if (idle < maxAgeMs) continue;
-    await removeTree(dir);
-    await removeTree(join(ROOT, 'refs', key));
-    removed.push(key);
+    const keyDir = join(sessions, key);
+    const keyStat = await stat(keyDir).catch(() => undefined);
+    if (!keyStat?.isDirectory()) continue;
+
+    const entries = await readdir(keyDir, { withFileTypes: true }).catch(() => []);
+    const liveTasks = new Set<string>();
+
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const taskDir = join(keyDir, entry.name);
+      const taskStat = await stat(taskDir).catch(() => undefined);
+      if (!taskStat) continue;
+      if (now - taskStat.mtimeMs >= maxAgeMs) {
+        await removeTree(taskDir);
+        await rm(join(keyDir, `${entry.name}.source.json`), { force: true }).catch(() => {});
+        await removeTree(join(ROOT, 'refs', key, entry.name));
+        removed.push(`${key}/${entry.name}`);
+      } else {
+        liveTasks.add(entry.name);
+      }
+    }
+
+    // Remove orphaned metadata files (such as `<taskId>.source.json`) whose task directory is gone.
+    for (const entry of entries) {
+      if (entry.isDirectory()) continue;
+      if (entry.name.endsWith('.source.json')) {
+        const taskId = entry.name.slice(0, -'.source.json'.length);
+        if (!liveTasks.has(taskId)) {
+          await rm(join(keyDir, entry.name), { force: true }).catch(() => {});
+        }
+      }
+    }
+
+    const remaining = await readdir(keyDir).catch(() => [] as string[]);
+    if (remaining.length === 0) {
+      await removeTree(keyDir);
+      await removeTree(join(ROOT, 'refs', key));
+    } else {
+      liveTasksByKey.set(key, liveTasks);
+    }
   }
+
   for (const key of await readdir(join(ROOT, 'refs')).catch(() => [] as string[])) {
-    if (sessionKeys.has(key) && !removed.includes(key)) continue;
-    await removeTree(join(ROOT, 'refs', key));
+    const refsKeyDir = join(ROOT, 'refs', key);
+    const liveTasks = liveTasksByKey.get(key);
+    if (!liveTasks) {
+      await removeTree(refsKeyDir);
+      continue;
+    }
+    const refEntries = await readdir(refsKeyDir, { withFileTypes: true }).catch(() => []);
+    for (const entry of refEntries) {
+      if (!liveTasks.has(entry.name)) {
+        await removeTree(join(refsKeyDir, entry.name));
+      }
+    }
+    const remainingRefs = await readdir(refsKeyDir).catch(() => [] as string[]);
+    if (remainingRefs.length === 0) {
+      await removeTree(refsKeyDir);
+    }
   }
+
   for (const mirror of await readdir(join(ROOT, 'mirrors')).catch(() => [] as string[])) {
     await git(join(ROOT, 'mirrors', mirror), 'worktree', 'prune').catch(() => {});
   }

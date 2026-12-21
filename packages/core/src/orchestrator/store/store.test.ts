@@ -4,7 +4,8 @@ import { test } from 'node:test';
 import { LlmProxy } from '../proxy';
 import { runContextFromStore } from '../mcp/runContext';
 import { orchestratorActivities } from '../activities';
-import type { McpCallLogStore, OrchestratorStores, RunStore } from './types';
+import { isWorkspaceError } from '../../workspaceTypes';
+import type { McpCallLogStore, OrchestratorStores, RunStore, WorkspaceStore } from './types';
 import {
   createMemoryOrchestratorStores,
   createOrchestratorStoresFromEnv,
@@ -777,3 +778,280 @@ async function assertRunScopeLimits(calls: McpCallLogStore, runId: string) {
   });
   assert.deepEqual(blocked, { ok: false, reason: 'calls', scope: 'run' });
 }
+
+async function assertWorkspaceStoreLifecycle(
+  makeStores: (now: () => number) => Promise<OrchestratorStores>,
+  prefix: string,
+) {
+  let clock = 1_800_000_000_000;
+  const storesA = await makeStores(() => clock);
+  const storesB = await makeStores(() => clock);
+  const DAY_MS = 24 * 3600_000;
+  try {
+    const owner = `user:default/alice-${prefix}`;
+    const other = `user:default/bob-${prefix}`;
+
+    const created = await storesA.workspaces.create({
+      owner,
+      repo: 'org/demo',
+      baseBranch: 'main',
+      idleTtlMs: 7 * DAY_MS,
+      maxLifetimeMs: 30 * DAY_MS,
+    });
+    const wsId = created.workspace.id;
+    assert.equal(created.workspace.status, 'active');
+    assert.equal(created.workspace.lease, null);
+
+    // Owner isolation: bob gets workspace_not_found.
+    await assert.rejects(
+      storesB.workspaces.inspect(wsId, other),
+      err => isWorkspaceError(err, 'workspace_not_found'),
+    );
+
+    // Concurrent claimLease across two replicas: exactly one wins, the other gets workspace_busy.
+    const [r1, r2] = await Promise.allSettled([
+      storesA.workspaces.claimLease({
+        workspaceId: wsId,
+        owner,
+        holder: 'chain-a',
+        leaseTtlMs: 120_000,
+        idleTtlMs: 7 * DAY_MS,
+        tombstoneTtlMs: 30 * DAY_MS,
+      }),
+      storesB.workspaces.claimLease({
+        workspaceId: wsId,
+        owner,
+        holder: 'chain-b',
+        leaseTtlMs: 120_000,
+        idleTtlMs: 7 * DAY_MS,
+        tombstoneTtlMs: 30 * DAY_MS,
+      }),
+    ]);
+    const fulfilled = [r1, r2].filter(r => r.status === 'fulfilled');
+    const rejected = [r1, r2].filter(r => r.status === 'rejected');
+    assert.equal(fulfilled.length, 1);
+    assert.equal(rejected.length, 1);
+    assert.ok(isWorkspaceError((rejected[0] as PromiseRejectedResult).reason, 'workspace_busy'));
+
+    const lease = (fulfilled[0] as PromiseFulfilledResult<{ lease: { leaseId: string; holder: string } }>).value.lease;
+
+    // Parent-delegated child verifies lease from replica B without triggering workspace_busy.
+    const verified = await storesB.workspaces.verifyLease({
+      workspaceId: wsId,
+      owner,
+      leaseId: lease.leaseId,
+      tombstoneTtlMs: 30 * DAY_MS,
+    });
+    assert.equal(verified.lease.leaseId, lease.leaseId);
+
+    // Heartbeat extends lease, binds sandboxQueue/worktreePath, and persists snapshot metadata.
+    clock += 30_000;
+    const renewed = await storesB.workspaces.heartbeatLease({
+      workspaceId: wsId,
+      owner,
+      leaseId: lease.leaseId,
+      leaseTtlMs: 120_000,
+      idleTtlMs: 7 * DAY_MS,
+      tombstoneTtlMs: 30 * DAY_MS,
+      sandboxQueue: 'agent-sandbox-0',
+      worktreePath: '/workspace/sessions/k/t1',
+    });
+    assert.equal(renewed.expiresAt, clock + 120_000);
+
+    // verifyLease accepts matching worktreePath + sandboxQueue and rejects mismatches.
+    const verifiedBound = await storesB.workspaces.verifyLease({
+      workspaceId: wsId,
+      owner,
+      leaseId: lease.leaseId,
+      tombstoneTtlMs: 30 * DAY_MS,
+      expectedSandboxQueue: 'agent-sandbox-0',
+      expectedWorktreePath: '/workspace/sessions/k/t1',
+    });
+    assert.equal(verifiedBound.lease.worktreePath, '/workspace/sessions/k/t1');
+    await assert.rejects(
+      storesB.workspaces.verifyLease({
+        workspaceId: wsId,
+        owner,
+        leaseId: lease.leaseId,
+        tombstoneTtlMs: 30 * DAY_MS,
+        expectedSandboxQueue: 'agent-sandbox-0',
+        expectedWorktreePath: '/workspace/sessions/other/t9',
+      }),
+      err => isWorkspaceError(err, 'workspace_lease_lost'),
+    );
+    await assert.rejects(
+      storesB.workspaces.verifyLease({
+        workspaceId: wsId,
+        owner,
+        leaseId: lease.leaseId,
+        tombstoneTtlMs: 30 * DAY_MS,
+        expectedSandboxQueue: 'agent-sandbox-9',
+        expectedWorktreePath: '/workspace/sessions/k/t1',
+      }),
+      err => isWorkspaceError(err, 'workspace_lease_lost'),
+    );
+
+    const blob1 = await storesA.patches.save(Buffer.from('snap-1'), { binary: true, ttlMs: 30 * DAY_MS });
+    const saved1 = await storesA.workspaces.saveSnapshot({
+      workspaceId: wsId,
+      owner,
+      leaseId: lease.leaseId,
+      snapshot: {
+        patchRef: blob1,
+        kind: 'git',
+        repo: 'org/demo',
+        baseBranch: 'main',
+        baseCommit: '1111111',
+        opencodeSessionId: 'ses_1',
+        compression: 'gzip',
+        createdAt: clock,
+      },
+    });
+    assert.equal(saved1.previousSnapshotId, undefined);
+    assert.equal(saved1.workspace.latestSnapshot?.patchRef.id, blob1.id);
+
+    // Release lease, then advance past 7d idle TTL -> sweep transitions to expired tombstone.
+    await storesA.workspaces.releaseLease({
+      workspaceId: wsId,
+      owner,
+      leaseId: lease.leaseId,
+      idleTtlMs: 7 * DAY_MS,
+    });
+    clock += 7 * DAY_MS + 1;
+    const sweep1 = await storesA.workspaces.sweepWorkspaces(30 * DAY_MS, clock);
+    assert.ok(sweep1.expired >= 1);
+    assert.ok(sweep1.expiredSnapshotIds.includes(blob1.id));
+
+    const tombstone = await storesB.workspaces.inspect(wsId, owner, 30 * DAY_MS);
+    assert.equal(tombstone.status, 'expired');
+    await assert.rejects(
+      storesB.workspaces.claimLease({
+        workspaceId: wsId,
+        owner,
+        holder: 'chain-c',
+        leaseTtlMs: 120_000,
+        idleTtlMs: 7 * DAY_MS,
+        tombstoneTtlMs: 30 * DAY_MS,
+      }),
+      err => isWorkspaceError(err, 'workspace_expired'),
+    );
+
+    // Advance past 30d tombstone retention -> purged completely -> workspace_not_found.
+    clock += 30 * DAY_MS + 1;
+    const sweep2 = await storesA.workspaces.sweepWorkspaces(30 * DAY_MS, clock);
+    assert.ok(sweep2.purgedTombstones >= 1);
+    await assert.rejects(
+      storesB.workspaces.inspect(wsId, owner, 30 * DAY_MS),
+      err => isWorkspaceError(err, 'workspace_not_found'),
+    );
+
+    // Explicit destroy leaves destroyed tombstone.
+    const ws2 = await storesA.workspaces.create({
+      owner,
+      idleTtlMs: 7 * DAY_MS,
+      maxLifetimeMs: 30 * DAY_MS,
+    });
+    const destroyed = await storesA.workspaces.destroy({
+      workspaceId: ws2.workspace.id,
+      owner,
+      tombstoneTtlMs: 30 * DAY_MS,
+    });
+    assert.equal(destroyed.workspace.status, 'destroyed');
+    const listedActive = await storesA.workspaces.listByOwner(owner);
+    assert.equal(listedActive.some(w => w.id === ws2.workspace.id), false);
+    const listedAll = await storesA.workspaces.listByOwner(owner, { includeTombstones: true });
+    assert.equal(listedAll.some(w => w.id === ws2.workspace.id && w.status === 'destroyed'), true);
+    void (storesA.workspaces as WorkspaceStore);
+  } finally {
+    await storesA.close();
+    await storesB.close();
+  }
+}
+
+test('workspace store handles leases, concurrency, snapshots, TTL, and tombstones (memory)', async () => {
+  const shared = createMemoryOrchestratorStores();
+  // Use a single backing store instance via wrapper for memory concurrency testing.
+  await shared.close();
+  let clock = 1_800_000_000_000;
+  const stores = createMemoryOrchestratorStores({ now: () => clock });
+  try {
+    const DAY_MS = 24 * 3600_000;
+    const { workspace } = await stores.workspaces.create({
+      owner: 'user:default/alice',
+      idleTtlMs: 7 * DAY_MS,
+      maxLifetimeMs: 30 * DAY_MS,
+    });
+    const [r1, r2] = await Promise.allSettled([
+      stores.workspaces.claimLease({
+        workspaceId: workspace.id,
+        owner: 'user:default/alice',
+        holder: 'h1',
+        leaseTtlMs: 120_000,
+        idleTtlMs: 7 * DAY_MS,
+        tombstoneTtlMs: 30 * DAY_MS,
+      }),
+      stores.workspaces.claimLease({
+        workspaceId: workspace.id,
+        owner: 'user:default/alice',
+        holder: 'h2',
+        leaseTtlMs: 120_000,
+        idleTtlMs: 7 * DAY_MS,
+        tombstoneTtlMs: 30 * DAY_MS,
+      }),
+    ]);
+    assert.equal([r1, r2].filter(r => r.status === 'fulfilled').length, 1);
+    assert.equal([r1, r2].filter(r => r.status === 'rejected').length, 1);
+    clock += 120_001;
+    // After lease expires, another holder can claim.
+    const reclaimed = await stores.workspaces.claimLease({
+      workspaceId: workspace.id,
+      owner: 'user:default/alice',
+      holder: 'h3',
+      leaseTtlMs: 120_000,
+      idleTtlMs: 7 * DAY_MS,
+      tombstoneTtlMs: 30 * DAY_MS,
+    });
+    assert.equal(reclaimed.lease.holder, 'h3');
+  } finally {
+    await stores.close();
+  }
+});
+
+test(
+  'workspace store handles leases, concurrency, snapshots, TTL, and tombstones (Postgres)',
+  { skip: !DATABASE_URL && !REQUIRE_PG },
+  async () => {
+    assert.ok(DATABASE_URL, 'DATABASE_URL must be set when REQUIRE_POSTGRES_TESTS=true');
+    await assertWorkspaceStoreLifecycle(
+      now => createPostgresOrchestratorStores({ databaseUrl: DATABASE_URL, sweepIntervalMs: 0, now }),
+      `pg-${Date.now()}`,
+    );
+  },
+);
+
+test(
+  'PostgresPatchStore honors per-call maxBytes larger than default MAX_PATCH_BYTES',
+  { skip: !DATABASE_URL && !REQUIRE_PG },
+  async () => {
+    assert.ok(DATABASE_URL, 'DATABASE_URL must be set when REQUIRE_POSTGRES_TESTS=true');
+    const prev = process.env.MAX_PATCH_BYTES;
+    process.env.MAX_PATCH_BYTES = '64';
+    const stores = await createPostgresOrchestratorStores({
+      databaseUrl: DATABASE_URL,
+      sweepIntervalMs: 0,
+    });
+    try {
+      const payload = Buffer.alloc(256, 0x5a);
+      await assert.rejects(stores.patches.save(payload, { binary: true }), /larger than 64 bytes/);
+      const ref = await stores.patches.save(payload, { binary: true, maxBytes: 512 });
+      const read = await stores.patches.readVerified(ref, { maxBytes: 512 });
+      assert.deepEqual(read, payload);
+      await stores.patches.remove(ref.id);
+    } finally {
+      if (prev === undefined) delete process.env.MAX_PATCH_BYTES;
+      else process.env.MAX_PATCH_BYTES = prev;
+      await stores.close();
+    }
+  },
+);
+

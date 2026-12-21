@@ -120,9 +120,17 @@ export type GitOperationOptions = {
    * is not on the readable allowlist. Push never sets this.
    */
   skipReadableCheck?: boolean;
+  /**
+   * Optional 40-hex commit SHA required for restoring a workspace snapshot.
+   * When set, `bundle()` ensures this commit is fetched and included in the
+   * bundle under `refs/code-agent-base/<sha>` even if the branch tip moved on.
+   */
+  baseCommit?: string;
 };
 
-/** A bundle with just one branch, for a sandbox that has no credential of its own. */
+const FULL_SHA_RE = /^[0-9a-f]{40}$/;
+
+/** A bundle with one branch (and optional snapshot `baseCommit`), for a sandbox that has no credential of its own. */
 export async function bundle(
   repo: string,
   branch: string,
@@ -131,13 +139,45 @@ export async function bundle(
   const host = options.host ?? hostFromEnv();
   const dir = options.dir ?? DEFAULT_DIR;
   const { path, cred } = await mirror(repo, branch, host, dir, options.skipReadableCheck === true);
-  const out = await execGit(
-    path,
-    ['bundle', 'create', '-', `refs/heads/${branch}`],
-    cred,
-    { encoding: 'buffer', maxBuffer: 256 << 20 },
-  );
-  return out.stdout as unknown as Buffer;
+  const refs = [`refs/heads/${branch}`];
+  let tempRef: string | undefined;
+
+  if (options.baseCommit) {
+    if (!FULL_SHA_RE.test(options.baseCommit)) {
+      throw new Error('bad baseCommit');
+    }
+    const sha = options.baseCommit;
+    const haveCommit = await execGit(path, ['cat-file', '-e', `${sha}^{commit}`], cred).then(
+      () => true,
+      () => false,
+    );
+    if (!haveCommit) {
+      await execGit(path, ['fetch', '--quiet', cred.url, sha], cred).catch(() => {});
+    }
+    const nowHave = await execGit(path, ['cat-file', '-e', `${sha}^{commit}`], cred).then(
+      () => true,
+      () => false,
+    );
+    if (nowHave) {
+      tempRef = `refs/code-agent-base/${sha}`;
+      await execGit(path, ['update-ref', tempRef, sha], cred);
+      refs.push(tempRef);
+    }
+  }
+
+  try {
+    const out = await execGit(
+      path,
+      ['bundle', 'create', '-', ...refs],
+      cred,
+      { encoding: 'buffer', maxBuffer: 256 << 20 },
+    );
+    return out.stdout as unknown as Buffer;
+  } finally {
+    if (tempRef) {
+      await execGit(path, ['update-ref', '-d', tempRef], cred).catch(() => {});
+    }
+  }
 }
 
 export type PushInput = {
@@ -184,6 +224,8 @@ function nonFastForwardFailure(branch: string, detail?: string): ApplicationFail
 /**
  * Applies the patch on `work`. Returns true when revise mode sees the patch already
  * on HEAD (idempotent activity retry) so the caller can skip commit/push.
+ * Falls back to `git apply --3way --index` so patches computed against an older
+ * snapshot `baseCommit` still apply cleanly when the base branch moved without conflicts.
  */
 async function applyPatch(
   work: string,
@@ -195,16 +237,25 @@ async function applyPatch(
   try {
     await execGit(work, ['apply', '--index', '--whitespace=nowarn', '-'], cred, { input: patch });
     return false;
-  } catch (error) {
-    if (!revise) throw error;
+  } catch {
+    if (revise) {
+      try {
+        await execGit(work, ['apply', '--reverse', '--check', '--whitespace=nowarn', '-'], cred, {
+          input: patch,
+        });
+        return true;
+      } catch {
+        // Fall through to 3-way apply before reporting PatchApplyFailed.
+      }
+    }
     try {
-      await execGit(work, ['apply', '--reverse', '--check', '--whitespace=nowarn', '-'], cred, {
-        input: patch,
-      });
-      return true;
-    } catch {
+      await execGit(work, ['apply', '--3way', '--index', '--whitespace=nowarn', '-'], cred, { input: patch });
+      return false;
+    } catch (threeWayError) {
+      await execGit(work, ['reset', '--hard', 'HEAD'], cred).catch(() => {});
+      await execGit(work, ['clean', '-fd'], cred).catch(() => {});
       throw ApplicationFailure.nonRetryable(
-        `patch does not apply on ${branch}: ${truncateHeadTail((error as Error).message, 800)}`,
+        `patch does not apply on ${branch}: ${truncateHeadTail((threeWayError as Error).message, 800)}`,
         'PatchApplyFailed',
       );
     }

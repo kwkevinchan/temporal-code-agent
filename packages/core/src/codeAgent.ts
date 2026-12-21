@@ -3,11 +3,13 @@ import {
   DEFAULT_HUMAN_ANSWER_TIMEOUT_HOURS,
   DEFAULT_MAX_REVISIONS,
   DEFAULT_MAX_VERIFY_ATTEMPTS,
+  DEFAULT_WAIT_TICK_MS,
   MAX_MEMORY_CANDIDATE_CHARS,
   MAX_SPEC_CHARS,
   type AgentResult,
   type RunKey,
   type VerifyResult,
+  type WorkspaceActivityLease,
 } from './config';
 import { noChangesResult, type CodeAgentResult } from './coderResult';
 import { readInput, type CodeAgentInput } from './input';
@@ -18,6 +20,11 @@ import {
   type SandboxProvider,
 } from './sandbox/provider';
 import { truncateHeadTail } from './truncate';
+import {
+  DEFAULT_WORKSPACE_LEASE_HEARTBEAT_MS,
+  DEFAULT_WORKSPACE_LEASE_TTL_MS,
+  isWorkspaceLostError,
+} from './workspaceTypes';
 import {
   appendHumanAnswer,
   askHumanKind,
@@ -86,7 +93,18 @@ export type CodeAgentWorkflowDeps = {
     | 'pendingWriteApprovals'
     | 'decideWriteApprovals'
     | 'clearAddedRepos'
-  >;
+  > &
+    Partial<
+      Pick<
+        OrchestratorActivities,
+        | 'createWorkspace'
+        | 'claimWorkspaceLease'
+        | 'verifyWorkspaceLease'
+        | 'heartbeatWorkspaceLease'
+        | 'commitWorkspaceSnapshot'
+        | 'releaseWorkspaceLease'
+      >
+    >;
   git: Pick<OrchestratorActivities, 'pushAndOpenPR' | 'countAgentRevisions'> &
     Partial<Pick<OrchestratorActivities, 'branchLinks' | 'proposeRepoMemory'>>;
   sandboxProvider: SandboxProvider;
@@ -395,17 +413,60 @@ export async function runCodeAgentWorkflow(
   let repoMemoryOn = false;
   // Candidate learnings from every round of the current sandbox attempt; the sandbox deletes each file after reading it.
   let memoryCandidates = '';
+  const scratchOnly = Boolean(input.workspace?.scratch && !input.repo);
+  let workspaceId = input.workspace?.workspaceId;
+  let workspaceLeaseId = input.workspace?.leaseId;
+  const delegatedLease = Boolean(input.workspace?.leaseId);
+  let parentOwnedHandle = false;
+  let workspaceOwner: string | undefined;
+  let workspaceSnapshotUrl: string | undefined;
+  let workspaceSnapshotUploadUrl: string | undefined;
+  let workspaceHeartbeatUrl: string | undefined;
+  let workspaceLeaseHeartbeatMs = DEFAULT_WORKSPACE_LEASE_HEARTBEAT_MS;
+  let workspaceLeaseTtlMs = DEFAULT_WORKSPACE_LEASE_TTL_MS;
+  let workspaceMaxSnapshotBytes: number | undefined;
+  let workspaceSnapshotBaseCommit: string | undefined;
+  let activeSessionId = input.workspace?.sessionId;
+  let lostWorktree = false;
 
-  const execAgent = (agentHandle: SandboxHandle, roundSpec: string) =>
-    deps.sandboxProvider.exec(agentHandle, {
+  const hasActiveWorkspaceLease = (): boolean =>
+    Boolean(workspaceId && workspaceLeaseId && workspaceOwner && deps.orchestrator.heartbeatWorkspaceLease);
+
+  const activityLease = (): WorkspaceActivityLease | undefined => {
+    if (!workspaceHeartbeatUrl || !workspaceLeaseId || !issued?.key) return undefined;
+    return {
+      heartbeatUrl: workspaceHeartbeatUrl,
+      leaseId: workspaceLeaseId,
+      runKey: issued.key,
+      intervalMs: workspaceLeaseHeartbeatMs,
+    };
+  };
+
+  async function heartbeatWorkspaceLeaseNow(leaseTtlMs?: number): Promise<void> {
+    if (!hasActiveWorkspaceLease()) return;
+    await deps.orchestrator.heartbeatWorkspaceLease!({
+      workspaceId: workspaceId!,
+      owner: workspaceOwner!,
+      leaseId: workspaceLeaseId!,
+      ...(leaseTtlMs !== undefined ? { leaseTtlMs } : {}),
+    });
+  }
+
+  const execAgent = (agentHandle: SandboxHandle, roundSpec: string) => {
+    const lease = activityLease();
+    return deps.sandboxProvider.exec(agentHandle, {
       workspaceKey: input.workspaceKey,
       role: input.role,
       spec: roundSpec,
       llmBaseUrl: issued!.baseUrl,
       runKey: issued!.key,
       ...(issued!.mcpUrl ? { mcpUrl: issued!.mcpUrl } : {}),
+      ...(activeSessionId ? { sessionId: activeSessionId } : {}),
+      ...(parentOwnedHandle ? { expectExistingWorktree: true } : {}),
+      ...(lease ? { workspaceLease: lease } : {}),
       maxSeconds: 40 * 60,
     });
+  };
 
   async function issueKey(maxTokens: number) {
     issued = await deps.orchestrator.issueRunKey({
@@ -413,7 +474,7 @@ export async function runCodeAgentWorkflow(
       ttlSeconds,
       maxTokens,
       mcp,
-      ...(repoAccessOn ? { repo: input.repo, branch: checkoutBranch } : {}),
+      ...(repoAccessOn && input.repo ? { repo: input.repo, branch: checkoutBranch } : {}),
     });
   }
 
@@ -445,6 +506,20 @@ export async function runCodeAgentWorkflow(
     return knownLinks;
   }
 
+  const WAIT_WORKSPACE_LEASE_TTL_MS = 25 * 60_000;
+
+  const waitLeaseTtlMs = (): number => {
+    const bounded = Math.max(workspaceLeaseTtlMs, WAIT_WORKSPACE_LEASE_TTL_MS);
+    return Math.min(bounded, timeoutMs + workspaceLeaseTtlMs);
+  };
+
+  const waitLeaseRenewMs = (): number => {
+    const ttl = waitLeaseTtlMs();
+    // Keep renewal interval strictly below half of ttl so a single transient
+    // renewal failure still leaves room for the next tick before expiry.
+    return Math.max(workspaceLeaseHeartbeatMs, Math.min(DEFAULT_WAIT_TICK_MS, Math.floor((ttl * 2) / 5)));
+  };
+
   async function waitForHuman(question: PendingQuestion): Promise<SharedWaitOutcome<HumanAnswer>> {
     const links = await linksForWait();
     const pending: PendingQuestion = {
@@ -460,14 +535,24 @@ export async function runCodeAgentWorkflow(
     if (issued) {
       await revokeKey({ waiting: true, reason: pending.reason });
     }
+    // Switch the lease to a bounded wait TTL (25m default) renewed on a coarse 10m
+    // interval (< half the wait TTL) so workflow history stays small, a single failed
+    // renewal cannot drop the lease, and a force-terminated workflow releases its lease
+    // within 25 minutes instead of staying busy for 12-24 hours.
+    await heartbeatWorkspaceLeaseNow(waitLeaseTtlMs());
     const tick = waitTick();
-    return waitWithKind(runtime, {
+    const wait = await waitWithKind(runtime, {
       kind: askHumanKind(input.approvers),
       upsert: upsertSearchAttributes,
       state: session,
       timeoutMs,
       ...(tick ?? {}),
     });
+    if (wait.status === 'answered') {
+      // Restore normal short lease TTL now that active execution is resuming.
+      await heartbeatWorkspaceLeaseNow();
+    }
+    return wait;
   }
 
   async function refreshTick(): Promise<void> {
@@ -481,11 +566,60 @@ export async function runCodeAgentWorkflow(
     }
   }
 
+  async function waitLeaseTick(): Promise<boolean> {
+    try {
+      await heartbeatWorkspaceLeaseNow(waitLeaseTtlMs());
+      return true;
+    } catch (error) {
+      runtime.log.warn('workspace lease renewal while waiting failed', {
+        workspaceId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return false;
+    }
+  }
+
   function waitTick(): { tick: () => Promise<void>; tickIntervalMs?: number } | undefined {
-    if (!ticketAccepted) return undefined;
+    const needLease = hasActiveWorkspaceLease();
+    if (!ticketAccepted && !needLease) return undefined;
+    if (!needLease) {
+      return {
+        tick: refreshTick,
+        ...(refreshIntervalMs !== undefined ? { tickIntervalMs: refreshIntervalMs } : {}),
+      };
+    }
+    const leaseInterval = waitLeaseRenewMs();
+    if (!ticketAccepted) {
+      return {
+        tick: async () => {
+          await waitLeaseTick();
+        },
+        tickIntervalMs: leaseInterval,
+      };
+    }
+    const leaseTtl = waitLeaseTtlMs();
+    const ticketInterval = refreshIntervalMs ?? DEFAULT_WAIT_TICK_MS;
+    const interval = Math.min(ticketInterval, leaseInterval);
+    const nowFn = runtime.now ?? Date.now;
+    let lastRefreshAt = nowFn();
+    let lastLeaseAt = nowFn();
     return {
-      tick: refreshTick,
-      ...(refreshIntervalMs !== undefined ? { tickIntervalMs: refreshIntervalMs } : {}),
+      tickIntervalMs: interval,
+      tick: async () => {
+        const current = nowFn();
+        if (
+          current - lastLeaseAt >= leaseInterval ||
+          current + interval - lastLeaseAt > Math.floor(leaseTtl / 2)
+        ) {
+          if (await waitLeaseTick()) {
+            lastLeaseAt = current;
+          }
+        }
+        if (ticketInterval <= interval || current - lastRefreshAt >= ticketInterval) {
+          lastRefreshAt = current;
+          await refreshTick();
+        }
+      },
     };
   }
 
@@ -511,6 +645,7 @@ export async function runCodeAgentWorkflow(
     // No try/finally around this loop: `continue` would run a finally and drop
     // a ticket that arrived while the previous one was being validated.
     while (resultKind === undefined) {
+      await heartbeatWorkspaceLeaseNow(waitLeaseTtlMs());
       const wait = await waitWithKind(runtime, {
         kind: reauthKind(),
         upsert: upsertSearchAttributes,
@@ -526,6 +661,7 @@ export async function runCodeAgentWorkflow(
         await deps.orchestrator.clearReauth({ runId });
         ticketAccepted = false;
         if (revoked) await issueKey(Math.max(0, originalMaxTokens - usedTokens));
+        await heartbeatWorkspaceLeaseNow();
         resultKind = 'continue';
         break;
       }
@@ -545,6 +681,7 @@ export async function runCodeAgentWorkflow(
       }
       spec = truncateHeadTail(`${spec}\n\n${RENEWED_SPEC_NOTE}`, MAX_SPEC_CHARS);
       if (revoked) await issueKey(Math.max(0, originalMaxTokens - usedTokens));
+      await heartbeatWorkspaceLeaseNow();
       verifyPassed = false;
       lastVerify = undefined;
       completedRounds = 0;
@@ -602,6 +739,11 @@ export async function runCodeAgentWorkflow(
       };
       const wait = await waitForHuman(question);
       if (wait.status === 'stopped') return { kind: 'stopped', wait, pending: question };
+      if (wait.status === 'timeout') {
+        // Write/repo-access approval timeouts reject the pending calls and continue running;
+        // restore the normal short lease TTL before resuming active execution.
+        await heartbeatWorkspaceLeaseNow();
+      }
       const decided =
         wait.status === 'timeout'
           ? { decision: 'reject' as const, reason: WRITE_APPROVAL_TIMEOUT_REASON }
@@ -658,6 +800,9 @@ export async function runCodeAgentWorkflow(
     const ids = listed.pending.map(item => item.id);
     const wait = await waitForHuman(question);
     if (wait.status === 'stopped') return { kind: 'stopped', wait, pending: question };
+    if (wait.status === 'timeout') {
+      await heartbeatWorkspaceLeaseNow();
+    }
     const decided =
       wait.status === 'timeout'
         ? { decision: 'reject' as const, reason: WRITE_APPROVAL_TIMEOUT_REASON }
@@ -748,147 +893,237 @@ export async function runCodeAgentWorkflow(
     // so a history recorded before that marker keeps this command sequence.
     // The initiator comes only from a verified grant; input.aiChat on its own is never trusted.
     await issueKey(originalMaxTokens);
-      const source = await deps.orchestrator.sourceFor({ repo: input.repo, branch: checkoutBranch });
 
-      sandboxAttempts: for (let attempt = 0; attempt <= MAX_SANDBOX_RETRIES; attempt++) {
-        if (!resumedFromWait) {
-          collectedArtifacts.length = 0;
-          memoryCandidates = '';
-          verifyPassed = !coder;
-          lastVerify = undefined;
-          completedRounds = 0;
+    if (input.workspace) {
+      workspaceOwner = requestedBy ?? undefined;
+      if (!workspaceOwner) {
+        throw ApplicationFailure.nonRetryable(
+          'workspace operations require a verified owner from delegation grant',
+          'workspace_not_found',
+        );
+      }
+      if (delegatedLease) {
+        if (!deps.orchestrator.verifyWorkspaceLease || !workspaceId || !workspaceLeaseId) {
+          throw ApplicationFailure.nonRetryable(
+            'verifyWorkspaceLease activity is not configured',
+            'workspace_lease_lost',
+          );
         }
+        const existingHandle = input.workspace.existingHandle;
+        if (!existingHandle?.path || !existingHandle.sandboxQueue) {
+          throw ApplicationFailure.nonRetryable(
+            'workspace.leaseId requires workspace.existingHandle with path and sandboxQueue',
+            'workspace_lease_lost',
+          );
+        }
+        const verified = await deps.orchestrator.verifyWorkspaceLease({
+          workspaceId,
+          owner: workspaceOwner,
+          leaseId: workspaceLeaseId,
+          expectedWorktreePath: existingHandle.path,
+          expectedSandboxQueue: existingHandle.sandboxQueue,
+          ...(input.repo ? { repo: input.repo, baseBranch: input.baseBranch } : {}),
+        });
+        workspaceSnapshotUrl = verified.snapshotUrl;
+        workspaceSnapshotUploadUrl = verified.snapshotUploadUrl;
+        workspaceHeartbeatUrl = verified.heartbeatUrl;
+        if (verified.leaseHeartbeatMs !== undefined) workspaceLeaseHeartbeatMs = verified.leaseHeartbeatMs;
+        if (verified.leaseTtlMs !== undefined) workspaceLeaseTtlMs = verified.leaseTtlMs;
+        if (verified.maxSnapshotBytes !== undefined) workspaceMaxSnapshotBytes = verified.maxSnapshotBytes;
+        workspaceSnapshotBaseCommit = verified.workspace.latestSnapshot?.baseCommit;
+        if (!activeSessionId && verified.workspace.latestSnapshot?.opencodeSessionId) {
+          activeSessionId = verified.workspace.latestSnapshot.opencodeSessionId;
+        }
+        handle = {
+          ...existingHandle,
+          workspaceId,
+          ...(activeSessionId ? { opencodeSessionId: activeSessionId } : {}),
+        };
+        parentOwnedHandle = true;
+      } else if (workspaceId) {
+        if (!deps.orchestrator.claimWorkspaceLease) {
+          throw ApplicationFailure.nonRetryable(
+            'claimWorkspaceLease activity is not configured',
+            'workspace_not_found',
+          );
+        }
+        const claimed = await deps.orchestrator.claimWorkspaceLease({
+          workspaceId,
+          owner: workspaceOwner,
+          holder: runId,
+          ...(input.repo ? { repo: input.repo, baseBranch: input.baseBranch } : {}),
+        });
+        workspaceLeaseId = claimed.lease.leaseId;
+        workspaceSnapshotUrl = claimed.snapshotUrl;
+        workspaceSnapshotUploadUrl = claimed.snapshotUploadUrl;
+        workspaceHeartbeatUrl = claimed.heartbeatUrl;
+        if (claimed.leaseHeartbeatMs !== undefined) workspaceLeaseHeartbeatMs = claimed.leaseHeartbeatMs;
+        if (claimed.leaseTtlMs !== undefined) workspaceLeaseTtlMs = claimed.leaseTtlMs;
+        if (claimed.maxSnapshotBytes !== undefined) workspaceMaxSnapshotBytes = claimed.maxSnapshotBytes;
+        workspaceSnapshotBaseCommit = claimed.workspace.latestSnapshot?.baseCommit;
+        if (!activeSessionId && claimed.workspace.latestSnapshot?.opencodeSessionId) {
+          activeSessionId = claimed.workspace.latestSnapshot.opencodeSessionId;
+        }
+      } else {
+        if (!deps.orchestrator.createWorkspace) {
+          throw ApplicationFailure.nonRetryable(
+            'createWorkspace activity is not configured',
+            'workspace_not_found',
+          );
+        }
+        const created = await deps.orchestrator.createWorkspace({
+          owner: workspaceOwner,
+          holder: runId,
+          ...(input.repo ? { repo: input.repo, baseBranch: input.baseBranch } : {}),
+        });
+        workspaceId = created.workspace.id;
+        workspaceLeaseId = created.lease?.leaseId;
+        workspaceSnapshotUrl = created.snapshotUrl;
+        workspaceSnapshotUploadUrl = created.snapshotUploadUrl;
+        workspaceHeartbeatUrl = created.heartbeatUrl;
+        if (created.leaseHeartbeatMs !== undefined) workspaceLeaseHeartbeatMs = created.leaseHeartbeatMs;
+        if (created.leaseTtlMs !== undefined) workspaceLeaseTtlMs = created.leaseTtlMs;
+        if (created.maxSnapshotBytes !== undefined) workspaceMaxSnapshotBytes = created.maxSnapshotBytes;
+      }
+    }
 
-        try {
-          if (!handle) {
-            handle = await deps.sandboxProvider.create({
-              workspaceKey: input.workspaceKey,
-              repo: input.repo,
-              baseBranch: input.baseBranch,
-              taskId,
-              ...(checkoutBranch !== input.baseBranch ? { checkoutBranch } : {}),
-              ...(source.bundleUrl ? { bundleUrl: source.bundleUrl, runKey: issued!.key } : {}),
+    const source = scratchOnly
+      ? {}
+      : await deps.orchestrator.sourceFor({
+          repo: input.repo,
+          branch: checkoutBranch,
+          ...(workspaceSnapshotBaseCommit ? { runId, baseCommit: workspaceSnapshotBaseCommit } : {}),
+        });
+
+    sandboxAttempts: for (let attempt = 0; attempt <= MAX_SANDBOX_RETRIES; attempt++) {
+      if (!resumedFromWait) {
+        collectedArtifacts.length = 0;
+        memoryCandidates = '';
+        verifyPassed = !coder || scratchOnly;
+        lastVerify = undefined;
+        completedRounds = 0;
+      }
+
+      try {
+        if (!handle) {
+          const lease = activityLease();
+          handle = await deps.sandboxProvider.create({
+            workspaceKey: input.workspaceKey,
+            ...(scratchOnly
+              ? { scratch: true }
+              : {
+                  repo: input.repo,
+                  baseBranch: input.baseBranch,
+                  ...(checkoutBranch !== input.baseBranch ? { checkoutBranch } : {}),
+                }),
+            taskId,
+            ...(workspaceId ? { workspaceId } : {}),
+            ...(workspaceSnapshotUrl ? { snapshotUrl: workspaceSnapshotUrl, runKey: issued!.key } : {}),
+            ...(source.bundleUrl ? { bundleUrl: source.bundleUrl, runKey: issued!.key } : {}),
+            ...(lease ? { workspaceLease: lease } : {}),
+          });
+          if (handle.opencodeSessionId && !activeSessionId) {
+            activeSessionId = handle.opencodeSessionId;
+          }
+          if (workspaceId && workspaceLeaseId && workspaceOwner && deps.orchestrator.heartbeatWorkspaceLease) {
+            await deps.orchestrator.heartbeatWorkspaceLease({
+              workspaceId,
+              owner: workspaceOwner,
+              leaseId: workspaceLeaseId,
+              ...(handle.sandboxQueue ? { sandboxQueue: handle.sandboxQueue } : {}),
+              worktreePath: handle.path,
             });
           }
+        }
 
-          if (!coder) {
-            while (!outcome) {
-              const before = await maybeWaitForReauth();
-              if (before === 'stopped') {
-                outcome = stoppedDuringRun(session, [...collectedArtifacts]);
-                break sandboxAttempts;
-              }
-              result = await execAgent(handle, spec);
-              if (session.stop.requested) {
-                outcome = stoppedDuringRun(session, [...collectedArtifacts]);
-                break sandboxAttempts;
-              }
-              const after = await maybeWaitForReauth();
-              if (after === 'stopped') {
-                outcome = stoppedDuringRun(session, [...collectedArtifacts]);
-                break sandboxAttempts;
-              }
-              const write = await maybeWriteApproval();
-              if (write.kind === 'stopped') {
-                outcome = outcomeFromWait(write.wait, write.pending, { artifacts: [...collectedArtifacts] });
-                break sandboxAttempts;
-              }
-              if (after === 'renewed' || write.kind === 'round') continue;
-              break;
+        if (!coder) {
+          while (!outcome) {
+            const before = await maybeWaitForReauth();
+            if (before === 'stopped') {
+              outcome = stoppedDuringRun(session, [...collectedArtifacts]);
+              break sandboxAttempts;
             }
+            result = await execAgent(handle, spec);
+            if (result.sessionId) activeSessionId = result.sessionId;
+            if (workspaceId && workspaceLeaseId && workspaceOwner && deps.orchestrator.heartbeatWorkspaceLease) {
+              await deps.orchestrator.heartbeatWorkspaceLease({
+                workspaceId,
+                owner: workspaceOwner,
+                leaseId: workspaceLeaseId,
+              });
+            }
+            if (session.stop.requested) {
+              outcome = stoppedDuringRun(session, [...collectedArtifacts]);
+              break sandboxAttempts;
+            }
+            const after = await maybeWaitForReauth();
+            if (after === 'stopped') {
+              outcome = stoppedDuringRun(session, [...collectedArtifacts]);
+              break sandboxAttempts;
+            }
+            const write = await maybeWriteApproval();
+            if (write.kind === 'stopped') {
+              outcome = outcomeFromWait(write.wait, write.pending, { artifacts: [...collectedArtifacts] });
+              break sandboxAttempts;
+            }
+            if (after === 'renewed' || write.kind === 'round') continue;
             break;
           }
+          break;
+        }
 
-          coderWork: while (!outcome) {
-            for (let round = 1; round <= maxAttempts; round++) {
-              if (session.stop.requested) {
-                outcome = stoppedDuringRun(session, [...collectedArtifacts]);
-                break sandboxAttempts;
-              }
-              const before = await maybeWaitForReauth();
-              if (before === 'stopped') {
-                outcome = stoppedDuringRun(session, [...collectedArtifacts]);
-                break sandboxAttempts;
-              }
-              completedRounds = round;
-              const roundSpec =
-                round === 1 || !lastVerify ? spec : buildRetrySpec(spec, round, maxAttempts, lastVerify);
-              try {
-                result = await execAgent(handle, roundSpec);
-              } catch (error) {
-                if (resumedFromWait && isSandboxUnavailableError(error)) {
-                  throw ApplicationFailure.nonRetryable(
-                    'sandbox shard was lost while waiting for a human answer',
-                    'SandboxLostDuringWait',
-                  );
-                }
-                throw error;
-              }
-              collectedArtifacts.push(...result.artifacts);
-              if (result.memoryCandidates) {
-                memoryCandidates = truncateHeadTail(
-                  memoryCandidates ? `${memoryCandidates}\n\n${result.memoryCandidates}` : result.memoryCandidates,
-                  MAX_MEMORY_CANDIDATE_CHARS,
+        coderWork: while (!outcome) {
+          for (let round = 1; round <= maxAttempts; round++) {
+            if (session.stop.requested) {
+              outcome = stoppedDuringRun(session, [...collectedArtifacts]);
+              break sandboxAttempts;
+            }
+            const before = await maybeWaitForReauth();
+            if (before === 'stopped') {
+              outcome = stoppedDuringRun(session, [...collectedArtifacts]);
+              break sandboxAttempts;
+            }
+            completedRounds = round;
+            const roundSpec =
+              round === 1 || !lastVerify ? spec : buildRetrySpec(spec, round, maxAttempts, lastVerify);
+            try {
+              result = await execAgent(handle, roundSpec);
+            } catch (error) {
+              if (resumedFromWait && isSandboxUnavailableError(error)) {
+                throw ApplicationFailure.nonRetryable(
+                  'sandbox shard was lost while waiting for a human answer',
+                  'SandboxLostDuringWait',
                 );
               }
+              throw error;
+            }
+            if (result.sessionId) activeSessionId = result.sessionId;
+            if (workspaceId && workspaceLeaseId && workspaceOwner && deps.orchestrator.heartbeatWorkspaceLease) {
+              await deps.orchestrator.heartbeatWorkspaceLease({
+                workspaceId,
+                owner: workspaceOwner,
+                leaseId: workspaceLeaseId,
+              });
+            }
+            collectedArtifacts.push(...result.artifacts);
+            if (result.memoryCandidates) {
+              memoryCandidates = truncateHeadTail(
+                memoryCandidates ? `${memoryCandidates}\n\n${result.memoryCandidates}` : result.memoryCandidates,
+                MAX_MEMORY_CANDIDATE_CHARS,
+              );
+            }
 
-              if (result.patchRef) {
-                const verified = await deps.sandboxProvider.verify(handle, {
-                  workspaceKey: input.workspaceKey,
-                  ...(input.verifyCommands ? { commands: input.verifyCommands } : {}),
-                  ...(input.verifyCwd ? { cwd: input.verifyCwd } : {}),
-                });
-                collectedArtifacts.push(formatVerifyArtifact(round, maxAttempts, verified));
-                lastVerify = verified;
-                if (verified.passed) verifyPassed = true;
-              }
-
-              if (session.stop.requested) {
-                outcome = stoppedDuringRun(session, [...collectedArtifacts]);
-                break sandboxAttempts;
-              }
-
-              const after = await maybeWaitForReauth();
-              if (after === 'stopped') {
-                outcome = stoppedDuringRun(session, [...collectedArtifacts]);
-                break sandboxAttempts;
-              }
-              const write = await maybeWriteApproval();
-              if (write.kind === 'stopped') {
-                outcome = outcomeFromWait(write.wait, write.pending, {
-                  artifacts: [...collectedArtifacts],
-                  completedRounds,
-                  maxAttempts,
-                });
-                break sandboxAttempts;
-              }
-              // A renewed sign-in starts another round now. Otherwise a question in
-              // this round is handled next, and a write approval runs a round after that.
-              if (after === 'renewed') continue coderWork;
-
-              if (result.question && runtime.patched(ASK_HUMAN_WAIT_PATCH)) {
-                const pending: PendingQuestion = {
-                  reason: 'agent_question',
-                  question: result.question,
-                  ...(lastVerify ? { lastVerify } : {}),
-                };
-                const wait = await waitForHuman(pending);
-                if (wait.status !== 'answered') {
-                  outcome = outcomeFromWait(wait, pending, {
-                    artifacts: [...collectedArtifacts],
-                    completedRounds,
-                    maxAttempts,
-                  });
-                  break sandboxAttempts;
-                }
-                await afterAnswer(wait.answer);
-                continue coderWork;
-              }
-
-              if (write.kind === 'round') continue coderWork;
-
-              if (!result.patchRef) break coderWork;
-              if (verifyPassed) break coderWork;
+            if (result.patchRef) {
+              const lease = activityLease();
+              const verified = await deps.sandboxProvider.verify(handle!, {
+                workspaceKey: input.workspaceKey,
+                ...(input.verifyCommands ? { commands: input.verifyCommands } : {}),
+                ...(input.verifyCwd ? { cwd: input.verifyCwd } : {}),
+                ...(lease ? { workspaceLease: lease } : {}),
+              });
+              collectedArtifacts.push(formatVerifyArtifact(round, maxAttempts, verified));
+              lastVerify = verified;
+              if (verified.passed) verifyPassed = true;
             }
 
             if (session.stop.requested) {
@@ -896,62 +1131,194 @@ export async function runCodeAgentWorkflow(
               break sandboxAttempts;
             }
 
-            if (verifyPassed || !result.patchRef) break coderWork;
-
-            if (!runtime.patched(ASK_HUMAN_WAIT_PATCH)) break sandboxAttempts;
-
-            const pending: PendingQuestion = {
-              reason: 'verify_failed',
-              question: `驗證失敗（已嘗試 ${completedRounds}/${maxAttempts} 輪）`,
-              ...(lastVerify ? { lastVerify } : {}),
-            };
-            const wait = await waitForHuman(pending);
-            if (wait.status !== 'answered') {
-              outcome = outcomeFromWait(wait, pending, {
+            const after = await maybeWaitForReauth();
+            if (after === 'stopped') {
+              outcome = stoppedDuringRun(session, [...collectedArtifacts]);
+              break sandboxAttempts;
+            }
+            const write = await maybeWriteApproval();
+            if (write.kind === 'stopped') {
+              outcome = outcomeFromWait(write.wait, write.pending, {
                 artifacts: [...collectedArtifacts],
                 completedRounds,
                 maxAttempts,
               });
               break sandboxAttempts;
             }
-            await afterAnswer(wait.answer);
-          }
-          break;
-        } catch (error) {
-          if (resumedFromWait && handle && isSandboxUnavailableError(error)) {
-            throw ApplicationFailure.nonRetryable(
-              'sandbox shard was lost while waiting for a human answer',
-              'SandboxLostDuringWait',
-            );
-          }
-          if (attempt < MAX_SANDBOX_RETRIES && isSandboxUnavailableError(error) && !resumedFromWait) {
-            if (handle) {
-              const failed = handle;
-              handle = undefined;
-              await deps.sandboxProvider.kill(failed).catch(() => {});
+            // A renewed sign-in starts another round now. Otherwise a question in
+            // this round is handled next, and a write approval runs a round after that.
+            if (after === 'renewed') continue coderWork;
+
+            if (result.question && runtime.patched(ASK_HUMAN_WAIT_PATCH)) {
+              const pending: PendingQuestion = {
+                reason: 'agent_question',
+                question: result.question,
+                ...(lastVerify ? { lastVerify } : {}),
+              };
+              const wait = await waitForHuman(pending);
+              if (wait.status !== 'answered') {
+                outcome = outcomeFromWait(wait, pending, {
+                  artifacts: [...collectedArtifacts],
+                  completedRounds,
+                  maxAttempts,
+                });
+                break sandboxAttempts;
+              }
+              await afterAnswer(wait.answer);
+              continue coderWork;
             }
-            continue;
+
+            if (write.kind === 'round') continue coderWork;
+
+            if (!result.patchRef) break coderWork;
+            if (verifyPassed) break coderWork;
           }
-          throw error;
+
+          if (session.stop.requested) {
+            outcome = stoppedDuringRun(session, [...collectedArtifacts]);
+            break sandboxAttempts;
+          }
+
+          if (verifyPassed || !result.patchRef) break coderWork;
+
+          if (!runtime.patched(ASK_HUMAN_WAIT_PATCH)) break sandboxAttempts;
+
+          const pending: PendingQuestion = {
+            reason: 'verify_failed',
+            question: `驗證失敗（已嘗試 ${completedRounds}/${maxAttempts} 輪）`,
+            ...(lastVerify ? { lastVerify } : {}),
+          };
+          const wait = await waitForHuman(pending);
+          if (wait.status !== 'answered') {
+            outcome = outcomeFromWait(wait, pending, {
+              artifacts: [...collectedArtifacts],
+              completedRounds,
+              maxAttempts,
+            });
+            break sandboxAttempts;
+          }
+          await afterAnswer(wait.answer);
+        }
+        break;
+      } catch (error) {
+        if (isWorkspaceLostError(error)) {
+          lostWorktree = true;
+          const stepLabel = coder ? `${input.role} round ${Math.max(1, completedRounds)}` : input.role;
+          throw ApplicationFailure.nonRetryable(
+            `in-progress workspace worktree was lost during ${stepLabel}; previous chain-end snapshot preserved`,
+            'workspace_lost',
+          );
+        }
+        if (resumedFromWait && handle && isSandboxUnavailableError(error)) {
+          throw ApplicationFailure.nonRetryable(
+            'sandbox shard was lost while waiting for a human answer',
+            'SandboxLostDuringWait',
+          );
+        }
+        if (
+          attempt < MAX_SANDBOX_RETRIES &&
+          isSandboxUnavailableError(error) &&
+          !resumedFromWait &&
+          !parentOwnedHandle
+        ) {
+          if (handle) {
+            const failed = handle;
+            handle = undefined;
+            await deps.sandboxProvider.kill(failed).catch(() => {});
+          }
+          continue;
+        }
+        throw error;
+      }
+    }
+  } finally {
+    // Capture a chain-end snapshot before revoking the run key (snapshot upload authenticates with it),
+    // then revoke the key, release our own lease, and clean up the worktree.
+    // On snapshot failure (including snapshot_too_large), preserve the previous snapshot and still release.
+    await deps.nonCancellable(async () => {
+      if (
+        !delegatedLease &&
+        !lostWorktree &&
+        workspaceId &&
+        workspaceLeaseId &&
+        workspaceOwner &&
+        handle &&
+        workspaceSnapshotUploadUrl &&
+        deps.sandboxProvider.snapshot &&
+        deps.orchestrator.commitWorkspaceSnapshot
+      ) {
+        try {
+          let snapshotRunKey = issued?.key;
+          if (!snapshotRunKey) {
+            const tempIssued = await deps.orchestrator.issueRunKey({
+              runId,
+              ttlSeconds: 300,
+              maxTokens: 0,
+              mcp,
+            });
+            snapshotRunKey = tempIssued.key;
+          }
+          const snapshotLease: WorkspaceActivityLease | undefined =
+            workspaceHeartbeatUrl && workspaceLeaseId
+              ? {
+                  heartbeatUrl: workspaceHeartbeatUrl,
+                  leaseId: workspaceLeaseId,
+                  runKey: snapshotRunKey,
+                  intervalMs: workspaceLeaseHeartbeatMs,
+                }
+              : undefined;
+          const captured = await deps.sandboxProvider.snapshot(handle, {
+            workspaceKey: input.workspaceKey,
+            workspaceId,
+            leaseId: workspaceLeaseId,
+            snapshotUploadUrl: workspaceSnapshotUploadUrl,
+            runKey: snapshotRunKey,
+            ...(activeSessionId ? { sessionId: activeSessionId } : {}),
+            ...(input.repo ? { repo: input.repo, baseBranch: input.baseBranch } : {}),
+            ...(workspaceMaxSnapshotBytes ? { maxBytes: workspaceMaxSnapshotBytes } : {}),
+            ...(snapshotLease ? { workspaceLease: snapshotLease } : {}),
+          });
+          await deps.orchestrator.commitWorkspaceSnapshot({
+            workspaceId,
+            owner: workspaceOwner,
+            leaseId: workspaceLeaseId,
+            snapshot: captured,
+            ...(input.repo ? { repo: input.repo, baseBranch: input.baseBranch } : {}),
+          });
+        } catch (error) {
+          runtime.log.warn('workspace snapshot capture failed; keeping previous snapshot', {
+            workspaceId,
+            error: error instanceof Error ? error.message : String(error),
+          });
         }
       }
-  } finally {
-    // Also when the run is cancelled or fails: revoke the key before killing the sandbox
-    // so a failing kill activity never leaves the run key live until TTL expiry.
-    // Kill runs only here: killing while waiting would drop the handle-to-queue mapping.
-    await deps.nonCancellable(async () => {
-      usedTokens = (await deps.orchestrator.revokeRunKey({ runId, waiting: null })).usedTokens;
-      if (handle) {
+      const revoked = await deps.orchestrator.revokeRunKey({ runId, waiting: null });
+      usedTokens = Math.max(usedTokens, revoked.usedTokens);
+      if (!delegatedLease && workspaceId && workspaceLeaseId && workspaceOwner && deps.orchestrator.releaseWorkspaceLease) {
+        await deps.orchestrator
+          .releaseWorkspaceLease({
+            workspaceId,
+            owner: workspaceOwner,
+            leaseId: workspaceLeaseId,
+          })
+          .catch(() => {});
+      }
+      if (handle && !parentOwnedHandle) {
         await deps.sandboxProvider.kill(handle);
       }
     });
   }
 
-  if (outcome) return { ...outcome, usedTokens };
+  const workspaceMeta = {
+    ...(workspaceId ? { workspaceId } : {}),
+    ...(activeSessionId ? { sessionId: activeSessionId } : {}),
+  };
 
-  if (coder) {
+  if (outcome) return { ...outcome, ...workspaceMeta, usedTokens };
+
+  if (coder && !scratchOnly) {
     const noChanges = noChangesResult({ ...result, artifacts: collectedArtifacts }, usedTokens);
-    if (noChanges) return noChanges;
+    if (noChanges) return { ...noChanges, ...workspaceMeta };
 
     if (!verifyPassed) {
       const failedCmd = lastVerify?.failedCommand ?? 'unknown';
@@ -965,6 +1332,7 @@ export async function runCodeAgentWorkflow(
         summary: truncateHeadTail(`${header}${reason}`, MAX_FINAL_SUMMARY_CHARS),
         artifacts: collectedArtifacts,
         usedTokens,
+        ...workspaceMeta,
       };
     }
 
@@ -1026,7 +1394,8 @@ export async function runCodeAgentWorkflow(
         ...collectedArtifacts,
       ],
       usedTokens,
+      ...workspaceMeta,
     };
   }
-  return { ...result, usedTokens };
+  return { ...result, artifacts: coder ? collectedArtifacts : result.artifacts, usedTokens, ...workspaceMeta };
 }

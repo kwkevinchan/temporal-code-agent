@@ -1,7 +1,11 @@
 import type { AgentResult } from './config';
 import { truncateHeadTail } from './truncate';
 
-export type CodeAgentResult = AgentResult & { usedTokens?: number; reason?: string };
+export type CodeAgentResult = AgentResult & {
+  usedTokens?: number;
+  reason?: string;
+  workspaceId?: string;
+};
 
 /**
  * When the coder changed no file there is nothing to push: the run ends with

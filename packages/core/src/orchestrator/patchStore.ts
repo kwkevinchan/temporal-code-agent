@@ -16,8 +16,22 @@ export function configuredMaxPatchBytes(env: NodeJS.ProcessEnv = process.env): n
   return parseMaxPatchBytes(env.MAX_PATCH_BYTES);
 }
 
-export function newPatchRef(data: Buffer, maxBytes: number): PatchRef {
-  if (data.byteLength === 0 || !data.toString('utf8').trim()) {
+export type PatchSaveOptions = {
+  /** Overrides the default retention TTL for this entry (for example workspace snapshots). */
+  ttlMs?: number;
+  /** When true, allows arbitrary non-empty binary payloads without UTF-8 whitespace trimming checks. */
+  binary?: boolean;
+  /** Overrides the store-wide maxBytes limit for this entry (for example WORKSPACE_SNAPSHOT_MAX_BYTES). */
+  maxBytes?: number;
+};
+
+export type PatchReadOptions = {
+  /** Overrides the store-wide maxBytes validation bound when reading entries saved with a custom limit. */
+  maxBytes?: number;
+};
+
+export function newPatchRef(data: Buffer, maxBytes: number, options: Pick<PatchSaveOptions, 'binary'> = {}): PatchRef {
+  if (data.byteLength === 0 || (!options.binary && !data.toString('utf8').trim())) {
     throw new Error('empty patch');
   }
   if (data.byteLength > maxBytes) {
@@ -49,20 +63,24 @@ export function verifyPatchBytes(data: Buffer, ref: PatchRef): void {
 export type PatchStoreOptions = {
   dir?: string;
   maxBytes?: number;
+  now?: () => number;
 };
 
 /**
- * Stores coder patches on the orchestrator's local disk so patch payloads
- * never enter Temporal workflow history. Workflows pass only `{ id, bytes, sha256 }`.
+ * Stores coder patches and workspace snapshots on the orchestrator's local disk
+ * so payloads never enter Temporal workflow history. Workflows pass only `{ id, bytes, sha256 }`.
  */
 export class PatchStore {
   readonly dir: string;
   readonly maxBytes: number;
+  private readonly now: () => number;
+  private readonly customExpiry = new Map<string, number>();
   private lastSweepAt = 0;
 
   constructor(options: PatchStoreOptions = {}) {
     this.dir = options.dir ?? join(process.env.ORCHESTRATOR_DIR ?? '/tmp/orchestrator', 'patches');
     this.maxBytes = options.maxBytes ?? configuredMaxPatchBytes();
+    this.now = options.now ?? Date.now;
   }
 
   private filePath(id: string): string {
@@ -70,19 +88,22 @@ export class PatchStore {
     return join(this.dir, `${id}.patch`);
   }
 
-  async save(data: Buffer): Promise<PatchRef> {
-    const ref = newPatchRef(data, this.maxBytes);
+  async save(data: Buffer, options?: PatchSaveOptions): Promise<PatchRef> {
+    const ref = newPatchRef(data, options?.maxBytes ?? this.maxBytes, options);
     await mkdir(this.dir, { recursive: true });
     await writeFile(this.filePath(ref.id), data);
-    if (Date.now() - this.lastSweepAt > SWEEP_INTERVAL_MS) {
-      this.lastSweepAt = Date.now();
+    if (options?.ttlMs !== undefined) {
+      this.customExpiry.set(ref.id, this.now() + options.ttlMs);
+    }
+    if (this.now() - this.lastSweepAt > SWEEP_INTERVAL_MS) {
+      this.lastSweepAt = this.now();
       this.sweep().catch(() => {});
     }
     return ref;
   }
 
-  async readVerified(ref: PatchRef): Promise<Buffer> {
-    checkPatchRef(ref, this.maxBytes);
+  async readVerified(ref: PatchRef, options?: PatchReadOptions): Promise<Buffer> {
+    checkPatchRef(ref, options?.maxBytes ?? this.maxBytes);
     const data = await readFile(this.filePath(ref.id));
     verifyPatchBytes(data, ref);
     return data;
@@ -90,15 +111,25 @@ export class PatchStore {
 
   async remove(id: string): Promise<void> {
     if (!isPatchId(id)) return;
+    this.customExpiry.delete(id);
     await rm(this.filePath(id), { force: true });
   }
 
-  /** Removes patch files older than `maxAgeMs` left behind by failed or cancelled runs. */
-  async sweep(maxAgeMs = DEFAULT_MAX_AGE_MS, now = Date.now()): Promise<string[]> {
+  /** Removes patch files older than `maxAgeMs` (or past per-entry expiry) left behind by failed or cancelled runs. */
+  async sweep(maxAgeMs = DEFAULT_MAX_AGE_MS, now = this.now()): Promise<string[]> {
     const removed: string[] = [];
     for (const name of await readdir(this.dir).catch(() => [] as string[])) {
       if (!name.endsWith('.patch')) continue;
+      const id = name.slice(0, -'.patch'.length);
+      const customExp = this.customExpiry.get(id);
       const full = join(this.dir, name);
+      if (customExp !== undefined) {
+        if (customExp > now) continue;
+        this.customExpiry.delete(id);
+        await rm(full, { force: true });
+        removed.push(name);
+        continue;
+      }
       const info = await stat(full).catch(() => undefined);
       if (!info || now - info.mtimeMs < maxAgeMs) continue;
       await rm(full, { force: true });

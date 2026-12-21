@@ -13,11 +13,10 @@ export type AgentRunInput = {
   runKey: string;
   /** Orchestrator MCP gateway for this run. The run key is not embedded in the URL. */
   mcpUrl?: string;
-  /**
-   * Absolute directory of read-only reference repositories, outside the worktree.
-   * Set only when the orchestrator returned a repository list for this run.
-   */
+  /** Absolute directory of read-only reference repositories, outside the worktree. */
   refsDir?: string;
+  /** OpenCode session id to resume via `-s <sessionId>` (never `--continue`). */
+  sessionId?: string;
   /** Hard wall-clock limit in seconds. */
   maxSeconds: number;
   /** Optional abort signal from the Temporal activity context. */
@@ -29,6 +28,8 @@ export type AgentRunResult = {
   summary: string;
   /** One-line summaries of shell commands run by the agent. */
   bashLog: string[];
+  /** OpenCode session id observed in the JSON event stream. */
+  sessionId?: string;
 };
 
 /**
