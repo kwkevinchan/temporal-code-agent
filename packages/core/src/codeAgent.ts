@@ -506,7 +506,7 @@ export async function runCodeAgentWorkflow(
     return knownLinks;
   }
 
-  const WAIT_WORKSPACE_LEASE_TTL_MS = 15 * 60_000;
+  const WAIT_WORKSPACE_LEASE_TTL_MS = 25 * 60_000;
 
   const waitLeaseTtlMs = (): number => {
     const bounded = Math.max(workspaceLeaseTtlMs, WAIT_WORKSPACE_LEASE_TTL_MS);
@@ -515,7 +515,9 @@ export async function runCodeAgentWorkflow(
 
   const waitLeaseRenewMs = (): number => {
     const ttl = waitLeaseTtlMs();
-    return Math.max(workspaceLeaseHeartbeatMs, Math.min(DEFAULT_WAIT_TICK_MS, Math.floor((ttl * 2) / 3)));
+    // Keep renewal interval strictly below half of ttl so a single transient
+    // renewal failure still leaves room for the next tick before expiry.
+    return Math.max(workspaceLeaseHeartbeatMs, Math.min(DEFAULT_WAIT_TICK_MS, Math.floor((ttl * 2) / 5)));
   };
 
   async function waitForHuman(question: PendingQuestion): Promise<SharedWaitOutcome<HumanAnswer>> {
@@ -533,9 +535,10 @@ export async function runCodeAgentWorkflow(
     if (issued) {
       await revokeKey({ waiting: true, reason: pending.reason });
     }
-    // Switch the lease to a bounded wait TTL (15m default) renewed on a coarse 10m
-    // interval so workflow history stays small while a force-terminated workflow
-    // releases its lease within 15 minutes instead of staying busy for 12-24 hours.
+    // Switch the lease to a bounded wait TTL (25m default) renewed on a coarse 10m
+    // interval (< half the wait TTL) so workflow history stays small, a single failed
+    // renewal cannot drop the lease, and a force-terminated workflow releases its lease
+    // within 25 minutes instead of staying busy for 12-24 hours.
     await heartbeatWorkspaceLeaseNow(waitLeaseTtlMs());
     const tick = waitTick();
     const wait = await waitWithKind(runtime, {
@@ -563,14 +566,16 @@ export async function runCodeAgentWorkflow(
     }
   }
 
-  async function waitLeaseTick(): Promise<void> {
+  async function waitLeaseTick(): Promise<boolean> {
     try {
       await heartbeatWorkspaceLeaseNow(waitLeaseTtlMs());
+      return true;
     } catch (error) {
       runtime.log.warn('workspace lease renewal while waiting failed', {
         workspaceId,
         error: error instanceof Error ? error.message : String(error),
       });
+      return false;
     }
   }
 
@@ -586,7 +591,9 @@ export async function runCodeAgentWorkflow(
     const leaseInterval = waitLeaseRenewMs();
     if (!ticketAccepted) {
       return {
-        tick: waitLeaseTick,
+        tick: async () => {
+          await waitLeaseTick();
+        },
         tickIntervalMs: leaseInterval,
       };
     }
@@ -600,9 +607,13 @@ export async function runCodeAgentWorkflow(
       tickIntervalMs: interval,
       tick: async () => {
         const current = nowFn();
-        if (current - lastLeaseAt >= leaseInterval || current + interval - lastLeaseAt >= leaseTtl) {
-          lastLeaseAt = current;
-          await waitLeaseTick();
+        if (
+          current - lastLeaseAt >= leaseInterval ||
+          current + interval - lastLeaseAt > Math.floor(leaseTtl / 2)
+        ) {
+          if (await waitLeaseTick()) {
+            lastLeaseAt = current;
+          }
         }
         if (ticketInterval <= interval || current - lastRefreshAt >= ticketInterval) {
           lastRefreshAt = current;
