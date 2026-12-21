@@ -19,7 +19,7 @@ const round2PatchRef: PatchRef = {
 };
 
 const baseCoderInput = {
-  subagentType: 'coder',
+  role: 'coder',
   workspaceKey: 'billing',
   repo: 'owner/repo',
   baseBranch: 'main',
@@ -176,7 +176,7 @@ test('StatefulSetSandboxProvider fails over to another shard on SandboxShutdown 
   const result = await runCodeAgentWorkflow(
     [
       {
-        subagentType: 'researcher',
+        role: 'researcher',
         workspaceKey: 'billing',
         repo: 'owner/repo',
         baseBranch: 'main',
@@ -218,7 +218,7 @@ test('StatefulSetSandboxProvider fails over on HEARTBEAT timeout and stops after
   });
   const hb = makeDeps(hbProvider);
   const hbRes = await runCodeAgentWorkflow(
-    [{ subagentType: 'researcher', workspaceKey: 'billing', repo: 'owner/repo', baseBranch: 'main', spec: 'q' }],
+    [{ role: 'researcher', workspaceKey: 'billing', repo: 'owner/repo', baseBranch: 'main', spec: 'q' }],
     hb.deps,
   );
   assert.equal(pickedQueues.length, 2);
@@ -247,7 +247,7 @@ test('StatefulSetSandboxProvider fails over on HEARTBEAT timeout and stops after
   const dead = makeDeps(deadProvider);
   await assert.rejects(
     runCodeAgentWorkflow(
-      [{ subagentType: 'researcher', workspaceKey: 'billing', repo: 'owner/repo', baseBranch: 'main', spec: 'q' }],
+      [{ role: 'researcher', workspaceKey: 'billing', repo: 'owner/repo', baseBranch: 'main', spec: 'q' }],
       dead.deps,
     ),
     /Activity task timed out/,
@@ -336,4 +336,37 @@ test('StatefulSetSandboxProvider fails over coder verify loop after round 1 veri
     `new shard round count must restart from 1, got: ${verifyArtifacts[0].description}`,
   );
   assert.equal(calls.revoked.length, 1);
+});
+
+test('StatefulSetSandboxProvider.kill invokes cleanupWorkspace on the shard', async () => {
+  const cleanedPaths: string[] = [];
+  const provider = createStatefulSetSandboxProvider({
+    discoverSandboxes: async () => ['agent-sandbox-0'],
+    activitiesForQueue: () => ({
+      prepare: {
+        async prepareWorkspace() {
+          return { path: '/workspace/sessions/billing/task1', sha: 'abc' };
+        },
+      },
+      agent: {
+        async runAgent() {
+          return { summary: 'ok', artifacts: [] };
+        },
+      },
+      cleanup: {
+        async cleanupWorkspace(input) {
+          cleanedPaths.push(input.path);
+        },
+      },
+    }),
+  });
+
+  const handle = await provider.create({
+    workspaceKey: 'billing',
+    repo: 'o/r',
+    baseBranch: 'main',
+    taskId: 'task1',
+  });
+  await provider.kill(handle);
+  assert.deepEqual(cleanedPaths, ['/workspace/sessions/billing/task1']);
 });

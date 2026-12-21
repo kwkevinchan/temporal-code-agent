@@ -4,6 +4,7 @@ COPY package.json package-lock.json* tsconfig.base.json tsconfig.json ./
 COPY packages/core/package.json packages/core/tsconfig.json ./packages/core/
 COPY packages/sandbox-sts/package.json packages/sandbox-sts/tsconfig.json ./packages/sandbox-sts/
 COPY packages/grant-backstage/package.json packages/grant-backstage/tsconfig.json ./packages/grant-backstage/
+COPY packages/auth-keycloak/package.json packages/auth-keycloak/tsconfig.json ./packages/auth-keycloak/
 RUN npm ci --no-audit --no-fund
 COPY packages ./packages
 COPY entrypoint.mjs ./
@@ -19,6 +20,8 @@ COPY --from=build /app/packages/sandbox-sts/package.json /app/packages/sandbox-s
 COPY --from=build /app/packages/sandbox-sts/dist /app/packages/sandbox-sts/dist
 COPY --from=build /app/packages/grant-backstage/package.json /app/packages/grant-backstage/
 COPY --from=build /app/packages/grant-backstage/dist /app/packages/grant-backstage/dist
+COPY --from=build /app/packages/auth-keycloak/package.json /app/packages/auth-keycloak/
+COPY --from=build /app/packages/auth-keycloak/dist /app/packages/auth-keycloak/dist
 
 # Holds the LLM key and git credentials; pushes branches and opens PRs/MRs.
 FROM node:24-bookworm-slim AS orchestrator

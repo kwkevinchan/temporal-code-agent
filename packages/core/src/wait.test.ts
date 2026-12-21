@@ -3,8 +3,12 @@ import { test } from 'node:test';
 import type { SearchAttributes } from '@temporalio/workflow';
 import {
   askHumanKind,
+  createAskHumanSession,
+  createReauthSession,
   parseHumanAnswer,
   parseStopRun,
+  registerAskHumanHandlers,
+  registerReauthHandlers,
   runWaitLoop,
   waitWithKind,
   type SharedWaitState,
@@ -197,4 +201,56 @@ test('runWaitLoop with a tick wakes periodically and still honours answer, stop,
   } finally {
     Date.now = originalNow;
   }
+});
+
+test('registerAskHumanHandlers and registerReauthHandlers enforce update validators', () => {
+  const registered = new Map<
+    string,
+    { handler: (...args: unknown[]) => unknown; validator?: (...args: unknown[]) => void }
+  >();
+  const runtime: WaitRuntime = {
+    patched: () => true,
+    upsertSearchAttributes: () => {},
+    setHandler: (def, handler, options) => {
+      registered.set(def.name, { handler, validator: options?.validator });
+    },
+    condition: async () => false,
+    sleep: async () => {},
+    log: { info() {}, warn() {} },
+  };
+
+  const session = createAskHumanSession();
+  const reauthSession = createReauthSession(session.stop);
+  registerAskHumanHandlers(runtime, session);
+  registerReauthHandlers(runtime, reauthSession);
+
+  const invokeUpdate = (name: string, payload: unknown) => {
+    const entry = registered.get(name);
+    assert.ok(entry, `missing handler ${name}`);
+    entry.validator?.(payload);
+    return entry.handler(payload);
+  };
+
+  // humanAnswer rejected when not waiting or malformed
+  assert.throws(() => invokeUpdate('humanAnswer', { answer: '' }), /malformed/);
+  assert.throws(() => invokeUpdate('humanAnswer', { answer: 'approve' }), /not waiting/);
+
+  session.waiting = true;
+  assert.deepEqual(invokeUpdate('humanAnswer', { answer: 'approve', answeredBy: 'user:alice' }), {
+    accepted: true,
+  });
+  // duplicate answer rejected by validator
+  assert.throws(() => invokeUpdate('humanAnswer', { answer: 'second' }), /already answered/);
+
+  // stopRun rejects malformed or duplicate
+  assert.throws(() => invokeUpdate('stopRun', { reason: '   ' }), /malformed/);
+  assert.deepEqual(invokeUpdate('stopRun', { reason: 'done', stoppedBy: 'user:bob' }), { accepted: true });
+  assert.throws(() => invokeUpdate('stopRun', { reason: 'again' }), /already requested/);
+
+  // reauth rejects when not armed/waiting or malformed or duplicate
+  assert.throws(() => invokeUpdate('reauth', { ticket: '' }), /malformed/);
+  assert.throws(() => invokeUpdate('reauth', { ticket: 'jwe.token' }), /not awaiting reauth/);
+  reauthSession.armed = true;
+  assert.deepEqual(invokeUpdate('reauth', { ticket: 'jwe.token' }), { accepted: true });
+  assert.throws(() => invokeUpdate('reauth', { ticket: 'jwe.token2' }), /already received/);
 });

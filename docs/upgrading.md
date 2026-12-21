@@ -1,5 +1,18 @@
 # Upgrading
 
+## v0.1.x → Unreleased (Breaking Changes)
+
+> **Drain in-flight workflows before upgrading.** This release changes the `codeAgentWorkflow` input contract and replaces human-wait signals with validated Temporal Updates without backward replay patches. Existing `v0.1.x` runs cannot replay on the new worker code and must finish before deploying.
+
+1. **Update workflow callers (`role` and `delegation`)**:
+   - Rename `subagentType` to `role` (`"researcher"` or `"coder"`), including in GitHub Actions / GitLab CI revise triggers and custom dispatchers.
+   - Pass a single JSON object input (stringified JSON arguments are no longer accepted) and replace `aiChat` / `aiChatGrant` / `aiChatTicket` with `delegation: { requestedBy?, approvedBy?, grant?, ticket? }`.
+2. **Switch Backstage controls from signals to Updates**:
+   - In Backstage `app-config.yaml`, move `humanAnswer`, `stopRun`, and (if token exchange is enabled) `reauth` from `temporal.control.allowedSignals` to `temporal.control.allowedUpdates`.
+   - Update your `TemporalWorkflow` catalog entity to match [`examples/backstage/entities.yaml`](../examples/backstage/entities.yaml) (`spec.messages.updates`, `spec.approval.*.kind: update`, and optional `spec.contract`).
+3. **Install `@temporal-code-agent/auth-keycloak` when `TOKEN_EXCHANGE_ENABLED=true`**:
+   - Keycloak OAuth2 and Backstage `keycloak-bearer` exchange moved out of `@temporal-code-agent/core` into `@temporal-code-agent/auth-keycloak` (loaded automatically by `entrypoint.mjs` and included in the container image).
+
 ## v0.0.1 → v0.1.0
 
 ### 1. Required before upgrading: register Temporal search attributes (or disable upserts)

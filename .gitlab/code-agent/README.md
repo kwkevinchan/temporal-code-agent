@@ -27,7 +27,7 @@ When a merge request has the `code-agent-fix` label and its source branch starts
 
 | Field | Value |
 |---|---|
-| `subagentType` | `coder` |
+| `role` | `coder` |
 | `workspaceKey` | `mr-<iid>` (stable for later revisions of the same merge request) |
 | `repo` | `CI_PROJECT_PATH` |
 | `baseBranch` | merge request target branch |

@@ -265,9 +265,11 @@ export type PrepareInput = {
 };
 export type Prepared = { path: string; sha: string };
 
+export type AgentRole = 'researcher' | 'coder';
+
 export type RunAgentInput = {
   workspaceKey: string;
-  subagentType: 'researcher' | 'coder';
+  role: AgentRole;
   path: string;
   spec: string;
   llmBaseUrl: string;

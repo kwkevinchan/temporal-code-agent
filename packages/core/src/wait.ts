@@ -1,4 +1,9 @@
-import { defineQuery, defineSignal, type SearchAttributes } from '@temporalio/workflow';
+import {
+  ApplicationFailure,
+  defineQuery,
+  defineUpdate,
+  type SearchAttributes,
+} from '@temporalio/workflow';
 import { DEFAULT_WAIT_TICK_MS } from './config';
 import type { VerifyResult } from './config';
 import { truncateHeadTail } from './truncate';
@@ -28,12 +33,16 @@ export type StopRun = {
   stoppedBy?: string;
 };
 
-export const humanAnswer = defineSignal<[HumanAnswer]>('humanAnswer');
-export const stopRun = defineSignal<[StopRun]>('stopRun');
+export type UpdateAck = {
+  accepted: true;
+};
+
+export const humanAnswer = defineUpdate<UpdateAck, [HumanAnswer]>('humanAnswer');
+export const stopRun = defineUpdate<UpdateAck, [StopRun?]>('stopRun');
 export const pendingQuestion = defineQuery<PendingQuestion | undefined>('pendingQuestion');
 
 /** The initiator must sign in again. `ticket` is JWE ciphertext, never a plaintext token. */
-export type ReauthSignal = {
+export type ReauthUpdate = {
   ticket: string;
 };
 
@@ -44,7 +53,7 @@ export type PendingReauth = {
   at: string;
 };
 
-export const reauth = defineSignal<[ReauthSignal]>('reauth');
+export const reauth = defineUpdate<UpdateAck, [ReauthUpdate]>('reauth');
 export const pendingReauth = defineQuery<PendingReauth | undefined>('pendingReauth');
 
 export type WaitLog = {
@@ -54,12 +63,16 @@ export type WaitLog = {
 
 /**
  * Temporal primitives the wait loop needs. Injected so workflow tests can fake
- * signals, queries, timers, and search attributes without a test server.
+ * updates (including validators), queries, timers, and search attributes without a test server.
  */
 export type WaitRuntime = {
   patched: (id: string) => boolean;
   upsertSearchAttributes: (attrs: SearchAttributes) => void;
-  setHandler: (def: { name: string }, handler: (...args: unknown[]) => unknown) => void;
+  setHandler: (
+    def: { name: string },
+    handler: (...args: unknown[]) => unknown,
+    options?: { validator?: (...args: unknown[]) => void },
+  ) => void;
   condition: (fn: () => boolean, timeout?: number) => Promise<boolean>;
   sleep: (duration: number) => Promise<void>;
   log: WaitLog;
@@ -213,37 +226,61 @@ export function askHumanKind(approvers?: string[]): WaitKind {
   return { enter, leave };
 }
 
-/** Register ask_human query/signal plus the shared stopRun handler. */
+/**
+ * Register ask_human query and validated Updates (`humanAnswer`, `stopRun`).
+ * Validators reject malformed, out-of-state, or duplicate updates before they
+ * enter workflow history.
+ */
 export function registerAskHumanHandlers(runtime: WaitRuntime, session: AskHumanSession): void {
   runtime.setHandler(pendingQuestion, () => (session.waiting ? session.pending : undefined));
-  runtime.setHandler(humanAnswer, (payload: unknown) => {
-    const parsed = parseHumanAnswer(payload);
-    if (!parsed) {
-      runtime.log.info('humanAnswer ignored: malformed payload');
-      return;
-    }
-    if (!session.waiting) {
-      runtime.log.info('humanAnswer ignored: not waiting');
-      return;
-    }
-    if (session.answer !== undefined) {
-      runtime.log.info('humanAnswer ignored: already answered');
-      return;
-    }
-    session.answer = parsed;
-  });
-  runtime.setHandler(stopRun, (payload: unknown) => {
-    const parsed = parseStopRun(payload);
-    if (!parsed) {
-      runtime.log.info('stopRun ignored: malformed payload');
-      return;
-    }
-    if (session.stop.requested) return;
-    // Mutate in place so another wait sharing this object (re-login) sees the stop.
-    session.stop.requested = true;
-    session.stop.reason = parsed.reason;
-    session.stop.stoppedBy = parsed.stoppedBy;
-  });
+  runtime.setHandler(
+    humanAnswer,
+    (payload: unknown): UpdateAck => {
+      const parsed = parseHumanAnswer(payload);
+      if (!parsed) {
+        throw ApplicationFailure.nonRetryable('humanAnswer rejected: malformed payload', 'InvalidUpdate');
+      }
+      session.answer = parsed;
+      return { accepted: true };
+    },
+    {
+      validator: (payload: unknown) => {
+        if (!parseHumanAnswer(payload)) {
+          throw ApplicationFailure.nonRetryable('humanAnswer rejected: malformed payload', 'InvalidUpdate');
+        }
+        if (!session.waiting) {
+          throw ApplicationFailure.nonRetryable('humanAnswer rejected: workflow is not waiting', 'InvalidUpdate');
+        }
+        if (session.answer !== undefined) {
+          throw ApplicationFailure.nonRetryable('humanAnswer rejected: already answered', 'InvalidUpdate');
+        }
+      },
+    },
+  );
+  runtime.setHandler(
+    stopRun,
+    (payload: unknown): UpdateAck => {
+      const parsed = parseStopRun(payload);
+      if (!parsed) {
+        throw ApplicationFailure.nonRetryable('stopRun rejected: malformed payload', 'InvalidUpdate');
+      }
+      // Mutate in place so another wait sharing this object (re-login) sees the stop.
+      session.stop.requested = true;
+      session.stop.reason = parsed.reason;
+      session.stop.stoppedBy = parsed.stoppedBy;
+      return { accepted: true };
+    },
+    {
+      validator: (payload: unknown) => {
+        if (!parseStopRun(payload)) {
+          throw ApplicationFailure.nonRetryable('stopRun rejected: malformed payload', 'InvalidUpdate');
+        }
+        if (session.stop.requested) {
+          throw ApplicationFailure.nonRetryable('stopRun rejected: stop already requested', 'InvalidUpdate');
+        }
+      },
+    },
+  );
 }
 
 export function reauthKind(): WaitKind {
@@ -257,7 +294,7 @@ export type ReauthSession = SharedWaitState<{ ticket: string }> & {
   pending: PendingReauth | undefined;
   /**
    * True for the whole re-login episode, including ticket validation between
-   * loop iterations, so a signal that arrives then is not dropped.
+   * loop iterations, so an update that arrives then is not dropped.
    */
   armed: boolean;
 };
@@ -271,32 +308,40 @@ export function createReauthSession(stop: AskHumanSession['stop']): ReauthSessio
   };
 }
 
-export function parseReauthSignal(payload: unknown): { ticket: string } | undefined {
+export function parseReauthUpdate(payload: unknown): { ticket: string } | undefined {
   if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) return undefined;
   const ticket = (payload as { ticket?: unknown }).ticket;
   if (typeof ticket !== 'string' || ticket.trim() === '') return undefined;
   return { ticket: ticket.trim() };
 }
 
-/** Register the re-login query and signal. Call this outside the wait. */
+/** Register the re-login query and validated Update (`reauth`). */
 export function registerReauthHandlers(runtime: WaitRuntime, session: ReauthSession): void {
   runtime.setHandler(pendingReauth, () => (session.waiting ? session.pending : undefined));
-  runtime.setHandler(reauth, (payload: unknown) => {
-    const parsed = parseReauthSignal(payload);
-    if (!parsed) {
-      runtime.log.info('reauth ignored: malformed payload');
-      return;
-    }
-    if (!session.armed && !session.waiting) {
-      runtime.log.info('reauth ignored: not waiting');
-      return;
-    }
-    if (session.answer !== undefined) {
-      runtime.log.info('reauth ignored: already received');
-      return;
-    }
-    session.answer = { ticket: parsed.ticket };
-  });
+  runtime.setHandler(
+    reauth,
+    (payload: unknown): UpdateAck => {
+      const parsed = parseReauthUpdate(payload);
+      if (!parsed) {
+        throw ApplicationFailure.nonRetryable('reauth rejected: malformed payload', 'InvalidUpdate');
+      }
+      session.answer = { ticket: parsed.ticket };
+      return { accepted: true };
+    },
+    {
+      validator: (payload: unknown) => {
+        if (!parseReauthUpdate(payload)) {
+          throw ApplicationFailure.nonRetryable('reauth rejected: malformed payload', 'InvalidUpdate');
+        }
+        if (!session.armed && !session.waiting) {
+          throw ApplicationFailure.nonRetryable('reauth rejected: workflow is not awaiting reauth', 'InvalidUpdate');
+        }
+        if (session.answer !== undefined) {
+          throw ApplicationFailure.nonRetryable('reauth rejected: ticket already received', 'InvalidUpdate');
+        }
+      },
+    },
+  );
 }
 
 export function appendHumanAnswer(spec: string, answer: HumanAnswer, maxChars: number): string {

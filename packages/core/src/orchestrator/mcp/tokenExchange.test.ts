@@ -4,16 +4,97 @@ import { LlmProxy } from '../proxy';
 import { orchestratorActivities } from '../activities';
 import { createMemoryOrchestratorStores, createPostgresOrchestratorStores } from '../store';
 import type { RunStore } from '../store/types';
-import { decryptTicket, encryptTicket, type TicketHeader, type TicketPayload } from './ticket';
+import { decryptTicket, encryptTicket, readJwtExp, type TicketHeader, type TicketPayload } from './ticket';
 import {
-  loadTokenExchangeConfig,
+  loadCoreTokenExchangeConfig,
   NO_USER_AUTH_MESSAGE,
   REAUTH_MESSAGE,
   TICKET_LIFETIME_SECONDS,
   TokenExchangeService,
-  TOKEN_EXCHANGE_GRANT,
-  ACCESS_TOKEN_TYPE,
+  TokenRequestError,
+  type TokenExchangeAdapter,
+  type TokenExchangeConfig,
 } from './tokenExchange';
+
+const TOKEN_EXCHANGE_GRANT = 'urn:ietf:params:oauth:grant-type:token-exchange';
+const ACCESS_TOKEN_TYPE = 'urn:ietf:params:oauth:token-type:access_token';
+
+function makeTestAdapter(fetchImpl: typeof fetch, now: () => number): TokenExchangeAdapter {
+  const post = async (body: URLSearchParams) => {
+    let res: Response;
+    try {
+      res = await fetchImpl('http://idp.example/token', {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
+        body,
+      });
+    } catch {
+      throw new TokenRequestError('token request failed', false);
+    }
+    if (!res.ok) {
+      let oauthError: string | undefined;
+      try {
+        const parsed = (await res.json()) as { error?: unknown };
+        if (typeof parsed.error === 'string') oauthError = parsed.error;
+      } catch {
+        // ignore
+      }
+      const isClient = res.status === 400 || res.status === 401;
+      const errCode = isClient ? oauthError : undefined;
+      throw new TokenRequestError(
+        `token request failed (${res.status})`,
+        errCode === 'invalid_grant' || errCode === 'invalid_token',
+        errCode,
+      );
+    }
+    return (await res.json()) as { access_token: string; refresh_token?: string; expires_in?: number };
+  };
+  return {
+    secrets: () => [CLIENT_SECRET],
+    async refreshToken(refreshToken) {
+      const data = await post(new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: refreshToken,
+        client_id: 'code-agent',
+        client_secret: CLIENT_SECRET,
+      }));
+      return {
+        accessToken: data.access_token,
+        ...(data.refresh_token ? { refreshToken: data.refresh_token } : {}),
+        ...(data.expires_in !== undefined ? { expiresIn: data.expires_in } : {}),
+      };
+    },
+    async exchangeToken(subjectToken, target) {
+      const body = new URLSearchParams({
+        grant_type: TOKEN_EXCHANGE_GRANT,
+        subject_token: subjectToken,
+        subject_token_type: ACCESS_TOKEN_TYPE,
+        audience: target.audience,
+        client_id: 'code-agent',
+        client_secret: CLIENT_SECRET,
+      });
+      if (target.scope) body.set('scope', target.scope);
+      const data = await post(body);
+      const expiresAt =
+        data.expires_in !== undefined ? Math.floor(now() / 1000) + data.expires_in : readJwtExp(data.access_token);
+      return { accessToken: data.access_token, ...(expiresAt !== undefined ? { expiresAt } : {}) };
+    },
+  };
+}
+
+function makeExchange(opts: {
+  config: TokenExchangeConfig;
+  runs: RunStore;
+  now: () => number;
+  fetchImpl: typeof fetch;
+}): TokenExchangeService {
+  return new TokenExchangeService({
+    config: opts.config,
+    adapter: makeTestAdapter(opts.fetchImpl, opts.now),
+    runs: opts.runs,
+    now: opts.now,
+  });
+}
 
 const KEY = Buffer.alloc(32, 9);
 const CLIENT_SECRET = 'client-secret-value';
@@ -75,40 +156,24 @@ async function seed(runs: RunStore, runId: string, ticket: string, trigger: 'use
   }));
 }
 
-test('loadTokenExchangeConfig is off by default and names each missing setting when on', () => {
-  assert.equal(loadTokenExchangeConfig({}), undefined);
-  assert.equal(loadTokenExchangeConfig({ TOKEN_EXCHANGE_ENABLED: 'false' }), undefined);
-  assert.throws(() => loadTokenExchangeConfig({ TOKEN_EXCHANGE_ENABLED: 'yes' }), /TOKEN_EXCHANGE_ENABLED/);
-  assert.throws(() => loadTokenExchangeConfig({ TOKEN_EXCHANGE_ENABLED: 'true' }), /TOKEN_EXCHANGE_KEY/);
+test('loadCoreTokenExchangeConfig is off by default and validates core ticket settings when on', () => {
+  assert.equal(loadCoreTokenExchangeConfig({}), undefined);
+  assert.equal(loadCoreTokenExchangeConfig({ TOKEN_EXCHANGE_ENABLED: 'false' }), undefined);
+  assert.throws(() => loadCoreTokenExchangeConfig({ TOKEN_EXCHANGE_ENABLED: 'yes' }), /TOKEN_EXCHANGE_ENABLED/);
+  assert.throws(() => loadCoreTokenExchangeConfig({ TOKEN_EXCHANGE_ENABLED: 'true' }), /TOKEN_EXCHANGE_KEY/);
   assert.throws(
-    () => loadTokenExchangeConfig({ TOKEN_EXCHANGE_ENABLED: 'true', TOKEN_EXCHANGE_KEY: Buffer.alloc(16).toString('base64') }),
+    () => loadCoreTokenExchangeConfig({ TOKEN_EXCHANGE_ENABLED: 'true', TOKEN_EXCHANGE_KEY: Buffer.alloc(16).toString('base64') }),
     /TOKEN_EXCHANGE_KEY/,
   );
-  assert.throws(
-    () =>
-      loadTokenExchangeConfig({
-        TOKEN_EXCHANGE_ENABLED: 'true',
-        TOKEN_EXCHANGE_KEY: KEY.toString('base64'),
-      }),
-    /TOKEN_EXCHANGE_TOKEN_URL/,
-  );
-  const fromRealm = loadTokenExchangeConfig({
+  const cfg = loadCoreTokenExchangeConfig({
     TOKEN_EXCHANGE_ENABLED: 'true',
     TOKEN_EXCHANGE_KEY: KEY.toString('base64'),
-    TOKEN_EXCHANGE_BASE_URL: 'https://idp.example.com',
-    TOKEN_EXCHANGE_REALM: 'my realm',
-    TOKEN_EXCHANGE_CLIENT_ID: 'code-agent',
-    TOKEN_EXCHANGE_CLIENT_SECRET: CLIENT_SECRET,
     TOKEN_EXCHANGE_REFRESH_INTERVAL: '10m',
   });
-  assert.equal(
-    fromRealm?.tokenUrl,
-    'https://idp.example.com/realms/my%20realm/protocol/openid-connect/token',
-  );
-  assert.equal(fromRealm?.refreshIntervalMs, 600_000);
-  assert.equal(loadTokenExchangeConfig({ ...baseEnv, TOKEN_EXCHANGE_REFRESH_INTERVAL: '600' })?.refreshIntervalMs, 600_000);
+  assert.equal(cfg?.refreshIntervalMs, 600_000);
+  assert.equal(loadCoreTokenExchangeConfig({ ...baseEnv, TOKEN_EXCHANGE_REFRESH_INTERVAL: '600' })?.refreshIntervalMs, 600_000);
   assert.throws(
-    () => loadTokenExchangeConfig({ ...baseEnv, TOKEN_EXCHANGE_REFRESH_INTERVAL: '500ms' }),
+    () => loadCoreTokenExchangeConfig({ ...baseEnv, TOKEN_EXCHANGE_REFRESH_INTERVAL: '500ms' }),
     /at least 1 second/,
   );
 });
@@ -123,8 +188,8 @@ test('acceptTicket stores ciphertext and trigger only when the grant and header 
     runKeyStore: stores.runKeys,
     now: () => now,
   });
-  const exchange = new TokenExchangeService({
-    config: loadTokenExchangeConfig(baseEnv)!,
+  const exchange = makeExchange({
+    config: loadCoreTokenExchangeConfig(baseEnv)!,
     runs: stores.runs,
     now: () => now,
     fetchImpl: async () => jsonResponse({ access_token: 'unused-access' }),
@@ -349,8 +414,8 @@ test('token exchange sends audience and scope, caches, refreshes near expiry, an
     return jsonResponse({ access_token: UPSTREAM_TOKEN, expires_in: 120 });
   };
   const stores = createMemoryOrchestratorStores({ now: () => now });
-  const exchange = new TokenExchangeService({
-    config: loadTokenExchangeConfig(baseEnv)!,
+  const exchange = makeExchange({
+    config: loadCoreTokenExchangeConfig(baseEnv)!,
     runs: stores.runs,
     now: () => now,
     fetchImpl,
@@ -417,8 +482,8 @@ test('a failed refresh marks re-login and does not log the token', async () => {
       status: 400,
       headers: { 'content-type': 'application/json' },
     });
-  const exchange = new TokenExchangeService({
-    config: loadTokenExchangeConfig(baseEnv)!,
+  const exchange = makeExchange({
+    config: loadCoreTokenExchangeConfig(baseEnv)!,
     runs: stores.runs,
     now: () => now,
     fetchImpl,
@@ -491,8 +556,8 @@ async function assertSerializedRefresh(runs: RunStore, runId = 'wf-1/lock') {
     }
     return jsonResponse({ access_token: UPSTREAM_TOKEN, expires_in: 60 });
   };
-  const exchange = new TokenExchangeService({
-    config: loadTokenExchangeConfig(baseEnv)!,
+  const exchange = makeExchange({
+    config: loadCoreTokenExchangeConfig(baseEnv)!,
     runs,
     now: () => now,
     fetchImpl,
@@ -529,8 +594,8 @@ async function assertSerializedRefresh(runs: RunStore, runId = 'wf-1/lock') {
 test('acceptReauthTicket replaces ciphertext only when the header matches the run', async () => {
   const now = 1_700_000_000_000;
   const stores = createMemoryOrchestratorStores({ now: () => now });
-  const exchange = new TokenExchangeService({
-    config: loadTokenExchangeConfig(baseEnv)!,
+  const exchange = makeExchange({
+    config: loadCoreTokenExchangeConfig(baseEnv)!,
     runs: stores.runs,
     now: () => now,
     fetchImpl: async () => jsonResponse({ access_token: 'x' }),
@@ -621,8 +686,8 @@ test('a temporary token endpoint failure does not mark the run for re-login', as
     status === 0
       ? Promise.reject(new Error('network down'))
       : new Response(JSON.stringify({ error: 'server_error' }), { status, headers: { 'content-type': 'application/json' } });
-  const exchange = new TokenExchangeService({
-    config: loadTokenExchangeConfig(baseEnv)!,
+  const exchange = makeExchange({
+    config: loadCoreTokenExchangeConfig(baseEnv)!,
     runs: stores.runs,
     now: () => now,
     fetchImpl,
@@ -661,8 +726,8 @@ test('the wait tick refreshes on every tick, and ending the run drops its tokens
       headers: { 'content-type': 'application/json' },
     });
   };
-  const exchange = new TokenExchangeService({
-    config: loadTokenExchangeConfig(baseEnv)!,
+  const exchange = makeExchange({
+    config: loadCoreTokenExchangeConfig(baseEnv)!,
     runs: stores.runs,
     now: () => now,
     fetchImpl,
@@ -715,8 +780,8 @@ test('exchange rejected with invalid_token, invalid_grant, or invalid_request fo
       }
       return jsonResponse({ error: 'unexpected' }, 500);
     };
-    const exchange = new TokenExchangeService({
-      config: loadTokenExchangeConfig(baseEnv)!,
+    const exchange = makeExchange({
+      config: loadCoreTokenExchangeConfig(baseEnv)!,
       runs: stores.runs,
       now: () => now,
       fetchImpl,
@@ -751,8 +816,8 @@ test('exchange rejected with invalid_token, invalid_grant, or invalid_request fo
       }
       return jsonResponse({ access_token: UPSTREAM_TOKEN, expires_in: 120 });
     };
-    const exchange = new TokenExchangeService({
-      config: loadTokenExchangeConfig(baseEnv)!,
+    const exchange = makeExchange({
+      config: loadCoreTokenExchangeConfig(baseEnv)!,
       runs: stores.runs,
       now: () => now,
       fetchImpl,
@@ -781,8 +846,8 @@ test('exchange rejected with invalid_token, invalid_grant, or invalid_request fo
       calls.push(body.get('grant_type') ?? '');
       return jsonResponse({ error: 'invalid_client' }, 400);
     };
-    const exchange = new TokenExchangeService({
-      config: loadTokenExchangeConfig(baseEnv)!,
+    const exchange = makeExchange({
+      config: loadCoreTokenExchangeConfig(baseEnv)!,
       runs: stores.runs,
       now: () => now,
       fetchImpl,
@@ -813,8 +878,8 @@ test('exchange rejected with invalid_token, invalid_grant, or invalid_request fo
       }
       return jsonResponse({ error: 'invalid_request' }, 400);
     };
-    const exchange = new TokenExchangeService({
-      config: loadTokenExchangeConfig(baseEnv)!,
+    const exchange = makeExchange({
+      config: loadCoreTokenExchangeConfig(baseEnv)!,
       runs: stores.runs,
       now: () => now,
       fetchImpl,

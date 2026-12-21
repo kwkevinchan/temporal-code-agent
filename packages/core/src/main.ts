@@ -9,7 +9,12 @@ import {
 import { deriveMcpPublicUrl, emptyMcpGatewayConfig, loadMcpGatewayConfig } from './orchestrator/mcp/config';
 import { McpGateway } from './orchestrator/mcp/gateway';
 import { runContextFromStore } from './orchestrator/mcp/runContext';
-import { loadTokenExchangeConfig, TokenExchangeService } from './orchestrator/mcp/tokenExchange';
+import {
+  loadCoreTokenExchangeConfig,
+  TokenExchangeService,
+  type TokenExchangeAdapter,
+  type TokenExchangeConfig,
+} from './orchestrator/mcp/tokenExchange';
 import { createLlmAuthProvider } from './orchestrator/llmAuth';
 import { LlmProxy } from './orchestrator/proxy';
 import {
@@ -26,6 +31,10 @@ export type StartOrchestratorOptions = {
   workflowsPath?: string;
   /** Lazy loader for the GrantVerifier adapter when ASYNC_TASK_GRANT_SECRET is set. */
   loadGrantVerifier?: GrantVerifierFromEnvOptions['loadVerifier'];
+  /** Lazy loader for the TokenExchangeAdapter when TOKEN_EXCHANGE_ENABLED=true. */
+  loadTokenExchangeAdapter?: (
+    env: NodeJS.ProcessEnv,
+  ) => Promise<{ config: TokenExchangeConfig; adapter: TokenExchangeAdapter } | undefined>;
 };
 
 export async function startOrchestrator(options: StartOrchestratorOptions = {}): Promise<void> {
@@ -39,7 +48,22 @@ export async function startOrchestrator(options: StartOrchestratorOptions = {}):
   }
 
   // Fail before opening connections when the switch is on and a setting is missing or invalid.
-  const tokenExchangeConfig = loadTokenExchangeConfig(env);
+  const coreExchangeConfig = loadCoreTokenExchangeConfig(env);
+  let loadedExchange:
+    | { config: TokenExchangeConfig; adapter: TokenExchangeAdapter }
+    | undefined;
+  if (coreExchangeConfig) {
+    if (!options.loadTokenExchangeAdapter) {
+      throw new Error(
+        'TOKEN_EXCHANGE_ENABLED=true, but no TokenExchangeAdapter loader was configured. ' +
+          'Install @temporal-code-agent/auth-keycloak or pass loadTokenExchangeAdapter.',
+      );
+    }
+    loadedExchange = await options.loadTokenExchangeAdapter(env);
+    if (!loadedExchange) {
+      throw new Error('TOKEN_EXCHANGE_ENABLED=true, but loadTokenExchangeAdapter returned undefined');
+    }
+  }
 
   const connection = await NativeConnection.connect({
     address: env.TEMPORAL_ADDRESS ?? 'localhost:7233',
@@ -49,8 +73,12 @@ export async function startOrchestrator(options: StartOrchestratorOptions = {}):
   // The only process that sees the LLM key and the grant secret.
   const stores = await createOrchestratorStoresFromEnv(env);
   console.log(`Orchestrator store: ${stores.kind}`);
-  const exchange = tokenExchangeConfig
-    ? new TokenExchangeService({ config: tokenExchangeConfig, runs: stores.runs })
+  const exchange = loadedExchange
+    ? new TokenExchangeService({
+        config: loadedExchange.config,
+        adapter: loadedExchange.adapter,
+        runs: stores.runs,
+      })
     : undefined;
   const llmPublicUrl = env.LLM_PUBLIC_URL ?? 'http://orchestrator:8080/v1';
   const repoOn = repoAccessEnabled(env);

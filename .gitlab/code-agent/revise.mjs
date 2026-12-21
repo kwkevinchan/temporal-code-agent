@@ -345,7 +345,7 @@ async function main() {
   const mrUrl = projectUrl ? `${projectUrl}/-/merge_requests/${iid}` : '';
   const spec = buildSpec({ url: mrUrl, reviews, ci, emptyNote: EMPTY_NOTE });
   const input = {
-    subagentType: 'coder',
+    role: 'coder',
     workspaceKey: `mr-${iid}`,
     repo,
     baseBranch: target,

@@ -22,7 +22,8 @@ import { MCP_PROTOCOL_VERSION } from './limits';
 import { parseMcpGatewayConfig } from './config';
 import { McpGateway } from './gateway';
 import { runContextFromStore } from './runContext';
-import { encryptTicket } from './ticket';
+import { encryptTicket, readJwtExp } from './ticket';
+import { TokenRequestError, type TokenExchangeAdapter } from './tokenExchange';
 import { NO_USER_AUTH_MESSAGE, REAUTH_MESSAGE } from './tokenExchange';
 
 const TOKEN = 'static-token-value';
@@ -220,6 +221,93 @@ function up(name: string, url: string, tools: string[], extra: Record<string, un
   };
 }
 
+function makeTestExchangeAdapter(
+  env: NodeJS.ProcessEnv,
+  fetchImpl: typeof fetch = fetch,
+  now: () => number = Date.now,
+): TokenExchangeAdapter | undefined {
+  if (env.TOKEN_EXCHANGE_ENABLED !== 'true') return undefined;
+  const tokenUrl = env.TOKEN_EXCHANGE_TOKEN_URL ?? 'http://idp.example/token';
+  const clientId = env.TOKEN_EXCHANGE_CLIENT_ID ?? 'code-agent';
+  const clientSecret = env.TOKEN_EXCHANGE_CLIENT_SECRET ?? 'client-secret-value';
+  const post = async (body: URLSearchParams) => {
+    const res = await fetchImpl(tokenUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
+      body,
+    });
+    if (!res.ok) {
+      let oauthError: string | undefined;
+      try {
+        const parsed = (await res.json()) as { error?: unknown };
+        if (typeof parsed.error === 'string') oauthError = parsed.error;
+      } catch {
+        // ignore
+      }
+      throw new TokenRequestError(
+        `token request failed (${res.status})`,
+        oauthError === 'invalid_grant' || oauthError === 'invalid_token',
+        oauthError,
+      );
+    }
+    return (await res.json()) as { access_token: string; refresh_token?: string; expires_in?: number };
+  };
+  return {
+    secrets: () => [clientSecret],
+    async refreshToken(refreshToken) {
+      const data = await post(
+        new URLSearchParams({
+          grant_type: 'refresh_token',
+          refresh_token: refreshToken,
+          client_id: clientId,
+          client_secret: clientSecret,
+        }),
+      );
+      return {
+        accessToken: data.access_token,
+        ...(data.refresh_token ? { refreshToken: data.refresh_token } : {}),
+        ...(data.expires_in !== undefined ? { expiresIn: data.expires_in } : {}),
+      };
+    },
+    async exchangeToken(subjectToken, target) {
+      const body = new URLSearchParams({
+        grant_type: 'urn:ietf:params:oauth:grant-type:token-exchange',
+        subject_token: subjectToken,
+        subject_token_type: 'urn:ietf:params:oauth:token-type:access_token',
+        audience: target.audience,
+        client_id: clientId,
+        client_secret: clientSecret,
+      });
+      if (target.scope) body.set('scope', target.scope);
+      const data = await post(body);
+      const expiresAt =
+        data.expires_in !== undefined
+          ? Math.floor(now() / 1000) + data.expires_in
+          : readJwtExp(data.access_token);
+      return { accessToken: data.access_token, ...(expiresAt !== undefined ? { expiresAt } : {}) };
+    },
+    async exchangeSecondaryToken(keycloakToken, refreshUrl) {
+      const res = await fetchImpl(refreshUrl, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${keycloakToken}` },
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!res.ok) throw new Error(`Backstage token exchange failed (${res.status})`);
+      const body = (await res.json()) as {
+        backstageIdentity?: { token?: string; expiresInSeconds?: number };
+      };
+      const token = body.backstageIdentity?.token;
+      if (!token) throw new Error('missing backstageIdentity.token');
+      const expiresAt =
+        readJwtExp(token) ??
+        (body.backstageIdentity?.expiresInSeconds
+          ? Math.floor(now() / 1000) + body.backstageIdentity.expiresInSeconds
+          : undefined);
+      return { token, expiresAt };
+    },
+  };
+}
+
 async function startStack(opts: {
   upstreams: Array<Record<string, unknown>>;
   access?: unknown;
@@ -247,6 +335,7 @@ async function startStack(opts: {
     calls: stores.mcpCalls,
     env,
     runStore: stores.runs,
+    exchangeAdapter: makeTestExchangeAdapter(env, opts.fetchImpl, opts.now),
     now: opts.now,
     fetchImpl: opts.fetchImpl,
     maxRequestBytes: opts.maxRequestBytes,

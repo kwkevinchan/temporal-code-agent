@@ -15,13 +15,13 @@ description: 把讀程式、寫程式的工作派給後台的程式 Agent（rese
 ## 派工步驟
 
 1. 湊齊 `repo`、`baseBranch`、`spec`。缺任何一項就先問使用者，不要猜。
-2. 用文字列出 subagentType、repo、baseBranch、spec 摘要，**等使用者確認後**才啟動。
+2. 用文字列出 role、repo、baseBranch、spec 摘要，**等使用者確認後**才啟動。
 3. 呼叫 `temporal:start-workflow`：
    - `entityRef`: `temporalworkflow:default/code-agent`
-   - `workflowId`: `<workspaceKey>-<subagentType>-<n>`，例如 `billing-coder-1`；同一個工作區再派一次時 n 加 1。
+   - `workflowId`: `<workspaceKey>-<role>-<n>`，例如 `billing-coder-1`；同一個工作區再派一次時 n 加 1。
    - `args`: 直接給 JSON 物件，**不要轉成字串**。
-     對：`"args": { "subagentType": "coder", "workspaceKey": "billing", "repo": "owner/name", "baseBranch": "main", "spec": "..." }`
-     錯：`"args": "{\"subagentType\": \"coder\", ...}"`
+     對：`"args": { "role": "coder", "workspaceKey": "billing", "repo": "owner/name", "baseBranch": "main", "spec": "..." }`
+     錯：`"args": "{\"role\": \"coder\", ...}"`
    - 要在既有 PR 上繼續修時加 `targetBranch`（必須是 `code-agent/*`）。此時 `baseBranch` 請設為既有 PR 的 base。
      可選 `maxRevisions`（預設 3，上限 10）。
 4. `workspaceKey` 只用小寫英數與 `-`，同一件工作（含後續修正）沿用同一個。

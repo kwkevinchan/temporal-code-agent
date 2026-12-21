@@ -354,7 +354,7 @@ function workflowRunPullRequests(event, repository) {
 
 function buildInput({ repository, number, base, head, spec }) {
   const input = {
-    subagentType: 'coder',
+    role: 'coder',
     workspaceKey: `pr-${number}`,
     repo: repository,
     baseBranch: base,

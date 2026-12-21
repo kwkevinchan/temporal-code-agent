@@ -37,7 +37,7 @@ jobs:
           WORKFLOW_ID="issue-${ISSUE_NUMBER}-coder-${GITHUB_RUN_ID}"
           PAYLOAD=$(node -e '
             const payload = {
-              subagentType: "coder",
+              role: "coder",
               workspaceKey: `issue-${process.env.ISSUE_NUMBER}`,
               repo: process.env.REPO_NAME,
               baseBranch: process.env.BASE_BRANCH,

@@ -1,0 +1,17 @@
+{
+  "name": "@temporal-code-agent/auth-keycloak",
+  "version": "0.0.1",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "commonjs",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test \"dist/**/*.test.js\""
+  },
+  "dependencies": {
+    "@temporal-code-agent/core": "0.0.1"
+  }
+}

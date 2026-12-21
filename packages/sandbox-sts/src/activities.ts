@@ -21,6 +21,7 @@ import { createAgentRunner } from './openCodeRunner';
 import { runVerify } from './verify';
 import {
   changedFiles,
+  cleanupWorktree,
   lockFile,
   prepare,
   syncReferenceRepos,
@@ -117,12 +118,18 @@ export function createSandboxActivities(deps: SandboxActivitiesDeps = {}) {
       return prepare(input);
     },
 
+    async cleanupWorkspace(input: { path: string }): Promise<void> {
+      await cleanupWorktree(input.path);
+    },
+
     async verifyWorkspace(input: VerifyInput): Promise<VerifyResult> {
       const context = getContext();
       const stopHeartbeat = startHeartbeat(context, 'verifying', heartbeatMs);
       try {
-        const result = await withLock(resolveLockFile(input.workspaceKey), () =>
-          runVerify(input, { signal: context.cancellationSignal }),
+        const result = await withLock(
+          resolveLockFile(input.workspaceKey),
+          () => runVerify(input, { signal: context.cancellationSignal }),
+          context.cancellationSignal,
         );
         if (context.cancellationSignal.aborted) {
           throw ApplicationFailure.retryable('sandbox worker shutting down', 'SandboxShutdown');
@@ -135,7 +142,7 @@ export function createSandboxActivities(deps: SandboxActivitiesDeps = {}) {
     },
 
     async runAgent(input: RunAgentInput): Promise<AgentResult> {
-      const writes = input.subagentType === 'coder';
+      const writes = input.role === 'coder';
       const context = getContext();
       const stopHeartbeat = startHeartbeat(context, 'running', heartbeatMs);
 
@@ -147,25 +154,29 @@ export function createSandboxActivities(deps: SandboxActivitiesDeps = {}) {
       try {
         const runner = getRunner();
         // Same workspaceKey queues here: whoever holds the flock runs.
-        const runResult = await withLock(resolveLockFile(input.workspaceKey), async () => {
-          const refs = await syncReferenceRepos({
-            workspaceKey: input.workspaceKey,
-            taskId: basename(input.path),
-            llmBaseUrl: input.llmBaseUrl,
-            runKey: input.runKey,
-          });
-          return runner.run({
-            workdir: input.path,
-            spec: input.spec,
-            role: writes ? 'coder' : 'researcher',
-            llmBaseUrl: input.llmBaseUrl,
-            runKey: input.runKey,
-            ...(input.mcpUrl ? { mcpUrl: input.mcpUrl } : {}),
-            ...(refs.enabled && refs.dir ? { refsDir: refs.dir } : {}),
-            maxSeconds: input.maxSeconds,
-            signal: context.cancellationSignal,
-          });
-        });
+        const runResult = await withLock(
+          resolveLockFile(input.workspaceKey),
+          async () => {
+            const refs = await syncReferenceRepos({
+              workspaceKey: input.workspaceKey,
+              taskId: basename(input.path),
+              llmBaseUrl: input.llmBaseUrl,
+              runKey: input.runKey,
+            });
+            return runner.run({
+              workdir: input.path,
+              spec: input.spec,
+              role: writes ? 'coder' : 'researcher',
+              llmBaseUrl: input.llmBaseUrl,
+              runKey: input.runKey,
+              ...(input.mcpUrl ? { mcpUrl: input.mcpUrl } : {}),
+              ...(refs.enabled && refs.dir ? { refsDir: refs.dir } : {}),
+              maxSeconds: input.maxSeconds,
+              signal: context.cancellationSignal,
+            });
+          },
+          context.cancellationSignal,
+        );
         const summary = truncateHeadTail(runResult.summary, 2000);
         if (writes) {
           const artifacts = runResult.bashLog.map(line => ({ name: 'bash', description: line }));
@@ -200,4 +211,4 @@ export function createSandboxActivities(deps: SandboxActivitiesDeps = {}) {
   };
 }
 
-export const { prepareWorkspace, verifyWorkspace, runAgent } = createSandboxActivities();
+export const { prepareWorkspace, verifyWorkspace, runAgent, cleanupWorkspace } = createSandboxActivities();

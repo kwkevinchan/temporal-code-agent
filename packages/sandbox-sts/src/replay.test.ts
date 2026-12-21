@@ -27,7 +27,7 @@ function buildReplayHistory(options: {
   };
 
   const input = {
-    subagentType: 'researcher',
+    role: 'researcher',
     workspaceKey: 'billing',
     repo: 'owner/repo',
     baseBranch: 'main',
@@ -112,6 +112,7 @@ function buildReplayHistory(options: {
     artifacts: [],
   });
   stepActivity('revokeRunKey', ORCHESTRATOR_QUEUE, { usedTokens: 123 });
+  stepActivity('cleanupWorkspace', options.scheduledSandboxQueue, null);
 
   const wtScheduled = push({
     eventType: EventType.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED,

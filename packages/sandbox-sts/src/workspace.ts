@@ -1,3 +1,4 @@
+import { ApplicationFailure } from '@temporalio/activity';
 import { createHash } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { createWriteStream } from 'node:fs';
@@ -235,21 +236,93 @@ async function checkoutReference(dest: string, marker: string, bundleUrl: string
   }
 }
 
-/** Runs `fn` while holding an flock; others with the same file queue up. */
-export async function withLock<T>(file: string, fn: () => Promise<T>): Promise<T> {
+/**
+ * Runs `fn` while holding an flock; others with the same file queue up.
+ * When `signal` aborts while waiting to acquire the lock, kills the `flock`
+ * waiter immediately and rejects without leaking a lock holder.
+ */
+export async function withLock<T>(file: string, fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (signal?.aborted) {
+    throw ApplicationFailure.retryable('aborted while waiting for workspace lock', 'SandboxShutdown');
+  }
   // `flock FILE sh -c 'echo held; read'` holds the lock until we close its stdin.
   const holder = spawn('flock', [file, 'sh', '-c', 'echo held; read _'], { stdio: ['pipe', 'pipe', 'inherit'] });
-  await new Promise<void>((resolve, reject) => {
-    holder.once('error', reject);
-    holder.stdout.once('data', () => resolve());
-    holder.once('exit', code => reject(new Error(`flock exited ${code}`)));
-  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const cleanup = () => {
+        signal?.removeEventListener('abort', onAbort);
+        holder.removeListener('error', onError);
+        holder.removeListener('exit', onExit);
+        holder.stdout.removeListener('data', onData);
+      };
+      const onError = (err: Error) => {
+        cleanup();
+        reject(err);
+      };
+      const onExit = (code: number | null) => {
+        cleanup();
+        reject(new Error(`flock exited ${code}`));
+      };
+      const onData = () => {
+        cleanup();
+        resolve();
+      };
+      const onAbort = () => {
+        cleanup();
+        holder.kill('SIGTERM');
+        reject(ApplicationFailure.retryable('aborted while waiting for workspace lock', 'SandboxShutdown'));
+      };
+      holder.once('error', onError);
+      holder.once('exit', onExit);
+      holder.stdout.once('data', onData);
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
+  } catch (error) {
+    holder.kill('SIGTERM');
+    throw error;
+  }
   try {
     return await fn();
   } finally {
-    holder.removeAllListeners('exit');
+    const exited = new Promise<void>(resolve => {
+      if (holder.exitCode !== null || holder.killed) {
+        resolve();
+        return;
+      }
+      holder.once('exit', () => resolve());
+    });
     holder.stdin.end('\n');
+    const killTimer = setTimeout(() => {
+      if (holder.exitCode === null) holder.kill('SIGTERM');
+    }, 2_000);
+    if (typeof killTimer.unref === 'function') killTimer.unref();
+    await exited;
+    clearTimeout(killTimer);
   }
+}
+
+/**
+ * Removes a task's worktree directory, source metadata, and reference repo
+ * directory (if present). Safe to call on cancellation or retry cleanup.
+ */
+export async function cleanupWorktree(worktreePath: string): Promise<void> {
+  const safeSessionsRoot = join(ROOT, 'sessions');
+  const resolved = join(worktreePath);
+  if (!resolved.startsWith(`${safeSessionsRoot}/`)) {
+    return;
+  }
+  const rel = resolved.slice(safeSessionsRoot.length + 1);
+  const parts = rel.split('/');
+  if (parts.length !== 2 || !KEY.test(parts[0]) || !KEY.test(parts[1])) {
+    return;
+  }
+  const [workspaceKey, taskId] = parts;
+  await run('chmod', ['-R', 'u+w', resolved]).catch(() => {});
+  await rm(resolved, { recursive: true, force: true }).catch(() => {});
+  await rm(join(safeSessionsRoot, workspaceKey, `${taskId}.source.json`), { force: true }).catch(() => {});
+  const refsDir = join(ROOT, 'refs', workspaceKey, taskId);
+  await run('chmod', ['-R', 'u+w', refsDir]).catch(() => {});
+  await rm(refsDir, { recursive: true, force: true }).catch(() => {});
 }
 
 export type WrittenPatch = {
