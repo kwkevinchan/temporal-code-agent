@@ -151,6 +151,7 @@ async function uploadSnapshotArchive(
 /** Starts the periodic heartbeat and the immediate `queued` beat. Caller clears it in `finally`. */
 function startHeartbeat(context: ActivityContextLike, phase: string, everyMs: number) {
   const timer = setInterval(() => context.heartbeat(phase), everyMs);
+  if (typeof timer.unref === 'function') timer.unref();
   context.heartbeat('queued');
   return () => clearInterval(timer);
 }
@@ -245,15 +246,17 @@ export function createSandboxActivities(deps: SandboxActivitiesDeps = {}) {
       const writes = input.role === 'coder';
       const context = getContext();
       const stopHeartbeat = startHeartbeat(context, 'running', heartbeatMs);
+      let chmodApplied = false;
 
-      await ensureWorktreeExists(input.path);
-
-      // Belt and braces for a read-only run: take write permission away from the files too.
-      if (!writes) {
-        await chmod(input.path, 0o555);
-        await spawnQuiet('chmod', ['-R', 'a-w', input.path]);
-      }
       try {
+        await ensureWorktreeExists(input.path);
+
+        // Belt and braces for a read-only run: take write permission away from the files too.
+        if (!writes) {
+          await chmod(input.path, 0o555);
+          await spawnQuiet('chmod', ['-R', 'a-w', input.path]);
+          chmodApplied = true;
+        }
         const runner = getRunner();
         // Same workspaceKey queues here: whoever holds the flock runs.
         const runResult = await withLock(
@@ -315,7 +318,9 @@ export function createSandboxActivities(deps: SandboxActivitiesDeps = {}) {
         return { summary, artifacts: [], ...sessionMeta };
       } finally {
         stopHeartbeat();
-        await spawnQuiet('chmod', ['-R', 'u+w', input.path]);
+        if (chmodApplied || writes) {
+          await spawnQuiet('chmod', ['-R', 'u+w', input.path]);
+        }
         await touch(input.path).catch(() => {});
       }
     },
