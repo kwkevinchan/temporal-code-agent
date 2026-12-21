@@ -75,12 +75,6 @@ export type WaitRuntime = {
   ) => void;
   condition: (fn: () => boolean, timeout?: number) => Promise<boolean>;
   sleep: (duration: number) => Promise<void>;
-  /**
-   * Optional cancellable sleep used for background timers (such as workspace lease
-   * heartbeats while a sandbox activity is running) without interfering with
-   * test runtimes that script `condition` for human waits.
-   */
-  sleepUntil?: (isDone: () => boolean, timeoutMs: number) => Promise<boolean>;
   log: WaitLog;
   /** Clock for the wait loop. Workflows use Temporal's `Date.now` when omitted. */
   now?: () => number;

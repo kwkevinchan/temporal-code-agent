@@ -224,6 +224,8 @@ function nonFastForwardFailure(branch: string, detail?: string): ApplicationFail
 /**
  * Applies the patch on `work`. Returns true when revise mode sees the patch already
  * on HEAD (idempotent activity retry) so the caller can skip commit/push.
+ * Falls back to `git apply --3way --index` so patches computed against an older
+ * snapshot `baseCommit` still apply cleanly when the base branch moved without conflicts.
  */
 async function applyPatch(
   work: string,
@@ -235,18 +237,30 @@ async function applyPatch(
   try {
     await execGit(work, ['apply', '--index', '--whitespace=nowarn', '-'], cred, { input: patch });
     return false;
-  } catch (error) {
-    if (!revise) throw error;
+  } catch {
+    if (revise) {
+      try {
+        await execGit(work, ['apply', '--reverse', '--check', '--whitespace=nowarn', '-'], cred, {
+          input: patch,
+        });
+        return true;
+      } catch {
+        // Fall through to 3-way apply before reporting PatchApplyFailed.
+      }
+    }
     try {
-      await execGit(work, ['apply', '--reverse', '--check', '--whitespace=nowarn', '-'], cred, {
-        input: patch,
-      });
-      return true;
-    } catch {
-      throw ApplicationFailure.nonRetryable(
-        `patch does not apply on ${branch}: ${truncateHeadTail((error as Error).message, 800)}`,
-        'PatchApplyFailed',
-      );
+      await execGit(work, ['apply', '--3way', '--index', '--whitespace=nowarn', '-'], cred, { input: patch });
+      return false;
+    } catch (threeWayError) {
+      await execGit(work, ['reset', '--hard', 'HEAD'], cred).catch(() => {});
+      await execGit(work, ['clean', '-fd'], cred).catch(() => {});
+      if (revise) {
+        throw ApplicationFailure.nonRetryable(
+          `patch does not apply on ${branch}: ${truncateHeadTail((threeWayError as Error).message, 800)}`,
+          'PatchApplyFailed',
+        );
+      }
+      throw threeWayError;
     }
   }
 }

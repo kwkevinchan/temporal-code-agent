@@ -1,5 +1,11 @@
 import { strict as assert } from 'node:assert';
+import { execFile } from 'node:child_process';
+import { mkdtempSync } from 'node:fs';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
+import { promisify } from 'node:util';
 import { ApplicationFailure, CancelledFailure } from '@temporalio/workflow';
 import { runCodeAgentWorkflow, type CodeAgentWorkflowDeps } from '../codeAgent';
 import { readInput } from '../input';
@@ -7,9 +13,14 @@ import { FakeSandboxProvider } from '../sandbox/fakeProvider';
 import type { WaitRuntime } from '../wait';
 import { isWorkspaceError, isWorkspaceLostError } from '../workspaceTypes';
 import { orchestratorActivities } from './activities';
+import { pushPatch } from './git';
+import type { GitHost } from './gitHost';
 import { LlmProxy } from './proxy';
+import { authorizeBundleBaseCommit } from './repoAccess';
 import { createMemoryOrchestratorStores } from './store';
 import { parseWorkspaceConfig, WorkspaceError, WorkspaceService } from './workspace';
+
+const run = promisify(execFile);
 
 const DAY_MS = 24 * 3600_000;
 
@@ -664,8 +675,8 @@ test('runCodeAgentWorkflow handles scratch workspace, parent-delegated lease + h
   await stores.close();
 });
 
-test('runCodeAgentWorkflow renews workspace lease continuously during a 5-minute exec activity with 2-minute TTL', async () => {
-  let clock = 1_750_000_000_000;
+test('long 5-minute exec renews workspace lease via sandbox HTTP heartbeat endpoint without adding workflow heartbeat loops', async () => {
+  let clock = Date.now();
   const stores = createMemoryOrchestratorStores({ now: () => clock });
   const service = new WorkspaceService({
     workspaces: stores.workspaces,
@@ -676,9 +687,39 @@ test('runCodeAgentWorkflow renews workspace lease continuously during a 5-minute
       leaseHeartbeatMs: 30_000,
     },
   });
+  const resolveOwner = async (runId: string) => {
+    const run = await stores.runs.find(runId, { includeExpired: true });
+    if (!run || !run.verified || !run.initiator) throw new WorkspaceError('workspace_not_found', 'missing owner');
+    return run.initiator;
+  };
+  const proxy = new LlmProxy({
+    upstreamBaseUrl: 'http://127.0.0.1:1/v1',
+    upstreamKey: 'sk-test',
+    model: 'test',
+    now: () => clock,
+    runKeyStore: stores.runKeys,
+    workspaceSnapshots: {
+      save: async ({ runId, workspaceId, leaseId, data }) => {
+        const owner = await resolveOwner(runId);
+        await service.verifyLease({ workspaceId, owner, leaseId });
+        return service.storeSnapshotBlob(data);
+      },
+      readLatest: async ({ runId, workspaceId }) => {
+        const owner = await resolveOwner(runId);
+        const latest = await service.readLatestSnapshot(workspaceId, owner);
+        return latest?.archive;
+      },
+      heartbeat: async ({ runId, workspaceId, leaseId }) => {
+        const owner = await resolveOwner(runId);
+        return service.heartbeatLease({ workspaceId, owner, leaseId });
+      },
+    },
+  });
+  const port = await proxy.listen(0, '127.0.0.1');
+  const publicUrl = `http://127.0.0.1:${port}/v1`;
   const activities = orchestratorActivities(
-    undefined,
-    'http://orchestrator:8080/v1',
+    proxy,
+    publicUrl,
     {
       async verify(args) {
         return {
@@ -700,46 +741,28 @@ test('runCodeAgentWorkflow renews workspace lease continuously during a 5-minute
     service,
   );
 
-  // Controllable timer queue simulating Temporal's `condition(isDone, timeoutMs)` advancing workflow time.
-  const pendingTimers: Array<{ resolve: (woke: boolean) => void; isDone: () => boolean; durationMs: number }> = [];
-  let heartbeatCount = 0;
+  let workflowHeartbeatCount = 0;
+  let httpHeartbeatCount = 0;
   let capturedWorkspaceId = '';
-
-  const runtime: WaitRuntime = {
-    patched: () => true,
-    upsertSearchAttributes: () => {},
-    setHandler: () => {},
-    condition: async () => false,
-    sleep: async () => {},
-    now: () => clock,
-    sleepUntil: (isDone, timeoutMs) =>
-      new Promise<boolean>(resolve => {
-        if (isDone()) {
-          resolve(true);
-          return;
-        }
-        pendingTimers.push({ resolve, isDone, durationMs: timeoutMs });
-      }),
-    log: { info: () => {}, warn: () => {} },
-  };
-
-  async function flushMicrotasks() {
-    for (let i = 0; i < 10; i++) await Promise.resolve();
-  }
-
   let busyCheckedAt3Min = false;
+
   const sandbox = new FakeSandboxProvider({
     execResult: async (_handle, input) => {
-      assert.ok(input.workspaceLease?.heartbeatUrl, 'sandbox activity receives workspaceLease heartbeat metadata');
+      assert.ok(input.workspaceLease?.heartbeatUrl, 'sandbox activity receives workspaceLease heartbeatUrl');
       assert.equal(input.workspaceLease?.intervalMs, 30_000);
-      // Simulate a 5-minute activity (10 x 30s intervals) while lease TTL is only 2 minutes.
+      const beatsBeforeExec = workflowHeartbeatCount;
+      // Simulate a 5-minute activity (10 x 30s intervals) where only the sandbox sends HTTP heartbeats.
       for (let step = 1; step <= 10; step++) {
-        await flushMicrotasks();
-        const timer = pendingTimers.shift();
-        assert.ok(timer, `expected heartbeat timer at step ${step}`);
-        clock += timer.durationMs;
-        timer.resolve(false);
-        await flushMicrotasks();
+        clock += 30_000;
+        const resp: Response = await fetch(input.workspaceLease!.heartbeatUrl, {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${input.workspaceLease!.runKey}`,
+            'x-workspace-lease-id': input.workspaceLease!.leaseId,
+          },
+        });
+        assert.equal(resp.status, 200);
+        httpHeartbeatCount += 1;
 
         // At 3 minutes (180s > 120s TTL), verify another holder is still blocked with workspace_busy.
         if (step === 6) {
@@ -754,117 +777,89 @@ test('runCodeAgentWorkflow renews workspace lease continuously during a 5-minute
           busyCheckedAt3Min = true;
         }
       }
+      assert.equal(
+        workflowHeartbeatCount,
+        beatsBeforeExec,
+        'no duplicate workflow heartbeatWorkspaceLease activities during exec',
+      );
       return { summary: 'finished 5-min run', artifacts: [], sessionId: 'ses_long_1' };
     },
   });
 
-  // Resolve any trailing sleepUntil timer once exec/create/snapshot sets `settled = true`.
-  const origSnapshot = sandbox.snapshot.bind(sandbox);
-  sandbox.snapshot = async (handle, input) => {
-    while (pendingTimers.length > 0) {
-      const t = pendingTimers.shift()!;
-      t.resolve(t.isDone());
-    }
-    const res = await origSnapshot(handle, input);
-    while (pendingTimers.length > 0) {
-      const t = pendingTimers.shift()!;
-      t.resolve(t.isDone());
-    }
-    return res;
-  };
-  const origCreate = sandbox.create.bind(sandbox);
-  sandbox.create = async input => {
-    const h = await origCreate(input);
-    while (pendingTimers.length > 0) {
-      const t = pendingTimers.shift()!;
-      t.resolve(t.isDone());
-    }
-    return h;
-  };
-
-  const resultPromise = runCodeAgentWorkflow(
-    [
-      {
-        role: 'researcher',
-        workspaceKey: 'alice',
-        spec: 'run 5-minute analysis',
-        delegation: { requestedBy: 'user:default/alice' },
-        workspace: { scratch: true },
-      },
-    ],
-    {
-      orchestrator: {
-        verifyGrant: activities.verifyGrant,
-        issueRunKey: async () => ({ key: 'rk-long', baseUrl: 'http://orchestrator:8080/v1' }),
-        sourceFor: async () => ({}),
-        revokeRunKey: async () => ({ usedTokens: 42 }),
-        acceptTicket: async () => ({ accepted: false }),
-        refreshUserTicket: async () => ({ ok: true }),
-        reauthStatus: async () => ({ trigger: 'automatic' }),
-        acceptReauthTicket: async () => ({ accepted: false }),
-        clearReauth: async () => {},
-        pendingWriteApprovals: async () => ({ pending: [] }),
-        decideWriteApprovals: async () => ({ updated: 0 }),
-        clearAddedRepos: async () => {},
-        createWorkspace: async args => {
-          const res = await activities.createWorkspace!(args);
-          capturedWorkspaceId = res.workspace.id;
-          return res;
-        },
-        claimWorkspaceLease: activities.claimWorkspaceLease,
-        verifyWorkspaceLease: activities.verifyWorkspaceLease,
-        heartbeatWorkspaceLease: async args => {
-          heartbeatCount += 1;
-          return activities.heartbeatWorkspaceLease!(args);
-        },
-        commitWorkspaceSnapshot: activities.commitWorkspaceSnapshot,
-        releaseWorkspaceLease: activities.releaseWorkspaceLease,
-      },
-      git: {
-        pushAndOpenPR: async () => {
-          throw new Error('unexpected push');
-        },
-        countAgentRevisions: async () => 0,
-      },
-      sandboxProvider: sandbox,
-      workflowInfo: () => ({ workflowId: 'wf-long', runId: 'run-long-1' }),
-      nonCancellable: fn => fn(),
-      runtime,
-    },
-  );
-
-  // Wake any pending sleepUntil after exec completes its finally block.
-  const wakeLoop = setInterval(() => {
-    for (let i = pendingTimers.length - 1; i >= 0; i--) {
-      if (pendingTimers[i].isDone()) {
-        pendingTimers.splice(i, 1)[0].resolve(true);
-      }
-    }
-  }, 5);
   try {
-    const result = await resultPromise;
+    const result = await runCodeAgentWorkflow(
+      [
+        {
+          role: 'researcher',
+          workspaceKey: 'alice',
+          spec: 'run 5-minute analysis',
+          delegation: { requestedBy: 'user:default/alice' },
+          workspace: { scratch: true },
+        },
+      ],
+      {
+        orchestrator: {
+          verifyGrant: activities.verifyGrant,
+          issueRunKey: activities.issueRunKey,
+          sourceFor: async () => ({}),
+          revokeRunKey: activities.revokeRunKey,
+          acceptTicket: async () => ({ accepted: false }),
+          refreshUserTicket: async () => ({ ok: true }),
+          reauthStatus: async () => ({ trigger: 'automatic' }),
+          acceptReauthTicket: async () => ({ accepted: false }),
+          clearReauth: async () => {},
+          pendingWriteApprovals: async () => ({ pending: [] }),
+          decideWriteApprovals: async () => ({ updated: 0 }),
+          clearAddedRepos: async () => {},
+          createWorkspace: async args => {
+            const res = await activities.createWorkspace!(args);
+            capturedWorkspaceId = res.workspace.id;
+            return res;
+          },
+          claimWorkspaceLease: activities.claimWorkspaceLease,
+          verifyWorkspaceLease: activities.verifyWorkspaceLease,
+          heartbeatWorkspaceLease: async args => {
+            workflowHeartbeatCount += 1;
+            return activities.heartbeatWorkspaceLease!(args);
+          },
+          commitWorkspaceSnapshot: activities.commitWorkspaceSnapshot,
+          releaseWorkspaceLease: activities.releaseWorkspaceLease,
+        },
+        git: {
+          pushAndOpenPR: async () => {
+            throw new Error('unexpected push');
+          },
+          countAgentRevisions: async () => 0,
+        },
+        sandboxProvider: sandbox,
+        workflowInfo: () => ({ workflowId: 'wf-long', runId: 'run-long-1' }),
+        nonCancellable: fn => fn(),
+      },
+    );
+
     assert.equal(result.summary, 'finished 5-min run');
     assert.equal(busyCheckedAt3Min, true);
-    assert.ok(heartbeatCount >= 10, `expected >= 10 lease heartbeats during 5-min run, got ${heartbeatCount}`);
+    assert.equal(httpHeartbeatCount, 10);
     assert.equal(sandbox.snapshotted.length, 1, 'snapshot succeeded without workspace_lease_lost');
     const finalWs = await service.inspect(capturedWorkspaceId, 'user:default/alice');
     assert.equal(finalWs.lease, null);
     assert.equal(finalWs.latestSnapshot?.opencodeSessionId, 'ses_long_1');
   } finally {
-    clearInterval(wakeLoop);
+    await proxy.close();
     await stores.close();
   }
 });
 
-test('runCodeAgentWorkflow renews workspace lease during human wait and captures snapshots on wait timeout, stop, cancel, reauth stop, and write-approval stop', async () => {
-  type WaitExitScenario =
+test('runCodeAgentWorkflow extends workspace lease once for 24h waits without periodic timers, restores short TTL on resume, and captures snapshots on all wait exits', async () => {
+  type WaitScenario =
     | 'human-timeout'
+    | 'human-answer'
     | 'human-stop'
     | 'human-cancel'
     | 'reauth-stop'
     | 'write-approval-stop';
 
-  async function runScenario(scenario: WaitExitScenario) {
+  async function runScenario(scenario: WaitScenario) {
     let clock = 1_760_000_000_000;
     const stores = createMemoryOrchestratorStores({ now: () => clock });
     const service = new WorkspaceService({
@@ -902,12 +897,13 @@ test('runCodeAgentWorkflow renews workspace lease during human wait and captures
 
     const handlers = new Map<string, (...args: unknown[]) => unknown>();
     let capturedWorkspaceId = '';
-    let waitHeartbeats = 0;
+    const heartbeatCalls: Array<{ leaseTtlMs?: number }> = [];
     let busyDuringWaitChecked = false;
     const issuedTokenCaps: number[] = [];
     let keyCounter = 0;
     let revokedCount = 0;
-    let waitSlices = 0;
+    let conditionCalls = 0;
+    let execCount = 0;
 
     const runtime: WaitRuntime = {
       patched: () => true,
@@ -917,28 +913,44 @@ test('runCodeAgentWorkflow renews workspace lease during human wait and captures
       },
       now: () => clock,
       sleep: async () => {},
-      condition: async (isDone, timeoutMs = 30_000) => {
+      condition: async (isDone, timeoutMs = 23 * 3600_000) => {
+        conditionCalls += 1;
         if (scenario === 'human-cancel') {
           throw new CancelledFailure('workflow cancelled during human wait');
         }
-        waitSlices += 1;
-        clock += timeoutMs;
-        // On human-timeout, step through 6 x 30s = 3 minutes (past 2-min TTL) before timing out at 300s.
         if (scenario === 'human-timeout') {
-          if (waitSlices === 6) {
-            await assert.rejects(
-              service.claimLease({
-                workspaceId: capturedWorkspaceId,
-                owner: 'user:default/alice',
-                holder: 'rival-during-wait',
-              }),
-              err => isWorkspaceError(err, 'workspace_busy'),
-            );
-            busyDuringWaitChecked = true;
-          }
+          // Single 23h condition wait (no 30s timer ticks!). Advance 12h mid-wait to verify lease is still busy.
+          clock += 12 * 3600_000;
+          await assert.rejects(
+            service.claimLease({
+              workspaceId: capturedWorkspaceId,
+              owner: 'user:default/alice',
+              holder: 'rival-during-wait',
+            }),
+            err => isWorkspaceError(err, 'workspace_busy'),
+          );
+          busyDuringWaitChecked = true;
+          clock += timeoutMs - 12 * 3600_000;
           return isDone();
         }
-        // For stop scenarios, advance 60s then invoke stopRun update.
+        if (scenario === 'human-answer') {
+          clock += 6 * 3600_000;
+          await assert.rejects(
+            service.claimLease({
+              workspaceId: capturedWorkspaceId,
+              owner: 'user:default/alice',
+              holder: 'rival-during-wait',
+            }),
+            err => isWorkspaceError(err, 'workspace_busy'),
+          );
+          busyDuringWaitChecked = true;
+          const answer = handlers.get('humanAnswer');
+          assert.ok(answer, 'humanAnswer handler must be registered');
+          answer({ answer: 'use port 8080', answeredBy: 'user:default/alice' });
+          return isDone();
+        }
+        // For stop scenarios, advance 1h then invoke stopRun update.
+        clock += 3600_000;
         const stop = handlers.get('stopRun');
         assert.ok(stop, 'stopRun handler must be registered');
         stop({ reason: 'user stopped while waiting', stoppedBy: 'user:default/alice' });
@@ -948,11 +960,17 @@ test('runCodeAgentWorkflow renews workspace lease during human wait and captures
     };
 
     const sandbox = new FakeSandboxProvider({
-      execResult: {
-        summary: 'paused for input',
-        artifacts: [],
-        sessionId: `ses_${scenario}`,
-        ...(scenario.startsWith('human-') ? { question: 'which port?' } : {}),
+      execResult: async () => {
+        execCount += 1;
+        if (scenario === 'human-answer' && execCount === 2) {
+          return { summary: 'answered and finished', artifacts: [], sessionId: `ses_${scenario}` };
+        }
+        return {
+          summary: 'paused for input',
+          artifacts: [],
+          sessionId: `ses_${scenario}`,
+          ...(scenario.startsWith('human-') ? { question: 'which port?' } : {}),
+        };
       },
     });
 
@@ -968,7 +986,7 @@ test('runCodeAgentWorkflow renews workspace lease during human wait and captures
               ...(scenario === 'reauth-stop' ? { ticket: 'jwe-ticket-1' } : {}),
             },
             workspace: { scratch: true },
-            askHumanTimeoutSeconds: 300,
+            humanAnswerTimeoutHours: 23,
           },
         ],
         {
@@ -982,7 +1000,6 @@ test('runCodeAgentWorkflow renews workspace lease during human wait and captures
             sourceFor: async () => ({}),
             revokeRunKey: async () => {
               revokedCount += 1;
-              // Simulate pre-wait usage of 250 tokens; final revoke on zero-token upload key returns 0 without runStore.
               return { usedTokens: revokedCount === 1 ? 250 : 0 };
             },
             acceptTicket: async () => ({ accepted: scenario === 'reauth-stop' }),
@@ -1021,7 +1038,7 @@ test('runCodeAgentWorkflow renews workspace lease during human wait and captures
             claimWorkspaceLease: activities.claimWorkspaceLease,
             verifyWorkspaceLease: activities.verifyWorkspaceLease,
             heartbeatWorkspaceLease: async args => {
-              waitHeartbeats += 1;
+              heartbeatCalls.push({ ...(args.leaseTtlMs !== undefined ? { leaseTtlMs: args.leaseTtlMs } : {}) });
               return activities.heartbeatWorkspaceLease!(args);
             },
             commitWorkspaceSnapshot: activities.commitWorkspaceSnapshot,
@@ -1048,22 +1065,39 @@ test('runCodeAgentWorkflow renews workspace lease during human wait and captures
         assert.equal(out.usedTokens, 250, `${scenario}: accumulated usedTokens must be preserved`);
       }
 
-      // Every wait exit MUST issue a zero-token key, capture & commit a snapshot, and release the lease.
-      assert.equal(sandbox.snapshotted.length, 1, `${scenario}: must capture snapshot on wait exit`);
-      assert.equal(issuedTokenCaps[issuedTokenCaps.length - 1], 0, `${scenario}: temporary upload key must have maxTokens=0`);
+      // Wait extended the lease ONCE with wait TTL (no periodic 30s timer loop).
+      const extendedCalls = heartbeatCalls.filter(c => (c.leaseTtlMs ?? 0) >= 23 * 3600_000);
+      assert.equal(extendedCalls.length, 1, `${scenario}: expected exactly one wait-extension heartbeat`);
+      if (scenario === 'human-timeout') {
+        assert.equal(conditionCalls, 1, '23h wait uses a single condition timer without periodic lease ticks');
+        assert.equal(busyDuringWaitChecked, true, 'lease stayed active 12h into 23h wait');
+      }
+      if (scenario === 'human-answer') {
+        assert.equal(busyDuringWaitChecked, true);
+        // After waking from answer, workflow restored normal short lease TTL (call without leaseTtlMs after extension).
+        const extIdx = heartbeatCalls.findIndex(c => (c.leaseTtlMs ?? 0) >= 23 * 3600_000);
+        assert.equal(heartbeatCalls[extIdx + 1]?.leaseTtlMs, undefined, 'resume restores normal short lease TTL');
+      }
+
+      // Every wait exit MUST capture & commit a snapshot and release the lease.
+      assert.equal(sandbox.snapshotted.length, 1, `${scenario}: must capture snapshot on exit`);
+      if (scenario !== 'human-answer') {
+        assert.equal(
+          issuedTokenCaps[issuedTokenCaps.length - 1],
+          0,
+          `${scenario}: temporary upload key must have maxTokens=0`,
+        );
+      }
       const ws = await service.inspect(capturedWorkspaceId, 'user:default/alice');
       assert.equal(ws.lease, null, `${scenario}: lease must be released`);
       assert.ok(ws.latestSnapshot, `${scenario}: snapshot must be committed`);
-      if (scenario === 'human-timeout') {
-        assert.equal(busyDuringWaitChecked, true, 'lease stayed active past 2-min TTL during human wait');
-        assert.ok(waitHeartbeats >= 9, `expected repeated lease heartbeats during 5-min wait, got ${waitHeartbeats}`);
-      }
     } finally {
       await stores.close();
     }
   }
 
   await runScenario('human-timeout');
+  await runScenario('human-answer');
   await runScenario('human-stop');
   await runScenario('human-cancel');
   await runScenario('reauth-stop');
@@ -1201,4 +1235,224 @@ test('WORKSPACE_SNAPSHOT_MAX_BYTES > MAX_PATCH_BYTES works end-to-end and proxy 
     await stores.close();
   }
 });
+
+test('LlmProxy enforces server-side ?baseCommit= allowlist recorded by sourceFor per run', async () => {
+  const stores = createMemoryOrchestratorStores();
+  const allowedSha = '1'.repeat(40);
+  const forbiddenSha = '2'.repeat(40);
+  const bundleCalls: Array<{ repo: string; branch: string; baseCommit?: string }> = [];
+
+  const proxy = new LlmProxy({
+    upstreamBaseUrl: 'http://127.0.0.1:1/v1',
+    upstreamKey: 'sk-test',
+    model: 'test',
+    runKeyStore: stores.runKeys,
+    bundle: async (repo, branch, baseCommit) => {
+      bundleCalls.push({ repo, branch, baseCommit });
+      return Buffer.from(`bundle:${repo}:${branch}:${baseCommit ?? 'none'}`);
+    },
+    authorizeBundleBaseCommit: (runId, repo, branch, baseCommit) =>
+      authorizeBundleBaseCommit(stores.runs, runId, repo, branch, baseCommit),
+  });
+  const failClosedProxy = new LlmProxy({
+    upstreamBaseUrl: 'http://127.0.0.1:1/v1',
+    upstreamKey: 'sk-test',
+    model: 'test',
+    runKeyStore: stores.runKeys,
+    bundle: async () => Buffer.from('should-not-serve'),
+  });
+  const port = await proxy.listen(0, '127.0.0.1');
+  const fcPort = await failClosedProxy.listen(0, '127.0.0.1');
+  const base = `http://127.0.0.1:${port}`;
+  const prevAllowed = process.env.GIT_ALLOWED_REPOS;
+  process.env.GIT_ALLOWED_REPOS = 'org/app';
+
+  try {
+    const activities = orchestratorActivities(
+      proxy,
+      `${base}/v1`,
+      undefined,
+      stores.patches,
+      undefined,
+      {},
+      undefined,
+      stores.runs,
+    );
+    const run1Key = await proxy.issue('wf-base/1', 60_000, 100);
+    const run2Key = await proxy.issue('wf-base/2', 60_000, 100);
+
+    // Before sourceFor records baseCommit, any ?baseCommit= is rejected with 403.
+    const beforeRecord = await fetch(`${base}/bundle/org/app/main?baseCommit=${allowedSha}`, {
+      headers: { authorization: `Bearer ${run1Key}` },
+    });
+    assert.equal(beforeRecord.status, 403);
+    assert.equal(bundleCalls.length, 0);
+
+    // sourceFor records allowedSha specifically for (wf-base/1, org/app, main).
+    const src = await activities.sourceFor({
+      runId: 'wf-base/1',
+      repo: 'org/app',
+      branch: 'main',
+      baseCommit: allowedSha,
+    });
+    assert.equal(src.bundleUrl, `${base}/bundle/org/app/main?baseCommit=${allowedSha}`);
+
+    // Matching SHA for run1 succeeds.
+    const okRes = await fetch(src.bundleUrl!, { headers: { authorization: `Bearer ${run1Key}` } });
+    assert.equal(okRes.status, 200);
+    assert.equal(await okRes.text(), `bundle:org/app:main:${allowedSha}`);
+
+    // Different SHA (e.g. from another branch) is denied with 403 without invoking bundle().
+    const callsBeforeForbidden = bundleCalls.length;
+    const forgedRes = await fetch(`${base}/bundle/org/app/main?baseCommit=${forbiddenSha}`, {
+      headers: { authorization: `Bearer ${run1Key}` },
+    });
+    assert.equal(forgedRes.status, 403);
+    assert.equal(bundleCalls.length, callsBeforeForbidden);
+
+    // Empty ?baseCommit= is denied with 403.
+    const emptyRes = await fetch(`${base}/bundle/org/app/main?baseCommit=`, {
+      headers: { authorization: `Bearer ${run1Key}` },
+    });
+    assert.equal(emptyRes.status, 403);
+
+    // Another run (run2) cannot use run1's authorized baseCommit.
+    const crossRunRes = await fetch(`${base}/bundle/org/app/main?baseCommit=${allowedSha}`, {
+      headers: { authorization: `Bearer ${run2Key}` },
+    });
+    assert.equal(crossRunRes.status, 403);
+
+    // Request without ?baseCommit still works normally.
+    const plainRes = await fetch(`${base}/bundle/org/app/main`, {
+      headers: { authorization: `Bearer ${run1Key}` },
+    });
+    assert.equal(plainRes.status, 200);
+    assert.equal(await plainRes.text(), 'bundle:org/app:main:none');
+
+    // Proxy without authorizeBundleBaseCommit configured fails closed (403) when ?baseCommit is supplied.
+    const fcRes = await fetch(`http://127.0.0.1:${fcPort}/bundle/org/app/main?baseCommit=${allowedSha}`, {
+      headers: { authorization: `Bearer ${run1Key}` },
+    });
+    assert.equal(fcRes.status, 403);
+  } finally {
+    if (prevAllowed === undefined) delete process.env.GIT_ALLOWED_REPOS;
+    else process.env.GIT_ALLOWED_REPOS = prevAllowed;
+    await proxy.close();
+    await failClosedProxy.close();
+    await stores.close();
+  }
+});
+
+test('pushPatch falls back to git apply --3way when base branch moved without conflicting lines and rejects real conflicts', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'git-3way-'));
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'test',
+    GIT_AUTHOR_EMAIL: 'test@example.com',
+    GIT_COMMITTER_NAME: 'test',
+    GIT_COMMITTER_EMAIL: 'test@example.com',
+  };
+  const prevAllowed = process.env.GIT_ALLOWED_REPOS;
+  process.env.GIT_ALLOWED_REPOS = 'org/demo';
+
+  try {
+    const bareRemote = join(root, 'remote.git');
+    const seed = join(root, 'seed');
+    const agentWt = join(root, 'agent');
+    const orchDir = join(root, 'orch');
+    await mkdir(seed, { recursive: true });
+    await run('git', ['init', '--bare', '-q', bareRemote], { env: gitEnv });
+    await run('git', ['init', '-q', '-b', 'main'], { cwd: seed, env: gitEnv });
+    await writeFile(
+      join(seed, 'app.txt'),
+      ['line1', 'line2', 'line3', 'line4', 'line5', 'line6', 'line7', 'line8', 'line9', 'line10'].join('\n') + '\n',
+    );
+    await run('git', ['add', '-A'], { cwd: seed, env: gitEnv });
+    await run('git', ['commit', '-q', '-m', 'base commit 1'], { cwd: seed, env: gitEnv });
+    await run('git', ['remote', 'add', 'origin', bareRemote], { cwd: seed, env: gitEnv });
+    await run('git', ['push', '-q', 'origin', 'main'], { cwd: seed, env: gitEnv });
+
+    // Agent clones commit 1 and modifies line2 (which sits in context of line1 if line1 also changes -> plain apply fails, --3way merges!).
+    await run('git', ['clone', '-q', '-b', 'main', bareRemote, agentWt], { env: gitEnv });
+    await writeFile(
+      join(agentWt, 'app.txt'),
+      ['line1', 'line2', 'line3', 'line4', 'line5', 'line6', 'line7', 'line8', 'line9-agent', 'line10'].join('\n') +
+        '\n',
+    );
+    const nonConflictPatch = (await run('git', ['diff', '--binary', '--no-color', 'HEAD'], { cwd: agentWt, env: gitEnv }))
+      .stdout;
+
+    // Also build a patch that edits line1 directly (will conflict with upstream's edit to line1).
+    await writeFile(
+      join(agentWt, 'app.txt'),
+      ['line1-agent-conflict', 'line2', 'line3', 'line4', 'line5', 'line6', 'line7', 'line8', 'line9', 'line10'].join(
+        '\n',
+      ) + '\n',
+    );
+    const conflictPatch = (await run('git', ['diff', '--binary', '--no-color', 'HEAD'], { cwd: agentWt, env: gitEnv }))
+      .stdout;
+
+    // Upstream advances main to commit 2 modifying line1 AND line6 (inside line9's 3-line unified diff context so plain apply fails, while 3-way merges cleanly!).
+    await writeFile(
+      join(seed, 'app.txt'),
+      ['line1-upstream', 'line2', 'line3', 'line4', 'line5', 'line6-upstream', 'line7', 'line8', 'line9', 'line10'].join(
+        '\n',
+      ) + '\n',
+    );
+    await run('git', ['add', '-A'], { cwd: seed, env: gitEnv });
+    await run('git', ['commit', '-q', '-m', 'upstream commit 2'], { cwd: seed, env: gitEnv });
+    await run('git', ['push', '-q', 'origin', 'main'], { cwd: seed, env: gitEnv });
+
+    const localHost: GitHost = {
+      name: 'ssh',
+      defaultBlockedPaths: [],
+      validateRepo: repo => repo === 'org/demo',
+      getRemoteCredential: async () => ({ url: bareRemote, cleanUrl: bareRemote, env: {}, redactTokens: [] }),
+      branchUrls: (_repo, base, branch) => ({
+        branchUrl: `https://example.test/tree/${branch}`,
+        compareUrl: `https://example.test/compare/${base}...${branch}`,
+      }),
+      openChange: async () => ({}),
+      findChange: async () => ({}),
+    };
+
+    // Non-conflicting patch against commit 1 applies cleanly on commit 2 via --3way!
+    const pushed = await pushPatch(
+      {
+        repo: 'org/demo',
+        baseBranch: 'main',
+        branch: 'code-agent/three-way-ok',
+        patch: nonConflictPatch,
+        title: 'apply via 3way',
+      },
+      { host: localHost, dir: orchDir },
+    );
+    assert.ok(pushed.sha);
+    const verifyWt = join(root, 'verify');
+    await run('git', ['clone', '-q', '-b', 'code-agent/three-way-ok', bareRemote, verifyWt], { env: gitEnv });
+    const mergedText = await readFile(join(verifyWt, 'app.txt'), 'utf8');
+    assert.ok(mergedText.includes('line1-upstream'), 'keeps upstream change');
+    assert.ok(mergedText.includes('line6-upstream'), 'keeps upstream context change');
+    assert.ok(mergedText.includes('line9-agent'), 'keeps agent change');
+
+    // Genuine same-line conflict still rejects cleanly.
+    await assert.rejects(
+      pushPatch(
+        {
+          repo: 'org/demo',
+          baseBranch: 'main',
+          branch: 'code-agent/three-way-conflict',
+          patch: conflictPatch,
+          title: 'conflicting patch',
+        },
+        { host: localHost, dir: orchDir },
+      ),
+    );
+  } finally {
+    if (prevAllowed === undefined) delete process.env.GIT_ALLOWED_REPOS;
+    else process.env.GIT_ALLOWED_REPOS = prevAllowed;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 

@@ -395,7 +395,9 @@ test('STS bash permission rules allow commands containing "async " or "func " wh
   for (const cmd of [
     'grep -rn "async " src',
     'grep -rn "func " src',
+    'rg "(async|func)" src',
     'rg "async function" packages/',
+    'node -e "console.log(func())"',
     'grep -rn "libcurl " src',
     'git status',
     'npm test',
@@ -403,13 +405,25 @@ test('STS bash permission rules allow commands containing "async " or "func " wh
     assert.equal(evalBash(cmd), 'allow', `expected command to be allowed: ${cmd}`);
   }
 
-  // Must be denied.
+  // Must be denied (including subshells, tabs, &&, ;, braces, and command substitution).
   for (const cmd of [
     'nc',
     'nc -zv host 80',
     '/usr/bin/nc -l 8080',
     'echo hi | nc host 80',
     'echo hi|nc host 80',
+    'echo hi |\tnc host 80',
+    'echo hi\tnc host 80',
+    'echo x; (nc host 80)',
+    '(nc host 80)',
+    'echo x; (nc)',
+    'echo hi && (curl https://example.com)',
+    'echo hi && curl https://example.com',
+    'echo x; curl https://example.com',
+    'echo hi && { nc host 80; }',
+    'echo hi && {nc host 80;}',
+    'echo $(curl https://example.com)',
+    'echo `nc host 80`',
     'true;nc host 80',
     'true&&nc host 80',
     'curl https://example.com',

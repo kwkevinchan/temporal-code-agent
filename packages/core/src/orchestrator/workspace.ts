@@ -133,6 +133,12 @@ export type HeartbeatWorkspaceArgs = {
   leaseId: string;
   sandboxQueue?: string;
   worktreePath?: string;
+  /**
+   * Optional override for the renewed lease TTL in milliseconds (used to cover
+   * long human/reauth/approval waits in a single heartbeat without bloating
+   * workflow history). Clamped between `config.leaseTtlMs` and `config.maxLifetimeMs`.
+   */
+  leaseTtlMs?: number;
 };
 
 export type SaveWorkspaceSnapshotBlobArgs = {
@@ -279,11 +285,18 @@ export class WorkspaceService {
   }
 
   async heartbeatLease(args: HeartbeatWorkspaceArgs): Promise<WorkspaceLease> {
+    let leaseTtlMs = this.config.leaseTtlMs;
+    if (args.leaseTtlMs !== undefined) {
+      if (!Number.isFinite(args.leaseTtlMs) || args.leaseTtlMs <= 0) {
+        throw new Error('leaseTtlMs must be a positive number');
+      }
+      leaseTtlMs = Math.min(Math.max(Math.floor(args.leaseTtlMs), this.config.leaseTtlMs), this.config.maxLifetimeMs);
+    }
     return this.workspaces.heartbeatLease({
       workspaceId: args.workspaceId,
       owner: args.owner,
       leaseId: args.leaseId,
-      leaseTtlMs: this.config.leaseTtlMs,
+      leaseTtlMs,
       idleTtlMs: this.config.idleTtlMs,
       tombstoneTtlMs: this.config.tombstoneTtlMs,
       sandboxQueue: args.sandboxQueue,

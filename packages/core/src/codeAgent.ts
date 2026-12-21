@@ -3,7 +3,6 @@ import {
   DEFAULT_HUMAN_ANSWER_TIMEOUT_HOURS,
   DEFAULT_MAX_REVISIONS,
   DEFAULT_MAX_VERIFY_ATTEMPTS,
-  DEFAULT_WAIT_TICK_MS,
   MAX_MEMORY_CANDIDATE_CHARS,
   MAX_SPEC_CHARS,
   type AgentResult,
@@ -20,7 +19,11 @@ import {
   type SandboxProvider,
 } from './sandbox/provider';
 import { truncateHeadTail } from './truncate';
-import { DEFAULT_WORKSPACE_LEASE_HEARTBEAT_MS, isWorkspaceLostError } from './workspaceTypes';
+import {
+  DEFAULT_WORKSPACE_LEASE_HEARTBEAT_MS,
+  DEFAULT_WORKSPACE_LEASE_TTL_MS,
+  isWorkspaceLostError,
+} from './workspaceTypes';
 import {
   appendHumanAnswer,
   askHumanKind,
@@ -419,6 +422,7 @@ export async function runCodeAgentWorkflow(
   let workspaceSnapshotUploadUrl: string | undefined;
   let workspaceHeartbeatUrl: string | undefined;
   let workspaceLeaseHeartbeatMs = DEFAULT_WORKSPACE_LEASE_HEARTBEAT_MS;
+  let workspaceLeaseTtlMs = DEFAULT_WORKSPACE_LEASE_TTL_MS;
   let workspaceMaxSnapshotBytes: number | undefined;
   let workspaceSnapshotBaseCommit: string | undefined;
   let activeSessionId = input.workspace?.sessionId;
@@ -437,66 +441,30 @@ export async function runCodeAgentWorkflow(
     };
   };
 
-  async function heartbeatWorkspaceLeaseNow(): Promise<void> {
+  async function heartbeatWorkspaceLeaseNow(leaseTtlMs?: number): Promise<void> {
     if (!hasActiveWorkspaceLease()) return;
     await deps.orchestrator.heartbeatWorkspaceLease!({
       workspaceId: workspaceId!,
       owner: workspaceOwner!,
       leaseId: workspaceLeaseId!,
+      ...(leaseTtlMs !== undefined ? { leaseTtlMs } : {}),
     });
-  }
-
-  /**
-   * Renews the active workspace lease every `workspaceLeaseHeartbeatMs` while a
-   * long-running sandbox activity (`prepare`, `exec`, `verify`) is in flight.
-   * Uses `runtime.condition` so Temporal cancels the timer immediately when `fn` settles.
-   */
-  async function runWithLeaseHeartbeat<T>(fn: () => Promise<T>): Promise<T> {
-    const sleepUntil = runtime.sleepUntil;
-    if (!hasActiveWorkspaceLease() || !sleepUntil) return fn();
-    let settled = false;
-    const nowFn = runtime.now ?? Date.now;
-    const loop = (async () => {
-      while (!settled) {
-        const before = nowFn();
-        const woke = await sleepUntil(() => settled, workspaceLeaseHeartbeatMs);
-        if (woke || settled) break;
-        // Guard against stub timers that resolve without advancing workflow time.
-        if (nowFn() <= before) break;
-        try {
-          await heartbeatWorkspaceLeaseNow();
-        } catch (error) {
-          runtime.log.warn('workspace lease heartbeat while activity running failed', {
-            workspaceId,
-            error: error instanceof Error ? error.message : String(error),
-          });
-        }
-      }
-    })();
-    try {
-      return await fn();
-    } finally {
-      settled = true;
-      await loop.catch(() => {});
-    }
   }
 
   const execAgent = (agentHandle: SandboxHandle, roundSpec: string) => {
     const lease = activityLease();
-    return runWithLeaseHeartbeat(() =>
-      deps.sandboxProvider.exec(agentHandle, {
-        workspaceKey: input.workspaceKey,
-        role: input.role,
-        spec: roundSpec,
-        llmBaseUrl: issued!.baseUrl,
-        runKey: issued!.key,
-        ...(issued!.mcpUrl ? { mcpUrl: issued!.mcpUrl } : {}),
-        ...(activeSessionId ? { sessionId: activeSessionId } : {}),
-        ...(parentOwnedHandle ? { expectExistingWorktree: true } : {}),
-        ...(lease ? { workspaceLease: lease } : {}),
-        maxSeconds: 40 * 60,
-      }),
-    );
+    return deps.sandboxProvider.exec(agentHandle, {
+      workspaceKey: input.workspaceKey,
+      role: input.role,
+      spec: roundSpec,
+      llmBaseUrl: issued!.baseUrl,
+      runKey: issued!.key,
+      ...(issued!.mcpUrl ? { mcpUrl: issued!.mcpUrl } : {}),
+      ...(activeSessionId ? { sessionId: activeSessionId } : {}),
+      ...(parentOwnedHandle ? { expectExistingWorktree: true } : {}),
+      ...(lease ? { workspaceLease: lease } : {}),
+      maxSeconds: 40 * 60,
+    });
   };
 
   async function issueKey(maxTokens: number) {
@@ -552,14 +520,22 @@ export async function runCodeAgentWorkflow(
     if (issued) {
       await revokeKey({ waiting: true, reason: pending.reason });
     }
+    // Extend the workspace lease once to cover the wait window without scheduling
+    // periodic workflow timers that would bloat Temporal history on long waits.
+    await heartbeatWorkspaceLeaseNow(timeoutMs + workspaceLeaseTtlMs);
     const tick = waitTick();
-    return waitWithKind(runtime, {
+    const wait = await waitWithKind(runtime, {
       kind: askHumanKind(input.approvers),
       upsert: upsertSearchAttributes,
       state: session,
       timeoutMs,
       ...(tick ?? {}),
     });
+    if (wait.status === 'answered') {
+      // Restore normal short lease TTL now that active execution is resuming.
+      await heartbeatWorkspaceLeaseNow();
+    }
+    return wait;
   }
 
   async function refreshTick(): Promise<void> {
@@ -573,46 +549,11 @@ export async function runCodeAgentWorkflow(
     }
   }
 
-  async function leaseTick(): Promise<void> {
-    try {
-      await heartbeatWorkspaceLeaseNow();
-    } catch (error) {
-      runtime.log.warn('workspace lease heartbeat while waiting failed', {
-        workspaceId,
-        error: error instanceof Error ? error.message : String(error),
-      });
-    }
-  }
-
   function waitTick(): { tick: () => Promise<void>; tickIntervalMs?: number } | undefined {
-    const needLease = hasActiveWorkspaceLease();
-    if (!ticketAccepted && !needLease) return undefined;
-    if (!needLease) {
-      return {
-        tick: refreshTick,
-        ...(refreshIntervalMs !== undefined ? { tickIntervalMs: refreshIntervalMs } : {}),
-      };
-    }
-    if (!ticketAccepted) {
-      return {
-        tick: leaseTick,
-        tickIntervalMs: workspaceLeaseHeartbeatMs,
-      };
-    }
-    const ticketInterval = refreshIntervalMs ?? DEFAULT_WAIT_TICK_MS;
-    const interval = Math.min(ticketInterval, workspaceLeaseHeartbeatMs);
-    const nowFn = runtime.now ?? Date.now;
-    let lastRefreshAt = nowFn();
+    if (!ticketAccepted) return undefined;
     return {
-      tickIntervalMs: interval,
-      tick: async () => {
-        await leaseTick();
-        const current = nowFn();
-        if (current - lastRefreshAt >= ticketInterval) {
-          lastRefreshAt = current;
-          await refreshTick();
-        }
-      },
+      tick: refreshTick,
+      ...(refreshIntervalMs !== undefined ? { tickIntervalMs: refreshIntervalMs } : {}),
     };
   }
 
@@ -638,6 +579,7 @@ export async function runCodeAgentWorkflow(
     // No try/finally around this loop: `continue` would run a finally and drop
     // a ticket that arrived while the previous one was being validated.
     while (resultKind === undefined) {
+      await heartbeatWorkspaceLeaseNow(timeoutMs + workspaceLeaseTtlMs);
       const wait = await waitWithKind(runtime, {
         kind: reauthKind(),
         upsert: upsertSearchAttributes,
@@ -653,6 +595,7 @@ export async function runCodeAgentWorkflow(
         await deps.orchestrator.clearReauth({ runId });
         ticketAccepted = false;
         if (revoked) await issueKey(Math.max(0, originalMaxTokens - usedTokens));
+        await heartbeatWorkspaceLeaseNow();
         resultKind = 'continue';
         break;
       }
@@ -672,6 +615,7 @@ export async function runCodeAgentWorkflow(
       }
       spec = truncateHeadTail(`${spec}\n\n${RENEWED_SPEC_NOTE}`, MAX_SPEC_CHARS);
       if (revoked) await issueKey(Math.max(0, originalMaxTokens - usedTokens));
+      await heartbeatWorkspaceLeaseNow();
       verifyPassed = false;
       lastVerify = undefined;
       completedRounds = 0;
@@ -910,6 +854,7 @@ export async function runCodeAgentWorkflow(
         workspaceSnapshotUploadUrl = verified.snapshotUploadUrl;
         workspaceHeartbeatUrl = verified.heartbeatUrl;
         if (verified.leaseHeartbeatMs !== undefined) workspaceLeaseHeartbeatMs = verified.leaseHeartbeatMs;
+        if (verified.leaseTtlMs !== undefined) workspaceLeaseTtlMs = verified.leaseTtlMs;
         if (verified.maxSnapshotBytes !== undefined) workspaceMaxSnapshotBytes = verified.maxSnapshotBytes;
         workspaceSnapshotBaseCommit = verified.workspace.latestSnapshot?.baseCommit;
         if (!activeSessionId && verified.workspace.latestSnapshot?.opencodeSessionId) {
@@ -939,6 +884,7 @@ export async function runCodeAgentWorkflow(
         workspaceSnapshotUploadUrl = claimed.snapshotUploadUrl;
         workspaceHeartbeatUrl = claimed.heartbeatUrl;
         if (claimed.leaseHeartbeatMs !== undefined) workspaceLeaseHeartbeatMs = claimed.leaseHeartbeatMs;
+        if (claimed.leaseTtlMs !== undefined) workspaceLeaseTtlMs = claimed.leaseTtlMs;
         if (claimed.maxSnapshotBytes !== undefined) workspaceMaxSnapshotBytes = claimed.maxSnapshotBytes;
         workspaceSnapshotBaseCommit = claimed.workspace.latestSnapshot?.baseCommit;
         if (!activeSessionId && claimed.workspace.latestSnapshot?.opencodeSessionId) {
@@ -962,6 +908,7 @@ export async function runCodeAgentWorkflow(
         workspaceSnapshotUploadUrl = created.snapshotUploadUrl;
         workspaceHeartbeatUrl = created.heartbeatUrl;
         if (created.leaseHeartbeatMs !== undefined) workspaceLeaseHeartbeatMs = created.leaseHeartbeatMs;
+        if (created.leaseTtlMs !== undefined) workspaceLeaseTtlMs = created.leaseTtlMs;
         if (created.maxSnapshotBytes !== undefined) workspaceMaxSnapshotBytes = created.maxSnapshotBytes;
       }
     }
@@ -971,7 +918,7 @@ export async function runCodeAgentWorkflow(
       : await deps.orchestrator.sourceFor({
           repo: input.repo,
           branch: checkoutBranch,
-          ...(workspaceSnapshotBaseCommit ? { baseCommit: workspaceSnapshotBaseCommit } : {}),
+          ...(workspaceSnapshotBaseCommit ? { runId, baseCommit: workspaceSnapshotBaseCommit } : {}),
         });
 
     sandboxAttempts: for (let attempt = 0; attempt <= MAX_SANDBOX_RETRIES; attempt++) {
@@ -986,23 +933,21 @@ export async function runCodeAgentWorkflow(
       try {
         if (!handle) {
           const lease = activityLease();
-          handle = await runWithLeaseHeartbeat(() =>
-            deps.sandboxProvider.create({
-              workspaceKey: input.workspaceKey,
-              ...(scratchOnly
-                ? { scratch: true }
-                : {
-                    repo: input.repo,
-                    baseBranch: input.baseBranch,
-                    ...(checkoutBranch !== input.baseBranch ? { checkoutBranch } : {}),
-                  }),
-              taskId,
-              ...(workspaceId ? { workspaceId } : {}),
-              ...(workspaceSnapshotUrl ? { snapshotUrl: workspaceSnapshotUrl, runKey: issued!.key } : {}),
-              ...(source.bundleUrl ? { bundleUrl: source.bundleUrl, runKey: issued!.key } : {}),
-              ...(lease ? { workspaceLease: lease } : {}),
-            }),
-          );
+          handle = await deps.sandboxProvider.create({
+            workspaceKey: input.workspaceKey,
+            ...(scratchOnly
+              ? { scratch: true }
+              : {
+                  repo: input.repo,
+                  baseBranch: input.baseBranch,
+                  ...(checkoutBranch !== input.baseBranch ? { checkoutBranch } : {}),
+                }),
+            taskId,
+            ...(workspaceId ? { workspaceId } : {}),
+            ...(workspaceSnapshotUrl ? { snapshotUrl: workspaceSnapshotUrl, runKey: issued!.key } : {}),
+            ...(source.bundleUrl ? { bundleUrl: source.bundleUrl, runKey: issued!.key } : {}),
+            ...(lease ? { workspaceLease: lease } : {}),
+          });
           if (handle.opencodeSessionId && !activeSessionId) {
             activeSessionId = handle.opencodeSessionId;
           }
@@ -1096,14 +1041,12 @@ export async function runCodeAgentWorkflow(
 
             if (result.patchRef) {
               const lease = activityLease();
-              const verified = await runWithLeaseHeartbeat(() =>
-                deps.sandboxProvider.verify(handle!, {
-                  workspaceKey: input.workspaceKey,
-                  ...(input.verifyCommands ? { commands: input.verifyCommands } : {}),
-                  ...(input.verifyCwd ? { cwd: input.verifyCwd } : {}),
-                  ...(lease ? { workspaceLease: lease } : {}),
-                }),
-              );
+              const verified = await deps.sandboxProvider.verify(handle!, {
+                workspaceKey: input.workspaceKey,
+                ...(input.verifyCommands ? { commands: input.verifyCommands } : {}),
+                ...(input.verifyCwd ? { cwd: input.verifyCwd } : {}),
+                ...(lease ? { workspaceLease: lease } : {}),
+              });
               collectedArtifacts.push(formatVerifyArtifact(round, maxAttempts, verified));
               lastVerify = verified;
               if (verified.passed) verifyPassed = true;
@@ -1250,19 +1193,17 @@ export async function runCodeAgentWorkflow(
                   intervalMs: workspaceLeaseHeartbeatMs,
                 }
               : undefined;
-          const captured = await runWithLeaseHeartbeat(() =>
-            deps.sandboxProvider.snapshot!(handle!, {
-              workspaceKey: input.workspaceKey,
-              workspaceId: workspaceId!,
-              leaseId: workspaceLeaseId!,
-              snapshotUploadUrl: workspaceSnapshotUploadUrl!,
-              runKey: snapshotRunKey!,
-              ...(activeSessionId ? { sessionId: activeSessionId } : {}),
-              ...(input.repo ? { repo: input.repo, baseBranch: input.baseBranch } : {}),
-              ...(workspaceMaxSnapshotBytes ? { maxBytes: workspaceMaxSnapshotBytes } : {}),
-              ...(snapshotLease ? { workspaceLease: snapshotLease } : {}),
-            }),
-          );
+          const captured = await deps.sandboxProvider.snapshot(handle, {
+            workspaceKey: input.workspaceKey,
+            workspaceId,
+            leaseId: workspaceLeaseId,
+            snapshotUploadUrl: workspaceSnapshotUploadUrl,
+            runKey: snapshotRunKey,
+            ...(activeSessionId ? { sessionId: activeSessionId } : {}),
+            ...(input.repo ? { repo: input.repo, baseBranch: input.baseBranch } : {}),
+            ...(workspaceMaxSnapshotBytes ? { maxBytes: workspaceMaxSnapshotBytes } : {}),
+            ...(snapshotLease ? { workspaceLease: snapshotLease } : {}),
+          });
           await deps.orchestrator.commitWorkspaceSnapshot({
             workspaceId,
             owner: workspaceOwner,

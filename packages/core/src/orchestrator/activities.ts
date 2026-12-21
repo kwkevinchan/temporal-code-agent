@@ -30,6 +30,7 @@ import {
   isReadable,
   readAddedRepos,
   readRepoList,
+  recordAllowedBundleBaseCommit,
   repoAccessEnabled,
   upsertGrantedRepos,
 } from './repoAccess';
@@ -167,6 +168,7 @@ export function orchestratorActivities(
     snapshotUploadUrl: `${baseUrl}/workspaces/${encodeURIComponent(record.id)}/snapshots`,
     heartbeatUrl: `${baseUrl}/workspaces/${encodeURIComponent(record.id)}/heartbeat`,
     leaseHeartbeatMs: workspaces.config.leaseHeartbeatMs,
+    leaseTtlMs: workspaces.config.leaseTtlMs,
     maxSnapshotBytes: workspaces.config.maxSnapshotBytes,
     ...(record.latestSnapshot
       ? { snapshotUrl: `${baseUrl}/workspaces/${encodeURIComponent(record.id)}/snapshots/latest` }
@@ -235,9 +237,20 @@ export function orchestratorActivities(
       return discoverLiveSandboxes(discoveryOptions);
     },
     /** A repo the orchestrator can read with its own credential is handed to the sandbox as a bundle URL. */
-    async sourceFor(args: { repo: string; branch: string; baseCommit?: string }): Promise<{ bundleUrl?: string }> {
+    async sourceFor(args: {
+      runId?: string;
+      repo: string;
+      branch: string;
+      baseCommit?: string;
+    }): Promise<{ bundleUrl?: string }> {
       if (!isReadable(args.repo)) return {};
-      const query = args.baseCommit ? `?baseCommit=${encodeURIComponent(args.baseCommit)}` : '';
+      let query = '';
+      if (args.baseCommit) {
+        if (runStore && args.runId) {
+          await recordAllowedBundleBaseCommit(runStore, args.runId, args.repo, args.branch, args.baseCommit);
+        }
+        query = `?baseCommit=${encodeURIComponent(args.baseCommit)}`;
+      }
       return {
         bundleUrl: `${publicUrl.replace(/\/v1\/?$/, '')}/bundle/${args.repo}/${encodeURIComponent(args.branch)}${query}`,
       };
@@ -566,6 +579,7 @@ export function orchestratorActivities(
       snapshotUploadUrl: string;
       heartbeatUrl: string;
       leaseHeartbeatMs: number;
+      leaseTtlMs: number;
       maxSnapshotBytes: number;
       snapshotUrl?: string;
     }> {
@@ -583,6 +597,7 @@ export function orchestratorActivities(
       snapshotUploadUrl: string;
       heartbeatUrl: string;
       leaseHeartbeatMs: number;
+      leaseTtlMs: number;
       maxSnapshotBytes: number;
       snapshotUrl?: string;
     }> {
@@ -600,6 +615,7 @@ export function orchestratorActivities(
       snapshotUploadUrl: string;
       heartbeatUrl: string;
       leaseHeartbeatMs: number;
+      leaseTtlMs: number;
       maxSnapshotBytes: number;
       snapshotUrl?: string;
     }> {

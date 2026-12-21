@@ -106,24 +106,36 @@ export const DEFAULT_STS_BASH_ALLOWLIST: readonly string[] = [
 ] as const;
 
 function commandDenyPatterns(cmd: string): string[] {
-  return [
+  const patterns: string[] = [
     cmd,
     `${cmd} *`,
+    `${cmd}\t*`,
+    `${cmd};*`,
+    `${cmd}|*`,
+    `${cmd}&*`,
     `*/${cmd}`,
     `*/${cmd} *`,
-    `* ${cmd}`,
-    `* ${cmd} *`,
-    `*|${cmd}`,
-    `*|${cmd} *`,
-    `*;${cmd}`,
-    `*;${cmd} *`,
-    `*&&${cmd}`,
-    `*&&${cmd} *`,
-    `*||${cmd}`,
-    `*||${cmd} *`,
-    `*$(${cmd} *`,
-    `*\`${cmd} *`,
+    `*/${cmd}\t*`,
+    `*/${cmd};*`,
+    `*/${cmd}|*`,
+    `*/${cmd}&*`,
+    `*/${cmd})*`,
+    `*/${cmd}}*`,
   ];
+  for (const sep of [' ', '\t', '|', ';', '&', '(', '{', '`']) {
+    patterns.push(
+      `*${sep}${cmd}`,
+      `*${sep}${cmd} *`,
+      `*${sep}${cmd}\t*`,
+      `*${sep}${cmd};*`,
+      `*${sep}${cmd}|*`,
+      `*${sep}${cmd}&*`,
+      `*${sep}${cmd})*`,
+      `*${sep}${cmd}}*`,
+      `*${sep}${cmd}\`*`,
+    );
+  }
+  return patterns;
 }
 
 /**

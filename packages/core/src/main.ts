@@ -18,6 +18,7 @@ import {
 import { createLlmAuthProvider } from './orchestrator/llmAuth';
 import { LlmProxy } from './orchestrator/proxy';
 import {
+  authorizeBundleBaseCommit,
   authorizeBundleDownload,
   listGrantedBundleRepos,
   recordBundleDownload,
@@ -130,6 +131,8 @@ export async function startOrchestrator(options: StartOrchestratorOptions = {}):
         ...(repoOn ? { skipReadableCheck: true } : {}),
         ...(baseCommit ? { baseCommit } : {}),
       }),
+    authorizeBundleBaseCommit: (runId, repo, branch, baseCommit) =>
+      authorizeBundleBaseCommit(stores.runs, runId, repo, branch, baseCommit),
     savePatch: data => stores.patches.save(data),
     maxPatchBytes: stores.patches.maxBytes,
     workspaceSnapshots: {

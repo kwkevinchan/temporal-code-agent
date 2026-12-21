@@ -481,3 +481,81 @@ export async function listGrantedBundleRepos(
     bundleUrl: `${base}/bundle/${item.repo}/${encodeURIComponent(item.branch)}`,
   }));
 }
+
+const FULL_SHA_RE = /^[0-9a-f]{40}$/;
+
+function bundleBaseCommitKey(repo: string, branch: string): string {
+  return `${repo}\0${branch}`;
+}
+
+function readBundleBaseCommits(extra: Record<string, unknown> | undefined): Record<string, string> {
+  const raw = extra?.bundleBaseCommits;
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return {};
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof value === 'string' && FULL_SHA_RE.test(value)) {
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
+/**
+ * Records the exact `baseCommit` SHA that `sourceFor` authorized for `(runId, repo, branch)`.
+ * Stored in `RunStore` so multi-replica orchestrators enforce the same allowlist.
+ */
+export async function recordAllowedBundleBaseCommit(
+  runs: RunStore,
+  runId: string,
+  repo: string,
+  branch: string,
+  baseCommit: string,
+): Promise<void> {
+  if (!FULL_SHA_RE.test(baseCommit)) {
+    throw new Error('bad baseCommit');
+  }
+  const existing = await runs.find(runId, { includeExpired: true });
+  if (!existing) {
+    await runs.register({
+      runId,
+      trigger: 'automatic',
+      initiator: null,
+      verified: false,
+      upstreams: [],
+      maxTokens: 0,
+      ttlMs: 24 * 3600_000,
+    });
+  }
+  await runs.lockRun(runId, async record => {
+    if (!record) return { result: undefined };
+    const commits = readBundleBaseCommits(record.extra);
+    commits[bundleBaseCommitKey(repo, branch)] = baseCommit;
+    return {
+      result: undefined,
+      update: { extra: { ...record.extra, bundleBaseCommits: commits } },
+    };
+  });
+}
+
+/**
+ * Returns a denial reason when `baseCommit` does not match the exact SHA
+ * recorded server-side for `(runId, repo, branch)`, or `undefined` when allowed.
+ */
+export async function authorizeBundleBaseCommit(
+  runs: RunStore,
+  runId: string,
+  repo: string,
+  branch: string,
+  baseCommit: string,
+): Promise<string | undefined> {
+  if (!FULL_SHA_RE.test(baseCommit)) return 'invalid baseCommit';
+  const record = await runs.find(runId, { includeExpired: true });
+  if (!record) return 'baseCommit is not authorized for this run';
+  const commits = readBundleBaseCommits(record.extra);
+  const allowed = commits[bundleBaseCommitKey(repo, branch)];
+  if (!allowed || allowed !== baseCommit) {
+    return 'baseCommit is not authorized for this run';
+  }
+  return undefined;
+}
+

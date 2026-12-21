@@ -35,7 +35,6 @@ const waitRuntime: WaitRuntime = {
     return condition(fn, timeout);
   },
   sleep: ms => sleep(ms),
-  sleepUntil: (fn, timeout) => condition(fn, timeout),
   log,
 };
 

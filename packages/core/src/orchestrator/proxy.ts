@@ -26,6 +26,17 @@ export type ProxyOptions = {
   runKeyStore?: RunKeyStore;
   /** Serves GET /bundle/<repo>/<encoded-branch>[?baseCommit=<sha>] to a holder of a live run key. */
   bundle?: (repo: string, branch: string, baseCommit?: string) => Promise<Buffer>;
+  /**
+   * Validates an optional `?baseCommit=<sha>` query parameter on `GET /bundle/...`.
+   * Fail-closed: whenever `baseCommit` is supplied, the proxy refuses the request
+   * with 403 unless this callback returns `undefined`.
+   */
+  authorizeBundleBaseCommit?: (
+    runId: string,
+    repo: string,
+    branch: string,
+    baseCommit: string,
+  ) => Promise<string | undefined>;
   /** Accepts POST /patches from a holder of a live run key so patches stay out of workflow history. */
   savePatch?: (data: Buffer) => Promise<PatchRef>;
   /** Maximum accepted bytes on POST /patches (defaults to DEFAULT_MAX_PATCH_BYTES). */
@@ -162,10 +173,19 @@ export class LlmProxy {
       if (!holder || holder.revoked || this.now() > holder.expiresAt) return this.deny(res, 401, 'unknown or expired key');
       const repo = bundle[1];
       const branch = decodeURIComponent(bundle[2]);
-      const baseCommit = reqQuery ? new URLSearchParams(reqQuery).get('baseCommit')?.trim() || undefined : undefined;
+      const params = reqQuery ? new URLSearchParams(reqQuery) : undefined;
+      const hasBaseCommit = params?.has('baseCommit') === true;
+      const baseCommit = hasBaseCommit ? params!.get('baseCommit')?.trim() ?? '' : undefined;
       if (this.options.repoAccess) {
         const denial = await this.options.repoAccess.authorizeBundle(holder.runId, repo, branch);
         if (denial) return this.deny(res, 403, denial);
+      }
+      if (hasBaseCommit) {
+        if (!baseCommit || !this.options.authorizeBundleBaseCommit) {
+          return this.deny(res, 403, 'baseCommit is not authorized for this run');
+        }
+        const commitDenial = await this.options.authorizeBundleBaseCommit(holder.runId, repo, branch, baseCommit);
+        if (commitDenial) return this.deny(res, 403, commitDenial);
       }
       try {
         const data = await this.options.bundle(repo, branch, baseCommit);
