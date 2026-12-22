@@ -20,6 +20,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Abort queued workspace `flock` waiters with retryable `SandboxShutdown` on cancellation and invoke `cleanupWorkspace` from `StatefulSetSandboxProvider.kill`.
 - Add first-class workspace resources (`orchestrator_workspaces` in Postgres + in-memory store) with opaque ids, owner isolation, atomic leases, HTTP lease heartbeats (`POST /workspaces/:id/heartbeat`), wait-duration lease extension, parent-to-child lease delegation (`verifyWorkspaceLease` with handle binding), sliding idle TTL / hard lifetime / tombstones, structured error codes (`workspace_not_found`, `workspace_busy`, `workspace_expired`, `workspace_destroyed`, `workspace_lease_lost`, `workspace_lost`, `workspace_base_commit_missing`, `snapshot_too_large`, `workspace_repo_denied`), scratch workspaces, and chain-end gzip snapshots (`POST /workspaces/:id/snapshots`, `GET /workspaces/:id/snapshots/latest`) with `baseCommit` checkout, `--3way` push apply, and OpenCode `session export`/`import` (`-s <sessionId>`).
 
+- Add `AGENT_REASONING_EFFORT` on `sandbox` to send `reasoning_effort` with every OpenCode model request. When it is not set, nothing is sent.
+
 ### Changed
 
 - Count only `agent` steps toward the token, tool-call and execution-time limits of a delegation. A `workflow` step has the limits of its own workflow and may run for up to 23 hours, with the workspace lease and the run record renewed. Reported totals still include child workflows. Running delegations keep the old rules (`patched()` marker `delegation-agent-step-limits`).
@@ -34,6 +36,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - Fail a delegation's `workflow` step when its child ended with `human_answer_timeout`, `stopped` or `revision_limit`. The delegation reported `completed` before.
+- Return the signature that Gemini attaches to a tool call through its OpenAI-compatible endpoint. OpenCode dropped it, and Gemini rejects the next request of the same turn without it.
 - Save and restore the OpenCode session in workspace snapshots with `opencode export` and `opencode import`. The previous commands do not exist in OpenCode, so every snapshot of a workspace with an agent session failed and the previous snapshot was kept. Large sessions are no longer cut short.
 - Bill a delegation agent step only once when a stop, a timeout or a failed tool-call count interrupts the billing. Usage totals were already correct, but `revokeRunKey` and `runToolCallCount` could run twice. Delegations that are already past that point keep the old order (`patched()` marker `delegation-bill-once`).
 - Wake the per-user quota workflow when a request arrives right after it finished granting slots, instead of waiting for the next message.
