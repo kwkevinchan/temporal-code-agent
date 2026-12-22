@@ -1,9 +1,10 @@
 import { strict as assert } from 'node:assert';
 import { createServer } from 'node:http';
 import { test } from 'node:test';
-import { WorkspaceError } from '../domain/workspace/types';
-import { OAuthClientCredentialsTokenProvider } from '../adapters/llm-client/llmAuth';
-import { LlmProxy, usageOf } from './proxy';
+import { WorkspaceError } from '../../domain/workspace/types';
+import { OAuthClientCredentialsTokenProvider } from '../llm-client/llmAuth';
+import { usageOf } from './llmProxyHandler';
+import { LlmProxy } from './orchestratorHttpServer';
 
 async function upstream() {
   const seen: { auth?: string; body?: any }[] = [];

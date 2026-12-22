@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
-import { createMemoryOrchestratorStores } from '../../adapters/store-memory/memoryStores';
+import { createMemoryOrchestratorStores } from '../store-memory/memoryStores';
 import { resolveTrigger, runContextFromStore } from './runContext';
 
 test('the trigger comes only from a ticket; without one every run is automatic', async () => {

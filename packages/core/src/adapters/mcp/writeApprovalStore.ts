@@ -7,6 +7,7 @@ import {
   type WriteApprovalRecord,
 } from '../../domain/security/approvalRecords';
 import { redactText } from '../../domain/security/redact';
+import { isRecord } from '../../domain/shared/record';
 
 /** Pending write calls kept on one run. Older terminal rows are left in place. */
 export const MAX_PENDING_WRITE_APPROVALS = 16;
@@ -38,43 +39,28 @@ export function canonicalJson(value: unknown): string {
 
 function sortValue(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(sortValue);
-  if (value && typeof value === 'object') {
-    const src = value as Record<string, unknown>;
-    const out: Record<string, unknown> = {};
-    for (const key of Object.keys(src).sort()) out[key] = sortValue(src[key]);
-    return out;
-  }
-  return value;
+  if (!isRecord(value)) return value;
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(value).sort()) out[key] = sortValue(value[key]);
+  return out;
 }
 
 /**
  * Redact, then keep the value only when the canonical form fits the cap.
  * Truncating would make a later identical call fail to match.
  */
-export function redactArguments(
-  value: unknown,
-  secrets: readonly string[],
-): { ok: true; arguments: unknown; key: string } | { ok: false } {
+function redactArguments(value: unknown, secrets: readonly string[]): { arguments: unknown } | undefined {
   const redacted = redactText(canonicalJson(value), secrets);
-  if (redacted.length > MAX_WRITE_APPROVAL_ARG_CHARS) return { ok: false };
-  let parsed: unknown;
+  if (redacted.length > MAX_WRITE_APPROVAL_ARG_CHARS) return undefined;
   try {
-    parsed = JSON.parse(redacted);
+    const parsed: unknown = JSON.parse(redacted);
+    return canonicalJson(parsed).length > MAX_WRITE_APPROVAL_ARG_CHARS ? undefined : { arguments: parsed };
   } catch {
-    return { ok: false };
+    return undefined;
   }
-  const key = canonicalJson(parsed);
-  if (key.length > MAX_WRITE_APPROVAL_ARG_CHARS) return { ok: false };
-  return { ok: true, arguments: parsed, key };
 }
 
-export type RecordWriteResult =
-  | { kind: 'approved' }
-  | { kind: 'forward' }
-  | { kind: 'pending' }
-  | { kind: 'capped' }
-  | { kind: 'too_large' }
-  | { kind: 'missing' };
+export type RecordWriteResult = 'approved' | 'pending' | 'capped' | 'too_large' | 'missing';
 
 type WriteCallInput = {
   runId: string;
@@ -91,6 +77,11 @@ function sameCall(input: { upstream: string; tool: string }, hash: string) {
     item.upstream === input.upstream && item.tool === input.tool && item.argsHash === hash;
 }
 
+function withWriteApprovals(extra: Record<string, unknown>, writes: readonly WriteApprovalRecord[]) {
+  const writeApprovals = withRepoAccessPreserved(extra, pruneSettledWriteApprovals(writes));
+  return { extra: { ...extra, writeApprovals } };
+}
+
 /**
  * Under the run lock: report an unused identical approval without consuming
  * it, or record a pending request. A pending duplicate is not stored again.
@@ -102,37 +93,26 @@ export async function findOrRecordWriteApproval(
   input: WriteCallInput,
 ): Promise<RecordWriteResult> {
   const redacted = redactArguments(input.arguments, input.secrets);
-  if (!redacted.ok) return { kind: 'too_large' };
+  if (!redacted) return 'too_large';
   const hash = argumentsHash(input.arguments);
   return runs.lockRun<RecordWriteResult>(input.runId, async record => {
-    if (!record) return { result: { kind: 'missing' } };
+    if (!record) return { result: 'missing' };
     const list = readWriteApprovals(record.extra);
     const same = sameCall(input, hash);
-    if (list.some(item => item.status === 'approved' && same(item))) {
-      return { result: { kind: 'approved' as const } };
-    }
-    if (list.some(item => item.status === 'pending' && same(item))) {
-      return { result: { kind: 'pending' as const } };
-    }
-    if (list.filter(item => item.status === 'pending').length >= MAX_PENDING_WRITE_APPROVALS) {
-      return { result: { kind: 'capped' as const } };
-    }
-    const requestedAt = new Date(input.now).toISOString();
+    if (list.some(item => item.status === 'approved' && same(item))) return { result: 'approved' };
+    const pending = list.filter(item => item.status === 'pending');
+    if (pending.some(same)) return { result: 'pending' };
+    if (pending.length >= MAX_PENDING_WRITE_APPROVALS) return { result: 'capped' };
     list.push({
       id: input.id,
       upstream: input.upstream,
       tool: input.tool,
       arguments: redacted.arguments,
       argsHash: hash,
-      requestedAt,
+      requestedAt: new Date(input.now).toISOString(),
       status: 'pending',
     });
-    return {
-      result: { kind: 'pending' as const },
-      update: {
-        extra: { ...record.extra, writeApprovals: withRepoAccessPreserved(record.extra, pruneSettledWriteApprovals(list)) },
-      },
-    };
+    return { result: 'pending', update: withWriteApprovals(record.extra, list) };
   });
 }
 
@@ -152,11 +132,6 @@ export async function consumeWriteApproval(
     const approved = list.find(item => item.status === 'approved' && same(item));
     if (!approved) return { result: false };
     const next = list.map(item => (item === approved ? { ...item, status: 'used' as const } : item));
-    return {
-      result: true,
-      update: {
-        extra: { ...record.extra, writeApprovals: withRepoAccessPreserved(record.extra, pruneSettledWriteApprovals(next)) },
-      },
-    };
+    return { result: true, update: withWriteApprovals(record.extra, next) };
   });
 }

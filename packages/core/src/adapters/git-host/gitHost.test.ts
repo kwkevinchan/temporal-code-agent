@@ -13,7 +13,7 @@ import { createGitHostFromEnv, GitHubHost, GitLabHost, SshGitHost } from './inde
 import { findBlockedPaths } from '../../domain/security/blockedPaths';
 import { redactSecrets } from '../../domain/security/redact';
 import { type GitHost, type GitRemoteCredential } from '../../usecases/ports/gitHost';
-import { LlmProxy } from '../../orchestrator/proxy';
+import { LlmProxy } from '../http/orchestratorHttpServer';
 
 function initBareAndSeedRepo(root: string): { bareDir: string; seedDir: string } {
   const bareDir = join(root, 'remote.git');

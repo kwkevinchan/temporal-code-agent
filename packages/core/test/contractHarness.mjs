@@ -2,13 +2,13 @@ import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 
-const { LlmProxy } = require('../dist/orchestrator/proxy.js');
-const { McpGateway } = require('../dist/orchestrator/mcp/gateway.js');
+const { LlmProxy } = require('../dist/adapters/http/orchestratorHttpServer.js');
+const { McpGateway } = require('../dist/adapters/mcp/gateway.js');
 const {
   parseMcpGatewayConfig,
   loadMcpGatewayConfig,
   emptyMcpGatewayConfig,
-} = require('../dist/orchestrator/mcp/config.js');
+} = require('../dist/adapters/mcp/config.js');
 const {
   createMemoryOrchestratorStores,
   createPostgresOrchestratorStores,
@@ -23,8 +23,8 @@ const {
 } = require('../../sandbox-sts/dist/snapshot.js');
 const { referenceRepoDirName: sandboxReferenceRepoDirName } = require('../../sandbox-sts/dist/refRepos.js');
 const { createSandboxActivities } = require('../../sandbox-sts/dist/activities.js');
-const { encryptTicket } = require('../dist/orchestrator/mcp/ticket.js');
-const { TokenExchangeService } = require('../dist/orchestrator/mcp/tokenExchange.js');
+const { encryptTicket } = require('../dist/adapters/token-exchange/ticket.js');
+const { TokenExchangeService } = require('../dist/adapters/token-exchange/tokenExchangeService.js');
 const { NativeConnection, Worker } = require('@temporalio/worker');
 const { Connection, Client } = require('@temporalio/client');
 const { Pool } = require('pg');

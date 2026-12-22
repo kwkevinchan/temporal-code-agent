@@ -1,6 +1,8 @@
 import { readFileSync } from 'node:fs';
+import { isRecord } from '../../domain/shared/record';
 import { DEFAULT_GRANT_ACTION } from '../../usecases/ports/grantVerifier';
-import { authNeedsUser, tokenExchangeEnabled, type McpAuthConfig } from './auth';
+import { tokenExchangeEnabled } from '../token-exchange/tokenExchangeService';
+import { authNeedsUser, type McpAuthConfig } from './upstreamAuth';
 import {
   DEFAULT_MCP_LIMITS,
   MCP_LIMIT_CEILINGS,
@@ -52,6 +54,12 @@ export type McpGatewayConfig = {
   limits: McpLimits;
 };
 
+export type McpRuntime = {
+  config: McpGatewayConfig;
+  /** Absolute URL sandboxes use for `/mcp`. */
+  publicUrl: string;
+};
+
 export type LoadedMcpConfig = {
   config: McpGatewayConfig;
   warnings: string[];
@@ -71,10 +79,8 @@ function fail(message: string): never {
 }
 
 function asObject(value: unknown, path: string): Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    fail(`${path} must be a JSON object`);
-  }
-  return value as Record<string, unknown>;
+  if (!isRecord(value)) fail(`${path} must be a JSON object`);
+  return value;
 }
 
 function rejectUnknown(obj: Record<string, unknown>, allowed: readonly string[], path: string) {
@@ -100,35 +106,43 @@ function parseLimits(value: unknown, base: McpLimits, path: string): McpLimits {
   return out;
 }
 
+/** Rejects an entry that is listed more than once. */
+function parseUniqueList(list: unknown[], path: string, parseEntry: (entry: unknown) => string): string[] {
+  const names = new Set<string>();
+  for (const entry of list) {
+    const name = parseEntry(entry);
+    if (names.has(name)) fail(`${path} lists "${name}" more than once`);
+    names.add(name);
+  }
+  return [...names];
+}
+
 function parseToolList(value: unknown, path: string): string[] {
   if (!Array.isArray(value)) fail(`${path} must be an array of tool names`);
-  const names: string[] = [];
-  const seen = new Set<string>();
-  for (const entry of value) {
+  return parseUniqueList(value, path, entry => {
     if (typeof entry !== 'string' || !TOOL_NAME_RE.test(entry) || entry.includes('__')) {
       fail(`${path} entries must be tool names without "__" (got ${JSON.stringify(entry)})`);
     }
-    if (seen.has(entry)) fail(`${path} lists "${entry}" more than once`);
-    seen.add(entry);
-    names.push(entry);
-  }
-  return names;
+    return entry;
+  });
 }
 
 function parseNameList(value: unknown, path: string, known: ReadonlySet<string>): string[] {
   if (!Array.isArray(value)) fail(`${path} must be an array of upstream names or "all"`);
-  const names: string[] = [];
-  const seen = new Set<string>();
-  for (const entry of value) {
+  return parseUniqueList(value, path, entry => {
     if (typeof entry !== 'string' || !UPSTREAM_NAME_RE.test(entry)) {
       fail(`${path} has invalid upstream name ${JSON.stringify(entry)}`);
     }
     if (!known.has(entry)) fail(`${path} names "${entry}", which is not a configured upstream`);
-    if (seen.has(entry)) fail(`${path} lists "${entry}" more than once`);
-    seen.add(entry);
-    names.push(entry);
-  }
-  return names;
+    return entry;
+  });
+}
+
+function parseHttpUrl(value: unknown, path: string): string {
+  const url = typeof value === 'string' && URL.canParse(value) ? new URL(value) : undefined;
+  if (url?.protocol !== 'http:' && url?.protocol !== 'https:') fail(`${path} must be an http(s) URL`);
+  if (url.username || url.password) fail(`${path} must not include credentials`);
+  return url.toString();
 }
 
 function parseAccessList(value: unknown, path: string, known: ReadonlySet<string>): string[] | 'all' {
@@ -146,28 +160,11 @@ function parseAuth(value: unknown, path: string, env: NodeJS.ProcessEnv): McpAut
     if (obj.twoStageExchange !== undefined && typeof obj.twoStageExchange !== 'boolean') {
       fail(`${path}.twoStageExchange must be a boolean`);
     }
-    let backstageAuthUrl: string | undefined;
-    if (obj.backstageAuthUrl !== undefined) {
-      if (obj.twoStageExchange !== true) {
-        fail(`${path}.backstageAuthUrl requires twoStageExchange: true`);
-      }
-      if (typeof obj.backstageAuthUrl !== 'string') {
-        fail(`${path}.backstageAuthUrl must be an http(s) URL`);
-      }
-      let parsed: URL;
-      try {
-        parsed = new URL(obj.backstageAuthUrl);
-      } catch {
-        fail(`${path}.backstageAuthUrl must be an http(s) URL`);
-      }
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-        fail(`${path}.backstageAuthUrl must be an http(s) URL`);
-      }
-      if (parsed.username || parsed.password) {
-        fail(`${path}.backstageAuthUrl must not include credentials`);
-      }
-      backstageAuthUrl = parsed.toString();
+    if (obj.backstageAuthUrl !== undefined && obj.twoStageExchange !== true) {
+      fail(`${path}.backstageAuthUrl requires twoStageExchange: true`);
     }
+    const backstageAuthUrl =
+      obj.backstageAuthUrl === undefined ? undefined : parseHttpUrl(obj.backstageAuthUrl, `${path}.backstageAuthUrl`);
     return {
       type: 'token-exchange',
       audience: obj.audience,
@@ -207,24 +204,14 @@ function parseUpstream(
   if (typeof obj.name !== 'string' || !UPSTREAM_NAME_RE.test(obj.name)) {
     fail(`${path}.name must match ${UPSTREAM_NAME_RE}`);
   }
-  if (typeof obj.url !== 'string') fail(`${path}.url must be an http(s) URL`);
-  let url: URL;
-  try {
-    url = new URL(obj.url);
-  } catch {
-    fail(`${path}.url must be an http(s) URL`);
-  }
-  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-    fail(`${path}.url must be an http(s) URL`);
-  }
-  if (url.username || url.password) fail(`${path}.url must not include credentials`);
+  const url = parseHttpUrl(obj.url, `${path}.url`);
   const tools = parseToolList(obj.tools, `${path}.tools`);
   const writeTools = obj.writeTools === undefined ? [] : parseToolList(obj.writeTools, `${path}.writeTools`);
   const writeApproval = parseWriteApproval(obj.writeApproval, path);
   if (obj.auth === undefined) fail(`${path}.auth is required`);
   return {
     name: obj.name,
-    url: url.toString(),
+    url,
     tools,
     writeTools,
     writeApproval,
@@ -239,58 +226,55 @@ function parseWriteApproval(value: unknown, path: string): 'off' | 'per-call' {
   fail(`${path}.writeApproval must be "off" or "per-call"`);
 }
 
+function parseAccess(
+  value: unknown,
+  upstreams: readonly McpUpstreamConfig[],
+  names: ReadonlySet<string>,
+): McpAccessConfig {
+  if (value === undefined) return { default: 'all', unverified: [] };
+  const obj = asObject(value, 'access');
+  rejectUnknown(obj, ['default', 'byAction', 'unverified'], 'access');
+  if (obj.default === undefined) fail('access.default is required');
+  const defaults = parseAccessList(obj.default, 'access.default', names);
+  const unverified = obj.unverified === undefined ? [] : parseNameList(obj.unverified, 'access.unverified', names);
+  const needsUser = upstreams.find(({ name, auth }) => unverified.includes(name) && authNeedsUser(auth));
+  if (needsUser) {
+    fail(
+      `access.unverified names "${needsUser.name}", whose auth type ${needsUser.auth.type} needs a user identity that runs without a verified grant do not have`,
+    );
+  }
+  if (obj.byAction === undefined) return { default: defaults, unverified };
+  const byAction: NonNullable<McpAccessConfig['byAction']> = {};
+  for (const [action, list] of Object.entries(asObject(obj.byAction, 'access.byAction'))) {
+    if (!action.trim()) fail('access.byAction has an empty action name');
+    byAction[action] = parseAccessList(list, `access.byAction.${action}`, names);
+  }
+  return { default: defaults, unverified, byAction };
+}
+
 /** Strict parse of the upstream document. `env` is read for static token presence only. */
 export function parseMcpGatewayConfig(value: unknown, env: NodeJS.ProcessEnv = process.env): LoadedMcpConfig {
   const root = asObject(value, 'mcp config');
   rejectUnknown(root, ['upstreams', 'access', 'limits'], 'mcp config');
   if (!Array.isArray(root.upstreams)) fail('mcp config.upstreams must be an array');
-  const limits = parseLimits(root.limits, { ...DEFAULT_MCP_LIMITS }, 'limits');
+  const limits = parseLimits(root.limits, DEFAULT_MCP_LIMITS, 'limits');
   const upstreams = root.upstreams.map((entry, index) => parseUpstream(entry, index, limits, env));
   const names = new Set<string>();
-  for (const upstream of upstreams) {
-    if (names.has(upstream.name)) fail(`upstreams name "${upstream.name}" is duplicated`);
-    names.add(upstream.name);
+  for (const { name } of upstreams) {
+    if (names.has(name)) fail(`upstreams name "${name}" is duplicated`);
+    names.add(name);
   }
 
   // With the master switch off, a token-exchange upstream is a configuration error, not a warning.
   const exchangeUpstreams = upstreams.filter(upstream => upstream.auth.type === 'token-exchange');
   const exchangeOn = tokenExchangeEnabled(env); // also rejects an invalid value
   if (exchangeUpstreams.length > 0 && !exchangeOn) {
-    const names = exchangeUpstreams.map(upstream => `"${upstream.name}"`).join(', ');
     fail(
-      `upstream ${names} uses auth type token-exchange, but token exchange is disabled. ` +
+      `upstream ${exchangeUpstreams.map(({ name }) => `"${name}"`).join(', ')} uses auth type token-exchange, but token exchange is disabled. ` +
         'Set TOKEN_EXCHANGE_ENABLED=true (Helm: tokenExchange.enabled) first, or use auth type static or none.',
     );
   }
-  const warnings: string[] = [];
-  let access: McpAccessConfig;
-  if (root.access === undefined) {
-    access = { default: 'all', unverified: [] };
-  } else {
-    const obj = asObject(root.access, 'access');
-    rejectUnknown(obj, ['default', 'byAction', 'unverified'], 'access');
-    if (obj.default === undefined) fail('access.default is required');
-    const defaults = parseAccessList(obj.default, 'access.default', names);
-    const unverified = obj.unverified === undefined ? [] : parseNameList(obj.unverified, 'access.unverified', names);
-    for (const name of unverified) {
-      const upstream = upstreams.find(item => item.name === name)!;
-      if (authNeedsUser(upstream.auth)) {
-        fail(`access.unverified names "${name}", whose auth type ${upstream.auth.type} needs a user identity that runs without a verified grant do not have`);
-      }
-    }
-    let byAction: McpAccessConfig['byAction'];
-    if (obj.byAction !== undefined) {
-      const actions = asObject(obj.byAction, 'access.byAction');
-      byAction = {};
-      for (const [action, list] of Object.entries(actions)) {
-        if (!action.trim()) fail('access.byAction has an empty action name');
-        byAction[action] = parseAccessList(list, `access.byAction.${action}`, names);
-      }
-    }
-    access = { default: defaults, unverified, ...(byAction ? { byAction } : {}) };
-  }
-
-  return { config: { upstreams, access, limits }, warnings };
+  return { config: { upstreams, access: parseAccess(root.access, upstreams, names), limits }, warnings: [] };
 }
 
 /**
@@ -302,15 +286,13 @@ export function loadMcpGatewayConfig(env: NodeJS.ProcessEnv = process.env): Load
   const inline = env.MCP_UPSTREAMS?.trim();
   if (!file && !inline) return undefined;
   if (file && inline) fail('Set only one of MCP_UPSTREAMS_FILE or MCP_UPSTREAMS');
-  let raw: string;
+  let raw = inline ?? '';
   if (file) {
     try {
       raw = readFileSync(file, 'utf8');
     } catch (error) {
       fail(`MCP_UPSTREAMS_FILE ${file}: ${(error as Error).message}`);
     }
-  } else {
-    raw = inline!;
   }
   let parsed: unknown;
   try {

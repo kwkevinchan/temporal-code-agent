@@ -1,4 +1,3 @@
-// TODO(refactor): move TokenExchangeService to adapters/token-exchange in Commit 5
 import type {
   ExchangeTarget,
   TokenExchangeAdapter,
@@ -6,6 +5,7 @@ import type {
   UserTokenResult,
 } from '../../usecases/ports/tokenExchange';
 import type { RunLockUpdate, RunRecord, RunStore } from '../../domain/ledger/ports';
+import { isRecord } from '../../domain/shared/record';
 
 export type {
   ExchangeTarget,
@@ -68,9 +68,7 @@ export type ReauthMark = {
 };
 
 export function isReauthMark(value: unknown): value is ReauthMark {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
-  const mark = value as Record<string, unknown>;
-  return typeof mark.upstream === 'string' && typeof mark.at === 'string' && mark.at.length > 0;
+  return isRecord(value) && typeof value.upstream === 'string' && typeof value.at === 'string' && value.at.length > 0;
 }
 
 /**
@@ -155,47 +153,34 @@ export class TokenExchangeService {
       runId,
       async (record): Promise<{ result: UserTokenResult; update?: RunLockUpdate }> => {
         const opened = this.openStored(record);
-        if (!opened) return { result: { ok: false as const, reason: 'no-auth' as const } };
-        if (!opts?.force && opened.payload.accessToken && !this.needsRefresh(opened.payload.accessToken)) {
-          return { result: { ok: true as const, accessToken: opened.payload.accessToken } };
+        const { accessToken, refreshToken } = opened?.payload ?? {};
+        if (!opts?.force && accessToken && !this.needsRefresh(accessToken)) {
+          return { result: { ok: true, accessToken } };
         }
-        if (!opened.payload.refreshToken) {
-          return { result: { ok: false as const, reason: 'no-auth' as const } };
-        }
+        if (!record || !opened || !refreshToken) return { result: { ok: false, reason: 'no-auth' } };
         try {
-          const refreshed = await this.options.adapter.refreshToken(opened.payload.refreshToken);
+          const refreshed = await this.options.adapter.refreshToken(refreshToken);
           this.track(refreshed.accessToken, runId);
           if (refreshed.refreshToken) this.track(refreshed.refreshToken, runId);
-          const payload: TicketPayload = {
+          const ticket = encryptTicket(this.options.config.key, this.nextHeader(opened.header), {
             accessToken: refreshed.accessToken,
-            refreshToken: refreshed.refreshToken ?? opened.payload.refreshToken,
-          };
-          const ticket = encryptTicket(this.options.config.key, this.nextHeader(opened.header), payload);
+            refreshToken: refreshed.refreshToken ?? refreshToken,
+          });
           return {
-            result: { ok: true as const, accessToken: refreshed.accessToken },
-            update: { extra: { ...record!.extra, ticket } },
+            result: { ok: true, accessToken: refreshed.accessToken },
+            update: { extra: { ...record.extra, ticket } },
           };
         } catch (error) {
           // Only a rejected refresh token means the initiator must sign in again.
           // Network errors, timeouts, 5xx and other failures are temporary.
           if (!(error instanceof TokenRequestError && error.invalidGrant)) {
-            return { result: { ok: false as const, reason: 'temporary' as const } };
+            return { result: { ok: false, reason: 'temporary' } };
           }
-          const extra = {
-            ...record!.extra,
-            reauthRequired: { upstream: upstream ?? '', at: new Date(this.now()).toISOString() },
-          };
-          return { result: { ok: false as const, reason: 'reauth' as const }, update: { extra } };
+          const reauthRequired: ReauthMark = { upstream: upstream ?? '', at: new Date(this.now()).toISOString() };
+          return { result: { ok: false, reason: 'reauth' }, update: { extra: { ...record.extra, reauthRequired } } };
         }
       },
     );
-  }
-
-  private userTokenFailure(targetName: string, reason: 'no-auth' | 'reauth' | 'temporary'): UpstreamTokenResult {
-    if (reason === 'temporary') {
-      return { ok: false, message: `Upstream "${targetName}" authorization is temporarily unavailable. Try again later.` };
-    }
-    return { ok: false, message: reason === 'reauth' ? REAUTH_MESSAGE : NO_USER_AUTH_MESSAGE(targetName) };
   }
 
   /**
@@ -209,24 +194,19 @@ export class TokenExchangeService {
     opts?: { freshPerCall?: boolean },
   ): Promise<
     | { ok: true; token: string; expiresAt?: number }
-    | { ok: false; reason: 'no-auth' | 'reauth' | 'temporary'; message: string }
+    | { ok: false; reason: UserTokenFailure; message: string }
   > {
-    if (!this.options.adapter.exchangeSecondaryToken) {
-      return {
-        ok: false,
-        reason: 'temporary',
-        message: 'Secondary Backstage token exchange is not supported by the configured adapter.',
-      };
+    const { adapter } = this.options;
+    if (!adapter.exchangeSecondaryToken) {
+      const message = 'Secondary Backstage token exchange is not supported by the configured adapter.';
+      return { ok: false, reason: 'temporary', message };
     }
     const user = await this.userAccessToken(runId, 'backstage', { force: opts?.freshPerCall ?? true });
-    if (!user.ok) {
-      const msg = this.userTokenFailure('backstage', user.reason);
-      return { ok: false, reason: user.reason, message: msg.ok ? '' : msg.message };
-    }
+    if (!user.ok) return { ok: false, reason: user.reason, message: userTokenMessage('backstage', user.reason) };
     try {
-      const secondary = await this.options.adapter.exchangeSecondaryToken(user.accessToken, backstageAuthUrl);
-      this.track(secondary.token, runId);
-      return { ok: true, token: secondary.token, ...(secondary.expiresAt !== undefined ? { expiresAt: secondary.expiresAt } : {}) };
+      const { token, expiresAt } = await adapter.exchangeSecondaryToken(user.accessToken, backstageAuthUrl);
+      this.track(token, runId);
+      return { ok: true, token, ...(expiresAt !== undefined ? { expiresAt } : {}) };
     } catch {
       return { ok: false, reason: 'temporary', message: 'Backstage token exchange failed.' };
     }
@@ -238,80 +218,66 @@ export class TokenExchangeService {
     target: ExchangeTarget,
     opts?: { freshPerCall?: boolean },
   ): Promise<UpstreamTokenResult> {
-    let freshPerCall = opts?.freshPerCall === true;
-    if (!freshPerCall) {
-      const runRecord = await this.options.runs.find(runId, { includeExpired: true });
-      if (runRecord?.extra.offlineDelegation === true) {
-        freshPerCall = true;
+    const freshPerCall = opts?.freshPerCall === true || (await this.isOfflineDelegation(runId));
+    const cached = freshPerCall ? undefined : this.cached(runId, target.name);
+    if (cached) return bearer(cached);
+    const user = await this.userAccessToken(runId, target.name, { force: freshPerCall });
+    if (!user.ok) return { ok: false, message: userTokenMessage(target.name, user.reason) };
+
+    const exchange = this.exchangeFor(target);
+    if (typeof exchange === 'string') return { ok: false, message: exchange };
+    const attempt = async (accessToken: string): Promise<UpstreamTokenResult> => {
+      const { token, expiresAt } = await exchange(accessToken);
+      this.track(token, runId);
+      if (!freshPerCall && expiresAt !== undefined) {
+        this.cache.set(cacheKey(runId, target.name), { token, exp: expiresAt });
       }
-    }
-    if (!freshPerCall) {
-      const cached = this.cached(runId, target.name);
-      if (cached) return { ok: true, headers: { Authorization: `Bearer ${cached}` } };
-    }
-    const user = await this.userAccessToken(runId, target.name, freshPerCall ? { force: true } : undefined);
-    if (!user.ok) {
-      return this.userTokenFailure(target.name, user.reason);
-    }
+      return bearer(token);
+    };
+    const failed: UpstreamTokenResult = { ok: false, message: `Upstream "${target.name}" token exchange failed.` };
     try {
-      if (target.twoStageExchange) {
-        if (!target.backstageAuthUrl) {
-          return { ok: false, message: `Upstream "${target.name}" two-stage exchange is missing backstageAuthUrl.` };
-        }
-        if (!this.options.adapter.exchangeSecondaryToken) {
-          return { ok: false, message: `Upstream "${target.name}" two-stage exchange is not supported by the configured adapter.` };
-        }
-        const secondary = await this.options.adapter.exchangeSecondaryToken(user.accessToken, target.backstageAuthUrl);
-        if (freshPerCall) {
-          this.track(secondary.token, runId);
-        } else {
-          this.remember(runId, target.name, secondary.token, secondary.expiresAt);
-        }
-        return { ok: true, headers: { Authorization: `Bearer ${secondary.token}` } };
-      }
-      const exchanged = await this.options.adapter.exchangeToken(user.accessToken, target);
-      if (freshPerCall) {
-        this.track(exchanged.accessToken, runId);
-      } else {
-        this.remember(runId, target.name, exchanged.accessToken, exchanged.expiresAt);
-      }
-      return { ok: true, headers: { Authorization: `Bearer ${exchanged.accessToken}` } };
+      return await attempt(user.accessToken);
     } catch (error) {
-      // RFC 8693 token exchange reports a revoked/inactive subject_token as
-      // invalid_grant, invalid_token, or invalid_request.
-      // Only a rejected forced refresh marks reauthRequired.
-      if (
-        !target.twoStageExchange &&
-        error instanceof TokenRequestError &&
-        (error.invalidGrant || error.oauthError === 'invalid_request')
-      ) {
-        const refreshed = await this.userAccessToken(runId, target.name, { force: true });
-        if (!refreshed.ok) {
-          return this.userTokenFailure(target.name, refreshed.reason);
-        }
-        try {
-          const retried = await this.options.adapter.exchangeToken(refreshed.accessToken, target);
-          if (freshPerCall) {
-            this.track(retried.accessToken, runId);
-          } else {
-            this.remember(runId, target.name, retried.accessToken, retried.expiresAt);
-          }
-          return { ok: true, headers: { Authorization: `Bearer ${retried.accessToken}` } };
-        } catch {
-          return { ok: false, message: `Upstream "${target.name}" token exchange failed.` };
-        }
-      }
-      return { ok: false, message: `Upstream "${target.name}" token exchange failed.` };
+      if (target.twoStageExchange || !isRejectedSubjectToken(error)) return failed;
     }
+    // Only a rejected forced refresh marks reauthRequired.
+    const refreshed = await this.userAccessToken(runId, target.name, { force: true });
+    if (!refreshed.ok) return { ok: false, message: userTokenMessage(target.name, refreshed.reason) };
+    return attempt(refreshed.accessToken).catch(() => failed);
+  }
+
+  private async isOfflineDelegation(runId: string): Promise<boolean> {
+    const run = await this.options.runs.find(runId, { includeExpired: true });
+    return run?.extra.offlineDelegation === true;
+  }
+
+  /** The adapter call that turns a user token into this target's token, or why there is none. */
+  private exchangeFor(
+    target: ExchangeTarget,
+  ): string | ((accessToken: string) => Promise<{ token: string; expiresAt?: number }>) {
+    const { adapter } = this.options;
+    const { name, twoStageExchange, backstageAuthUrl } = target;
+    if (!twoStageExchange) {
+      return async subjectToken => {
+        const { accessToken, expiresAt } = await adapter.exchangeToken(subjectToken, target);
+        return { token: accessToken, expiresAt };
+      };
+    }
+    if (!backstageAuthUrl) return `Upstream "${name}" two-stage exchange is missing backstageAuthUrl.`;
+    if (!adapter.exchangeSecondaryToken) {
+      return `Upstream "${name}" two-stage exchange is not supported by the configured adapter.`;
+    }
+    return accessToken => adapter.exchangeSecondaryToken!(accessToken, backstageAuthUrl);
   }
 
   private openStored(record: RunRecord | undefined): { header: TicketHeader; payload: TicketPayload } | undefined {
-    const ticket = record && typeof record.extra.ticket === 'string' ? record.extra.ticket : undefined;
-    if (!ticket) return undefined;
+    const ticket = record?.extra.ticket;
+    if (!record || typeof ticket !== 'string' || !ticket) return undefined;
     try {
       const opened = decryptTicket(this.options.config.key, ticket);
-      if (opened.payload.accessToken) this.track(opened.payload.accessToken, record?.runId);
-      if (opened.payload.refreshToken) this.track(opened.payload.refreshToken, record?.runId);
+      const { accessToken, refreshToken } = opened.payload;
+      if (accessToken) this.track(accessToken, record.runId);
+      if (refreshToken) this.track(refreshToken, record.runId);
       return opened;
     } catch {
       return undefined;
@@ -320,36 +286,26 @@ export class TokenExchangeService {
 
   private needsRefresh(accessToken: string): boolean {
     const exp = readJwtExp(accessToken);
-    if (exp === undefined) return true;
+    return exp === undefined || this.expiresSoon(exp);
+  }
+
+  private expiresSoon(exp: number): boolean {
     return exp * 1000 - this.now() < TOKEN_REFRESH_SKEW_SECONDS * 1000;
   }
 
   private nextHeader(header: TicketHeader): TicketHeader {
-    return {
-      alg: 'dir',
-      enc: 'A256GCM',
-      workflowId: header.workflowId,
-      requestedBy: header.requestedBy,
-      trigger: header.trigger,
-      exp: Math.floor(this.now() / 1000) + this.options.config.ticketLifetimeSeconds,
-    };
+    return { ...header, exp: Math.floor(this.now() / 1000) + this.options.config.ticketLifetimeSeconds };
   }
 
   private cached(runId: string, upstream: string): string | undefined {
     const hit = this.cache.get(cacheKey(runId, upstream));
     if (!hit) return undefined;
-    if (hit.exp * 1000 - this.now() < TOKEN_REFRESH_SKEW_SECONDS * 1000) {
+    if (this.expiresSoon(hit.exp)) {
       this.cache.delete(cacheKey(runId, upstream));
       return undefined;
     }
     this.track(hit.token, runId);
     return hit.token;
-  }
-
-  private remember(runId: string, upstream: string, token: string, exp: number | undefined) {
-    this.track(token, runId);
-    if (exp === undefined) return;
-    this.cache.set(cacheKey(runId, upstream), { token, exp });
   }
 
   private track(secret: string, runId?: string) {
@@ -377,19 +333,15 @@ export class TokenExchangeService {
       if (key.startsWith(prefix)) this.cache.delete(key);
     }
     this.runSecrets.delete(runId);
-    let refreshTokenToRevoke: string | undefined;
-    await this.options.runs.lockRun(runId, async record => {
+    const { adapter, runs } = this.options;
+    const refreshToken = await runs.lockRun<string | undefined>(runId, async record => {
       if (!record || record.extra.ticket === undefined) return { result: undefined };
-      if (opts?.revoke && this.options.adapter.revokeToken) {
-        const opened = this.openStored(record);
-        refreshTokenToRevoke = opened?.payload.refreshToken;
-      }
-      const extra = { ...record.extra };
-      delete extra.ticket;
-      return { result: undefined, update: { extra } };
+      const opened = opts?.revoke && adapter.revokeToken ? this.openStored(record) : undefined;
+      const { ticket: _ticket, ...extra } = record.extra;
+      return { result: opened?.payload.refreshToken, update: { extra } };
     });
-    if (refreshTokenToRevoke && this.options.adapter.revokeToken) {
-      await this.options.adapter.revokeToken(refreshTokenToRevoke).catch(error => {
+    if (refreshToken && adapter.revokeToken) {
+      await adapter.revokeToken(refreshToken).catch(error => {
         console.warn(
           `token revocation failed for run ${runId}: ${error instanceof Error ? error.message : String(error)}`,
         );
@@ -405,6 +357,26 @@ export class TokenExchangeService {
 
 export function ticketTriggerOf(header: TicketHeader): TicketTrigger {
   return header.trigger;
+}
+
+type UserTokenFailure = Extract<UserTokenResult, { ok: false }>['reason'];
+
+function userTokenMessage(upstream: string, reason: UserTokenFailure): string {
+  if (reason === 'reauth') return REAUTH_MESSAGE;
+  if (reason === 'no-auth') return NO_USER_AUTH_MESSAGE(upstream);
+  return `Upstream "${upstream}" authorization is temporarily unavailable. Try again later.`;
+}
+
+/**
+ * RFC 8693 token exchange reports a revoked/inactive subject_token as
+ * invalid_grant, invalid_token, or invalid_request.
+ */
+function isRejectedSubjectToken(error: unknown): boolean {
+  return error instanceof TokenRequestError && (error.invalidGrant || error.oauthError === 'invalid_request');
+}
+
+function bearer(token: string): UpstreamTokenResult {
+  return { ok: true, headers: { Authorization: `Bearer ${token}` } };
 }
 
 function cacheKey(runId: string, upstream: string): string {
@@ -423,8 +395,8 @@ export function parseRefreshInterval(raw: string | undefined): number {
   if (!Number.isSafeInteger(amount) || amount <= 0) {
     throw new Error('TOKEN_EXCHANGE_REFRESH_INTERVAL must be a positive duration');
   }
-  const unit = match[2] ?? 's';
-  const ms = unit === 'ms' ? amount : unit === 's' ? amount * 1000 : unit === 'm' ? amount * 60_000 : amount * 3_600_000;
+  const unitMs = { ms: 1, s: 1_000, m: 60_000, h: 3_600_000 }[match[2] ?? 's']!;
+  const ms = amount * unitMs;
   if (ms < 1_000) {
     throw new Error('TOKEN_EXCHANGE_REFRESH_INTERVAL must be at least 1 second');
   }

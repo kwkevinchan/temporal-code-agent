@@ -15,9 +15,10 @@ import {
   type DelegationTarget,
 } from '../delegationTypes';
 import type { VerifiedGrant, VerifyGrantInput } from '../usecases/ports/grantVerifier';
-import { resolveRunUpstreams, type McpGatewayConfig } from './mcp/config';
-import { decryptTicket, encryptTicket, readJwtSub, TicketError } from './mcp/ticket';
-import type { TokenExchangeService } from './mcp/tokenExchange';
+import { resolveRunUpstreams, type McpGatewayConfig } from '../adapters/mcp/config';
+import { decryptTicket, encryptTicket, readJwtSub } from '../adapters/token-exchange/ticket';
+import { openAndVerifyTicket } from '../adapters/token-exchange/ticketIntake';
+import type { TokenExchangeService } from '../adapters/token-exchange/tokenExchangeService';
 import { MemoryJtiStore } from '../adapters/store-memory/memoryStores';
 import type { JtiStore, McpCallLogStore, RunStore } from '../domain/ledger/ports';
 
@@ -502,19 +503,12 @@ export function createDelegationActivities(deps: DelegationActivitiesDeps = {}) 
       if (!args.verified || !args.owner.trim()) {
         return { accepted: false };
       }
-      let opened;
-      try {
-        opened = decryptTicket(deps.exchange.config.key, ticket);
-      } catch (error) {
-        if (error instanceof TicketError) {
-          return { accepted: false };
-        }
-        return { accepted: false };
-      }
-      if (opened.header.workflowId !== args.workflowId) return { accepted: false };
-      if (opened.header.requestedBy !== args.owner) return { accepted: false };
-      if (opened.header.exp * 1000 <= now()) return { accepted: false };
-      if (!opened.payload.refreshToken) return { accepted: false };
+      const opened = openAndVerifyTicket(deps.exchange.config.key, ticket, {
+        workflowId: args.workflowId,
+        requestedBy: args.owner,
+        now: now(),
+      });
+      if (!opened.ok) return { accepted: false };
 
       await deps.runStore.register({
         runId: args.runId,

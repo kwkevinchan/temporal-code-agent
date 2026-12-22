@@ -15,7 +15,7 @@ import { isWorkspaceError, isWorkspaceLostError } from '../../domain/workspace/t
 import { orchestratorActivities } from '../../orchestrator/activities';
 import { pushPatch } from '../../adapters/git-cli/gitCli';
 import type { GitHost } from '../ports/gitHost';
-import { LlmProxy } from '../../orchestrator/proxy';
+import { LlmProxy } from '../../adapters/http/orchestratorHttpServer';
 import { authorizeBundleBaseCommit } from '../../adapters/repo-access/repoAccess';
 import { createMemoryOrchestratorStores } from '../../adapters/store-memory/memoryStores';
 import { parseWorkspaceConfig, WorkspaceError, WorkspaceService } from '../../adapters/env-config/workspaceEntry';

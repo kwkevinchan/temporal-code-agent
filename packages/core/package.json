@@ -44,12 +44,12 @@
       "default": "./dist/orchestrator/activities.js"
     },
     "./tokenExchange": {
-      "types": "./dist/orchestrator/mcp/tokenExchange.d.ts",
-      "default": "./dist/orchestrator/mcp/tokenExchange.js"
+      "types": "./dist/adapters/token-exchange/tokenExchangeService.d.ts",
+      "default": "./dist/adapters/token-exchange/tokenExchangeService.js"
     },
     "./ticket": {
-      "types": "./dist/orchestrator/mcp/ticket.d.ts",
-      "default": "./dist/orchestrator/mcp/ticket.js"
+      "types": "./dist/adapters/token-exchange/ticket.d.ts",
+      "default": "./dist/adapters/token-exchange/ticket.js"
     },
     "./workspaceTypes": {
       "types": "./dist/domain/workspace/types.d.ts",
@@ -94,8 +94,8 @@
       "workflows": ["dist/workflows.d.ts"],
       "grant": ["dist/adapters/grant/grantEnv.d.ts"],
       "activities": ["dist/orchestrator/activities.d.ts"],
-      "tokenExchange": ["dist/orchestrator/mcp/tokenExchange.d.ts"],
-      "ticket": ["dist/orchestrator/mcp/ticket.d.ts"],
+      "tokenExchange": ["dist/adapters/token-exchange/tokenExchangeService.d.ts"],
+      "ticket": ["dist/adapters/token-exchange/ticket.d.ts"],
       "workspaceTypes": ["dist/domain/workspace/types.d.ts"],
       "workspace": ["dist/adapters/env-config/workspaceEntry.d.ts"],
       "delegation": ["dist/delegation.d.ts"],

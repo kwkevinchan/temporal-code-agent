@@ -10,10 +10,7 @@ import type {
   PrepareChildDelegationArgs,
   PrepareChildDelegationResult,
 } from '../../orchestrator/delegationActivities';
-// TODO(refactor): migrate in subsequent layer commit
-import type { McpGatewayConfig } from '../../orchestrator/mcp/config';
-// TODO(refactor): migrate in subsequent layer commit
-import type { TicketTrigger } from '../../orchestrator/mcp/ticket';
+import type { TicketTrigger } from './tokenExchange';
 import type { RepoAccessView, WriteApprovalDecision, WriteApprovalView } from '../../domain/security/approvalRecords';
 import type { BundleDownloadStore, RepoGrantStore } from '../../domain/ledger/ports';
 import type {
@@ -79,12 +76,6 @@ export type IssueRunKeyArgs = {
   delegationWorkflowId?: string;
   /** Confirmed plan workflow targets keyed by entityRef for orchestrator-side agent addStep target resolution. */
   delegationAllowedTargets?: Record<string, DelegationTarget>;
-};
-
-export type McpRuntime = {
-  config: McpGatewayConfig;
-  /** Absolute URL sandboxes use for `/mcp`. */
-  publicUrl: string;
 };
 
 /** Ciphertext only. Plaintext tokens must not appear in activity arguments or results. */

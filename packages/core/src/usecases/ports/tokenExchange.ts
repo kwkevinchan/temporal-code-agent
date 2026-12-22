@@ -1,3 +1,8 @@
+import type { RunTrigger } from '../../domain/ledger/ports';
+
+/** How a person started the run. A run without a user ticket is `automatic` instead. */
+export type TicketTrigger = Exclude<RunTrigger, 'automatic'>;
+
 export type UserTokenResult =
   | { ok: true; accessToken: string }
   | { ok: false; reason: 'no-auth' | 'reauth' | 'temporary' };

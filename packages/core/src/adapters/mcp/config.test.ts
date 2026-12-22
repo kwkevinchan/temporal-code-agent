@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { tokenExchangeEnabled } from './auth';
+import { tokenExchangeEnabled } from '../token-exchange/tokenExchangeService';
 import { deriveMcpPublicUrl, loadMcpGatewayConfig, parseMcpGatewayConfig, resolveRunUpstreams, servableUpstreams } from './config';
 
 const docs = {

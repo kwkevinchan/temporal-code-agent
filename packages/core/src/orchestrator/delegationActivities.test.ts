@@ -10,10 +10,10 @@ import {
   createDelegationAddStepHandler,
   parseDelegationConfig,
 } from './delegationActivities';
-import { McpGateway } from './mcp/gateway';
-import { decryptTicket, encryptTicket, readJwtSub } from './mcp/ticket';
-import { TokenExchangeService, type TokenExchangeAdapter } from './mcp/tokenExchange';
-import { LlmProxy } from './proxy';
+import { McpGateway } from '../adapters/mcp/gateway';
+import { decryptTicket, encryptTicket, readJwtSub } from '../adapters/token-exchange/ticket';
+import { TokenExchangeService, type TokenExchangeAdapter } from '../adapters/token-exchange/tokenExchangeService';
+import { LlmProxy } from '../adapters/http/orchestratorHttpServer';
 import { createMemoryOrchestratorStores } from '../adapters/store-memory/memoryStores';
 
 const KEY = Buffer.alloc(32, 0x42);

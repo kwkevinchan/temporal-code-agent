@@ -1,9 +1,9 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
-import { LlmProxy } from '../proxy';
-import { orchestratorActivities } from '../activities';
-import { createMemoryOrchestratorStores } from '../../adapters/store-memory/memoryStores';
-import { createPostgresOrchestratorStores } from '../../adapters/store-postgres/postgresLedgerStores';
+import { LlmProxy } from '../http/orchestratorHttpServer';
+import { orchestratorActivities } from '../../orchestrator/activities';
+import { createMemoryOrchestratorStores } from '../store-memory/memoryStores';
+import { createPostgresOrchestratorStores } from '../store-postgres/postgresLedgerStores';
 import type { RunStore } from '../../domain/ledger/ports';
 import { decryptTicket, encryptTicket, readJwtExp, type TicketHeader, type TicketPayload } from './ticket';
 import {
@@ -15,7 +15,7 @@ import {
   TokenRequestError,
   type TokenExchangeAdapter,
   type TokenExchangeConfig,
-} from './tokenExchange';
+} from './tokenExchangeService';
 
 const TOKEN_EXCHANGE_GRANT = 'urn:ietf:params:oauth:grant-type:token-exchange';
 const ACCESS_TOKEN_TYPE = 'urn:ietf:params:oauth:token-type:access_token';

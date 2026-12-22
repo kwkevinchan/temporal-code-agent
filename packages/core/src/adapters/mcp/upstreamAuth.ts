@@ -1,32 +1,18 @@
-import type { RunTrigger } from './runContext';
-import {
-  tokenExchangeEnabled,
-  type TokenExchangeService,
-} from './tokenExchange';
-
-export { tokenExchangeEnabled };
+import type { UpstreamTokenResult } from '../../usecases/ports/tokenExchange';
+import type { TokenExchangeService } from '../token-exchange/tokenExchangeService';
+import type { RunContext } from './runContext';
 
 /**
  * One upstream's caller identity. `headers` receives the run context so the
  * token-exchange provider can use runId and initiator. `static` and `none`
  * do not. `secrets` is for redaction only. Never log it.
  */
-export type McpRunAuthContext = {
-  runId: string;
-  initiator: string | null;
-  verified: boolean;
-  trigger: RunTrigger;
-};
-
-export type AuthHeadersResult =
-  | { ok: true; headers: Record<string, string> }
-  | { ok: false; message: string };
+export type McpRunAuthContext = Omit<RunContext, 'upstreams'> & { runId: string };
 
 export interface UpstreamAuthProvider {
-  readonly type: McpAuthConfig['type'];
   /** Auth types that act as the run's initiator cannot serve runs without a user identity. */
   readonly needsUser: boolean;
-  headers(ctx: McpRunAuthContext): Promise<AuthHeadersResult>;
+  headers(ctx: McpRunAuthContext): Promise<UpstreamTokenResult>;
   secrets(): readonly string[];
 }
 
@@ -71,7 +57,7 @@ export function createAuthProvider(
 ): UpstreamAuthProvider {
   const exchange = options.exchange;
   if (auth.type === 'none') {
-    return { type: 'none', needsUser: false, headers: async () => ({ ok: true, headers: {} }), secrets: () => [] };
+    return { needsUser: false, headers: async () => ({ ok: true, headers: {} }), secrets: () => [] };
   }
   if (auth.type === 'token-exchange') {
     if (!exchange) {
@@ -91,7 +77,6 @@ export function createAuthProvider(
       );
     }
     return {
-      type: 'token-exchange',
       needsUser: true,
       headers: ctx =>
         exchange.authorizationHeader(ctx.runId, {
@@ -108,7 +93,6 @@ export function createAuthProvider(
     throw new Error(`MCP auth tokenEnv ${auth.tokenEnv} is empty`);
   }
   return {
-    type: 'static',
     needsUser: false,
     headers: async () => ({ ok: true, headers: { Authorization: `Bearer ${token}` } }),
     secrets: () => [token],

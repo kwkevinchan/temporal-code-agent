@@ -24,10 +24,10 @@ import {
   parseDelegationConfig,
 } from './orchestrator/delegationActivities';
 import { withReplayProtection, type GrantVerifier } from './adapters/grant/grantEnv';
-import { McpGateway } from './orchestrator/mcp/gateway';
-import { encryptTicket } from './orchestrator/mcp/ticket';
-import { TokenExchangeService, type TokenExchangeAdapter } from './orchestrator/mcp/tokenExchange';
-import { LlmProxy } from './orchestrator/proxy';
+import { McpGateway } from './adapters/mcp/gateway';
+import { encryptTicket } from './adapters/token-exchange/ticket';
+import { TokenExchangeService, type TokenExchangeAdapter } from './adapters/token-exchange/tokenExchangeService';
+import { LlmProxy } from './adapters/http/orchestratorHttpServer';
 import { createMemoryOrchestratorStores } from './adapters/store-memory/memoryStores';
 import { WorkspaceService } from './adapters/env-config/workspaceEntry';
 import type { SandboxHandle } from './usecases/ports/sandboxProvider';

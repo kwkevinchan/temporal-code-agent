@@ -1,20 +1,17 @@
 // TODO(refactor): migrate remaining activities in Commits 3-8
-import { ApplicationFailure } from '@temporalio/activity';
-import type { RunKey } from '../domain/shared/constants';
 import type {
-  McpRuntime,
   OrchestratorActivities,
   RepoAuditStores,
 } from '../usecases/ports/orchestratorActivities';
 import { createDefaultGrantVerifier } from '../adapters/grant/grantEnv';
-import { createVerifyGrantActivity } from '../adapters/temporal-activities/grantAndKey';
+import { createRunKeyActivities, createVerifyGrantActivity } from '../adapters/temporal-activities/grantAndKey';
 import type { GrantVerifier } from '../usecases/ports/grantVerifier';
 import type { SandboxDiscoveryOptions } from '../adapters/temporal-client/discovery';
 import { createWorkspaceActivities } from '../adapters/temporal-activities/workspace';
-import { resolveRunUpstreams, servableUpstreams } from './mcp/config';
-import { resolveTrigger } from './mcp/runContext';
-import { decryptTicket, TicketError, type TicketHeader, type TicketPayload } from './mcp/ticket';
-import { isReauthMark, type TokenExchangeService } from './mcp/tokenExchange';
+import { resolveRunUpstreams, type McpRuntime } from '../adapters/mcp/config';
+import { resolveTrigger } from '../adapters/mcp/runContext';
+import { openAndVerifyTicket } from '../adapters/token-exchange/ticketIntake';
+import { isReauthMark, type TokenExchangeService } from '../adapters/token-exchange/tokenExchangeService';
 import {
   applyRepoAccessDecision,
   applyWriteDecision,
@@ -26,10 +23,8 @@ import {
   readWriteApprovals,
   upsertGrantedRepos,
 } from '../domain/security/approvalRecords';
-import type { LlmProxy } from './proxy';
-import { repoAccessEnabled } from '../adapters/env-config/repoAllowlistEnv';
+import type { LlmProxy } from '../adapters/http/orchestratorHttpServer';
 import type { pushPatch } from '../adapters/git-cli/gitCli';
-import { ensureRunRepoList } from '../adapters/repo-access/repoAccess';
 import { createGitAndMemoryActivities } from '../adapters/temporal-activities/gitAndMemory';
 import { PatchStore } from '../adapters/store-memory/filePatchStore';
 import { MemoryWorkspaceStore } from '../adapters/store-memory/memoryStores';
@@ -43,7 +38,6 @@ import {
 
 export type * from '../usecases/ports/orchestratorActivities';
 
-/** What the sandbox may use for one run: a key for the proxy, never the LLM key. */
 export function orchestratorActivities(
   proxy: LlmProxy | undefined,
   publicUrl: string,
@@ -85,69 +79,15 @@ export function orchestratorActivities(
       internalChildGrantPrefix: INTERNAL_CHILD_GRANT_PREFIX,
       verifyInternalChildGrant: _verifyInternalChildGrant,
     }),
-    async issueRunKey(args) {
-      if (!proxy) throw ApplicationFailure.nonRetryable('No LLM key is configured on the orchestrator', 'NoLlmKey');
-      let maxTokens = args.maxTokens;
-      if (runStore) {
-        const existing = await runStore.find(args.runId, { includeExpired: true });
-        if (existing) maxTokens = Math.min(maxTokens, Math.max(0, existing.maxTokens - existing.usedTokens));
-      }
-      const key = await proxy.issue(args.runId, args.ttlSeconds * 1000, maxTokens);
-      const issued: RunKey = { key, baseUrl: publicUrl };
-      if (runStore && args.mcp) {
-        const verified = args.mcp.verified === true;
-        // Only a verified grant names the initiator. Anything else is caller-supplied and dropped.
-        const requestedBy = verified ? args.mcp.requestedBy : null;
-        const initiator = typeof requestedBy === 'string' && requestedBy.trim() ? requestedBy.trim() : null;
-        const stored = await runStore.register({
-          runId: args.runId,
-          trigger: resolveTrigger(),
-          initiator,
-          verified,
-          upstreams: mcp ? resolveRunUpstreams(mcp.config, verified) : [],
-          maxTokens: args.maxTokens,
-          ttlMs: args.ttlSeconds * 1000,
-        });
-        await runStore.extendExpiry(args.runId, args.ttlSeconds * 1000);
-        await runStore.setWaiting(args.runId, null);
-        if (
-          (typeof args.maxToolCalls === 'number' && Number.isInteger(args.maxToolCalls) && args.maxToolCalls > 0) ||
-          (typeof args.delegationWorkflowId === 'string' && args.delegationWorkflowId.trim().length > 0) ||
-          args.delegationAllowedTargets !== undefined
-        ) {
-          await runStore.lockRun(args.runId, async record => {
-            if (!record) return { result: undefined };
-            const extra = { ...record.extra };
-            if (typeof args.maxToolCalls === 'number' && Number.isInteger(args.maxToolCalls) && args.maxToolCalls > 0) {
-              extra.runMaxCalls = args.maxToolCalls;
-            }
-            if (typeof args.delegationWorkflowId === 'string' && args.delegationWorkflowId.trim()) {
-              extra.delegationWorkflowId = args.delegationWorkflowId.trim();
-            }
-            if (args.delegationAllowedTargets !== undefined) {
-              extra.delegationAllowedTargets = args.delegationAllowedTargets;
-            }
-            return { result: undefined, update: { extra } };
-          });
-        }
-        if (repoAccessEnabled() && args.repo && args.branch) {
-          await ensureRunRepoList(runStore, audit?.grants, {
-            runId: args.runId,
-            repo: args.repo,
-            branch: args.branch,
-          });
-        }
-        if (!mcp) return issued;
-        // Repository access serves the built-in tool even when no upstream is configured.
-        const hasDelegationTool = Boolean(args.delegationWorkflowId?.trim());
-        if (servableUpstreams(mcp.config, stored.upstreams).length === 0 && !repoAccessEnabled() && !hasDelegationTool) {
-          return issued;
-        }
-        return { ...issued, mcpUrl: mcp.publicUrl };
-      }
-      if (!mcp || !args.mcp) return issued;
-      return issued;
-    },
+    ...createRunKeyActivities({
+      proxy,
+      publicUrl,
+      mcp,
+      runStore,
+      repoGrants: audit?.grants,
+      exchange,
+      mcpCalls: delegationDeps?.mcpCalls,
+    }),
     /**
      * Validate the user ticket and, when it is usable, store the ciphertext and
      * the header trigger on the run row. The switch off skips decryption.
@@ -161,30 +101,16 @@ export function orchestratorActivities(
       }
       const refreshIntervalMs = exchange.config.refreshIntervalMs;
       if (!ticket) return { accepted: false, refreshIntervalMs };
-      const opened = openTicket(exchange, ticket);
+      const { workflowId, requestedBy } = args;
+      const verified = args.verified && Boolean(requestedBy);
+      const opened = openAndVerifyTicket(exchange.config.key, ticket, {
+        workflowId,
+        requestedBy,
+        verified,
+        now: Date.now(),
+      });
       if (!opened.ok) {
         console.warn(`ignoring user ticket: ${opened.reason}`);
-        return { accepted: false, refreshIntervalMs };
-      }
-      if (!args.verified || !args.requestedBy) {
-        console.warn('ignoring user ticket: grant was not verified');
-        return { accepted: false, refreshIntervalMs };
-      }
-      if (opened.header.workflowId !== args.workflowId) {
-        console.warn('ignoring user ticket: workflow id does not match');
-        return { accepted: false, refreshIntervalMs };
-      }
-      if (opened.header.requestedBy !== args.requestedBy) {
-        console.warn('ignoring user ticket: requestedBy does not match');
-        return { accepted: false, refreshIntervalMs };
-      }
-      // exp is an intake deadline: checked once, here, when the ticket is accepted.
-      if (opened.header.exp * 1000 <= Date.now()) {
-        console.warn('ignoring user ticket: past its intake deadline');
-        return { accepted: false, refreshIntervalMs };
-      }
-      if (!opened.payload.refreshToken) {
-        console.warn('ignoring user ticket: no refresh token');
         return { accepted: false, refreshIntervalMs };
       }
       if (!runStore) return { accepted: false, refreshIntervalMs };
@@ -235,35 +161,18 @@ export function orchestratorActivities(
         return { accepted: false };
       }
       const ticket = args.ticket.trim();
-      const opened = openTicket(exchange, ticket);
+      const opened = openAndVerifyTicket(exchange.config.key, ticket, {
+        workflowId: args.workflowId,
+        requestedBy: args.requestedBy,
+        now: Date.now(),
+      });
       if (!opened.ok) {
         console.warn(`ignoring reauth ticket: ${opened.reason}`);
         return { accepted: false };
       }
-      if (opened.header.workflowId !== args.workflowId) {
-        console.warn('ignoring reauth ticket: workflow id does not match');
-        return { accepted: false };
-      }
-      if (!args.requestedBy || opened.header.requestedBy !== args.requestedBy) {
-        console.warn('ignoring reauth ticket: requestedBy does not match');
-        return { accepted: false };
-      }
-      if (opened.header.trigger !== 'user' && opened.header.trigger !== 'model') {
-        console.warn('ignoring reauth ticket: trigger is not user or model');
-        return { accepted: false };
-      }
       const record = await runStore.find(args.runId, { includeExpired: true });
-      if (!record || (record.trigger !== 'user' && record.trigger !== 'model')) {
+      if (!record || record.trigger === 'automatic') {
         console.warn('ignoring reauth ticket: run has no user trigger');
-        return { accepted: false };
-      }
-      // exp is an intake deadline: checked once, here, when the re-login ticket is accepted.
-      if (opened.header.exp * 1000 <= Date.now()) {
-        console.warn('ignoring reauth ticket: past its intake deadline');
-        return { accepted: false };
-      }
-      if (!opened.payload.refreshToken) {
-        console.warn('ignoring reauth ticket: no refresh token');
         return { accepted: false };
       }
       await runStore.lockRun(args.runId, async current => {
@@ -367,49 +276,5 @@ export function orchestratorActivities(
         return { result: undefined, update: { extra } };
       });
     },
-    async revokeRunKey(args) {
-      const revoked = await proxy?.revoke(args.runId);
-      const toolCalls = delegationDeps?.mcpCalls
-        ? (await delegationDeps.mcpCalls.usage(args.runId)).calls
-        : 0;
-      const toolMeta = toolCalls > 0 ? { toolCalls } : {};
-      if (!runStore) return { usedTokens: revoked?.used ?? 0, ...toolMeta };
-      let usedTokens: number;
-      if (revoked?.key) {
-        const acc = await runStore.accumulateUsage(args.runId, revoked.key, revoked.used);
-        usedTokens = acc ? acc.usedTokens : revoked.used;
-      } else {
-        // The key row is gone (swept after its TTL, which can happen during a long
-        // wait). Its usage was already added to the run total when it was revoked
-        // before the wait, so report the run's accumulated total instead of 0.
-        usedTokens = (await runStore.find(args.runId, { includeExpired: true }))?.usedTokens ?? 0;
-      }
-      if (args.extendTtlSeconds && args.extendTtlSeconds > 0) {
-        await runStore.extendExpiry(args.runId, args.extendTtlSeconds * 1000);
-      }
-      if (args.waiting !== undefined) {
-        await runStore.setWaiting(args.runId, args.waiting);
-      }
-      if (args.waiting === null) {
-        // Final revoke: the run ended. Drop its in-memory tokens and stored ticket.
-        await exchange?.forgetRun(args.runId);
-      }
-      return { usedTokens, ...toolMeta };
-    },
   };
-}
-
-function openTicket(
-  exchange: TokenExchangeService,
-  ticket: string,
-): { ok: true; header: TicketHeader; payload: TicketPayload } | { ok: false; reason: string } {
-  try {
-    const opened = decryptTicket(exchange.config.key, ticket);
-    return { ok: true, header: opened.header, payload: opened.payload };
-  } catch (error) {
-    if (error instanceof TicketError && error.code === 'unsupported') {
-      return { ok: false, reason: 'unsupported alg or enc' };
-    }
-    return { ok: false, reason: 'could not decrypt' };
-  }
 }

@@ -1,5 +1,3 @@
-export { callCountsTowardLimit, limitRejection } from '../../domain/ledger/rules';
-
 /** Defaults from the gateway contract. Overridable globally and per upstream. */
 export const DEFAULT_MCP_LIMITS = {
   maxCallsPerRun: 30,
@@ -50,27 +48,8 @@ export function isWriteTool(
   annotations: ToolAnnotations | undefined,
   writeTools: readonly string[],
 ): boolean {
-  if (writeTools.includes(toolName)) return true;
-  if (annotations?.readOnlyHint === false) return true;
-  if (annotations?.destructiveHint === true) return true;
-  return false;
-}
-
-/**
- * Whether a tool may be forwarded.
- *
- * A write stays blocked until the caller passes `approved`. That flag means
- * this run has one unused approval for these exact arguments, which the
- * gateway has already consumed. `writeApproval: "off"` never passes it.
- */
-export function classifyTool(
-  toolName: string,
-  annotations: ToolAnnotations | undefined,
-  writeTools: readonly string[],
-  approved = false,
-): 'allow' | 'blocked' {
-  if (!isWriteTool(toolName, annotations, writeTools)) return 'allow';
-  return approved ? 'allow' : 'blocked';
+  const annotatedAsWrite = annotations?.readOnlyHint === false || annotations?.destructiveHint === true;
+  return annotatedAsWrite || writeTools.includes(toolName);
 }
 
 export function prefixToolName(upstream: string, tool: string): string {

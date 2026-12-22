@@ -1,3 +1,4 @@
+import { parseApprovalReply } from './domain/security/approvalDecision';
 import { ApplicationFailure } from '@temporalio/workflow';
 import {
   DEFAULT_HUMAN_ANSWER_TIMEOUT_HOURS,
@@ -248,31 +249,6 @@ function formatWriteQuestion(pending: readonly WriteCallView[]): string {
     'Any other reply rejects them and continues the run; the reply is the reason.',
     'The approval drawer reject button sends stop, which ends the run.',
   ].join('\n');
-}
-
-/**
- * Approval words. An English word must stand alone or be followed by
- * whitespace or punctuation, so "okay" or "yesterday" do not approve.
- */
-const WRITE_APPROVAL_WORDS = ['approve', 'approved', 'yes', 'ok'] as const;
-const WRITE_APPROVAL_WORDS_ZH = ['核准', '同意'] as const;
-
-/**
- * A reply approves every pending call only when the trimmed text starts with
- * an approval word. Everything else rejects them, and the trimmed reply is
- * the reason.
- */
-function writeReplyDecision(answer: string): { decision: 'approve' } | { decision: 'reject'; reason: string } {
-  const trimmed = answer.trim();
-  const lower = trimmed.toLowerCase();
-  const english = WRITE_APPROVAL_WORDS.some(word => {
-    if (!lower.startsWith(word)) return false;
-    const next = trimmed.slice(word.length);
-    return next === '' || /^[\s\p{P}]/u.test(next);
-  });
-  const chinese = WRITE_APPROVAL_WORDS_ZH.some(word => trimmed.startsWith(word));
-  if (english || chinese) return { decision: 'approve' };
-  return { decision: 'reject', reason: trimmed };
 }
 
 type RepoCallView = { id: string; repo: string; branch: string; reason?: string };
@@ -741,7 +717,7 @@ export async function runCodeAgentWorkflow(
       const decided =
         wait.status === 'timeout'
           ? { decision: 'reject' as const, reason: WRITE_APPROVAL_TIMEOUT_REASON }
-          : writeReplyDecision(wait.answer.answer);
+          : parseApprovalReply(wait.answer.answer);
       const answeredBy = wait.status === 'answered' ? wait.answer.answeredBy : undefined;
       await deps.orchestrator.decideWriteApprovals({
         runId,
@@ -800,7 +776,7 @@ export async function runCodeAgentWorkflow(
     const decided =
       wait.status === 'timeout'
         ? { decision: 'reject' as const, reason: WRITE_APPROVAL_TIMEOUT_REASON }
-        : writeReplyDecision(wait.answer.answer);
+        : parseApprovalReply(wait.answer.answer);
     const answeredBy = wait.status === 'answered' ? wait.answer.answeredBy : undefined;
     await deps.orchestrator.decideWriteApprovals({
       runId,

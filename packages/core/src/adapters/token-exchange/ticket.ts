@@ -1,4 +1,8 @@
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
+import { isRecord } from '../../domain/shared/record';
+import type { TicketTrigger } from '../../usecases/ports/tokenExchange';
+
+export type { TicketTrigger };
 
 /** Direct encryption with a 32-byte key. The encrypted key segment is empty. */
 const ALG = 'dir';
@@ -6,8 +10,6 @@ const ALG = 'dir';
 const ENC = 'A256GCM';
 const IV_BYTES = 12;
 const TAG_BYTES = 16;
-
-export type TicketTrigger = 'user' | 'model';
 
 /**
  * Protected header of a user-authorization ticket.
@@ -70,12 +72,9 @@ export function decryptTicket(key: Buffer, compact: string): { header: TicketHea
     throw new TicketError('jwe parts are incomplete', 'malformed');
   }
   const header = parseHeader(protectedHeader);
-  if (header.alg !== ALG || header.enc !== ENC) {
-    throw new TicketError('unsupported jwe alg or enc', 'unsupported');
-  }
-  const iv = decodePart(ivPart, 'iv');
-  const ciphertext = decodePart(ciphertextPart, 'ciphertext');
-  const tag = decodePart(tagPart, 'tag');
+  const iv = Buffer.from(ivPart, 'base64url');
+  const ciphertext = Buffer.from(ciphertextPart, 'base64url');
+  const tag = Buffer.from(tagPart, 'base64url');
   if (iv.length !== IV_BYTES || tag.length !== TAG_BYTES) {
     throw new TicketError('jwe iv or tag has the wrong length', 'malformed');
   }
@@ -91,28 +90,26 @@ export function decryptTicket(key: Buffer, compact: string): { header: TicketHea
   return { header, payload: parsePayload(plaintext.toString('utf8')) };
 }
 
-/** Read a JWT `exp` claim (seconds) without verifying the signature. */
-export function readJwtExp(token: string): number | undefined {
-  const parts = token.split('.');
-  if (parts.length < 2 || !parts[1]) return undefined;
+/** Reads one JWT claim without verifying the signature. */
+function readJwtClaim(token: string, claim: 'exp' | 'sub'): unknown {
   try {
-    const json = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as { exp?: unknown };
-    return typeof json.exp === 'number' && Number.isFinite(json.exp) ? json.exp : undefined;
+    const body: unknown = JSON.parse(Buffer.from(token.split('.')[1] ?? '', 'base64url').toString('utf8'));
+    return isRecord(body) ? body[claim] : undefined;
   } catch {
     return undefined;
   }
 }
 
+/** Read a JWT `exp` claim (seconds) without verifying the signature. */
+export function readJwtExp(token: string): number | undefined {
+  const exp = readJwtClaim(token, 'exp');
+  return typeof exp === 'number' && Number.isFinite(exp) ? exp : undefined;
+}
+
 /** Read a JWT `sub` claim without verifying the signature. */
 export function readJwtSub(token: string): string | undefined {
-  const parts = token.split('.');
-  if (parts.length < 2 || !parts[1]) return undefined;
-  try {
-    const json = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as { sub?: unknown };
-    return typeof json.sub === 'string' && json.sub.trim() ? json.sub.trim() : undefined;
-  } catch {
-    return undefined;
-  }
+  const sub = readJwtClaim(token, 'sub');
+  return typeof sub === 'string' ? sub.trim() || undefined : undefined;
 }
 
 /** Decode a 32-byte key from base64 or base64url. */
@@ -135,20 +132,8 @@ function assertKey(key: Buffer) {
   if (key.length !== 32) throw new TicketError('encryption key must be 32 bytes', 'invalid');
 }
 
-function encodeHeader(header: TicketHeader): string {
-  return b64url(
-    Buffer.from(
-      JSON.stringify({
-        alg: header.alg,
-        enc: header.enc,
-        workflowId: header.workflowId,
-        requestedBy: header.requestedBy,
-        exp: header.exp,
-        trigger: header.trigger,
-      }),
-      'utf8',
-    ),
-  );
+function encodeHeader({ alg, enc, workflowId, requestedBy, exp, trigger }: TicketHeader): string {
+  return b64url(Buffer.from(JSON.stringify({ alg, enc, workflowId, requestedBy, exp, trigger }), 'utf8'));
 }
 
 function parseHeader(protectedHeader: string): TicketHeader {
@@ -158,35 +143,26 @@ function parseHeader(protectedHeader: string): TicketHeader {
   } catch {
     throw new TicketError('jwe protected header is not json', 'malformed');
   }
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+  if (!isRecord(parsed)) {
     throw new TicketError('jwe protected header is not an object', 'malformed');
   }
-  const header = parsed as Record<string, unknown>;
-  const alg = header.alg;
-  const enc = header.enc;
+  const { alg, enc, workflowId, requestedBy, exp, trigger } = parsed;
   if (alg !== ALG || enc !== ENC) {
     throw new TicketError('unsupported jwe alg or enc', 'unsupported');
   }
-  if (typeof header.workflowId !== 'string' || !header.workflowId) {
+  if (typeof workflowId !== 'string' || !workflowId) {
     throw new TicketError('jwe workflowId is missing', 'invalid');
   }
-  if (typeof header.requestedBy !== 'string' || !header.requestedBy) {
+  if (typeof requestedBy !== 'string' || !requestedBy) {
     throw new TicketError('jwe requestedBy is missing', 'invalid');
   }
-  if (typeof header.exp !== 'number' || !Number.isFinite(header.exp)) {
+  if (typeof exp !== 'number' || !Number.isFinite(exp)) {
     throw new TicketError('jwe exp is missing', 'invalid');
   }
-  if (header.trigger !== 'user' && header.trigger !== 'model') {
+  if (trigger !== 'user' && trigger !== 'model') {
     throw new TicketError('jwe trigger is missing', 'invalid');
   }
-  return {
-    alg,
-    enc,
-    workflowId: header.workflowId,
-    requestedBy: header.requestedBy,
-    exp: header.exp,
-    trigger: header.trigger,
-  };
+  return { alg, enc, workflowId, requestedBy, exp, trigger };
 }
 
 function parsePayload(text: string): TicketPayload {
@@ -196,18 +172,16 @@ function parsePayload(text: string): TicketPayload {
   } catch {
     throw new TicketError('jwe payload is not json', 'invalid');
   }
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+  if (!isRecord(parsed)) {
     throw new TicketError('jwe payload is not an object', 'invalid');
   }
-  const body = parsed as Record<string, unknown>;
-  if (body.accessToken !== undefined && typeof body.accessToken !== 'string') {
+  const { accessToken, refreshToken } = parsed;
+  if (accessToken !== undefined && typeof accessToken !== 'string') {
     throw new TicketError('jwe access token is not a string', 'invalid');
   }
-  if (body.refreshToken !== undefined && typeof body.refreshToken !== 'string') {
+  if (refreshToken !== undefined && typeof refreshToken !== 'string') {
     throw new TicketError('jwe refresh token is not a string', 'invalid');
   }
-  const accessToken = typeof body.accessToken === 'string' && body.accessToken ? body.accessToken : undefined;
-  const refreshToken = typeof body.refreshToken === 'string' && body.refreshToken ? body.refreshToken : undefined;
   if (!accessToken && !refreshToken) {
     throw new TicketError('jwe payload has no access token or refresh token', 'invalid');
   }
@@ -215,14 +189,6 @@ function parsePayload(text: string): TicketPayload {
     ...(accessToken ? { accessToken } : {}),
     ...(refreshToken ? { refreshToken } : {}),
   };
-}
-
-function decodePart(part: string, label: string): Buffer {
-  try {
-    return Buffer.from(part, 'base64url');
-  } catch {
-    throw new TicketError(`jwe ${label} is not base64url`, 'malformed');
-  }
 }
 
 function b64url(buf: Buffer): string {

@@ -8,12 +8,12 @@ import { test } from 'node:test';
 import { orchestratorActivities } from '../../orchestrator/activities';
 import { bundle, pushPatch } from '../git-cli/gitCli';
 import type { GitHost } from '../../usecases/ports/gitHost';
-import { emptyMcpGatewayConfig } from '../../orchestrator/mcp/config';
-import { McpGateway } from '../../orchestrator/mcp/gateway';
-import { runContextFromStore } from '../../orchestrator/mcp/runContext';
+import { emptyMcpGatewayConfig } from '../mcp/config';
+import { McpGateway } from '../mcp/gateway';
+import { runContextFromStore } from '../mcp/runContext';
 import { readRepoAccessRecords, readWriteApprovals } from '../../domain/security/approvalRecords';
-import { findOrRecordWriteApproval } from '../../orchestrator/mcp/writeApproval';
-import { LlmProxy } from '../../orchestrator/proxy';
+import { findOrRecordWriteApproval } from '../mcp/writeApprovalStore';
+import { LlmProxy } from '../http/orchestratorHttpServer';
 import {
   addedRepoMessage,
   alreadyAddedMessage,

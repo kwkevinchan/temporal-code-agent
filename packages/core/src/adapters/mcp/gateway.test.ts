@@ -2,10 +2,10 @@ import { strict as assert } from 'node:assert';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { Socket } from 'node:net';
 import { test } from 'node:test';
-import { orchestratorActivities, type OrchestratorActivities } from '../activities';
-import { LlmProxy } from '../proxy';
-import { createMemoryOrchestratorStores } from '../../adapters/store-memory/memoryStores';
-import { createPostgresOrchestratorStores } from '../../adapters/store-postgres/postgresLedgerStores';
+import { orchestratorActivities, type OrchestratorActivities } from '../../orchestrator/activities';
+import { LlmProxy } from '../http/orchestratorHttpServer';
+import { createMemoryOrchestratorStores } from '../store-memory/memoryStores';
+import { createPostgresOrchestratorStores } from '../store-postgres/postgresLedgerStores';
 import type { OrchestratorStores } from '../../domain/ledger/ports';
 import {
   approvalRequestedMessage,
@@ -15,7 +15,7 @@ import {
   MAX_PENDING_WRITE_APPROVALS,
   MAX_WRITE_APPROVAL_ARG_CHARS,
   pendingCapMessage,
-} from './writeApproval';
+} from './writeApprovalStore';
 import {
   MAX_SETTLED_WRITE_APPROVALS,
   readWriteApprovals,
@@ -26,9 +26,9 @@ import { MCP_PROTOCOL_VERSION } from './limits';
 import { parseMcpGatewayConfig } from './config';
 import { McpGateway } from './gateway';
 import { runContextFromStore } from './runContext';
-import { encryptTicket, readJwtExp } from './ticket';
-import { TokenRequestError, type TokenExchangeAdapter } from './tokenExchange';
-import { NO_USER_AUTH_MESSAGE, REAUTH_MESSAGE } from './tokenExchange';
+import { encryptTicket, readJwtExp } from '../token-exchange/ticket';
+import { TokenRequestError, type TokenExchangeAdapter } from '../token-exchange/tokenExchangeService';
+import { NO_USER_AUTH_MESSAGE, REAUTH_MESSAGE } from '../token-exchange/tokenExchangeService';
 
 const TOKEN = 'static-token-value';
 

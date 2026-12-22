@@ -1,7 +1,6 @@
 import type { LlmConfig, LlmOAuthConfig } from '../../domain/shared/constants';
 import { isRecord } from '../../domain/shared/record';
-// TODO(refactor): move with the ticket module in the next commit
-import { readJwtExp } from '../../orchestrator/mcp/ticket';
+import { readJwtExp } from '../token-exchange/ticket';
 
 /** Timeout of one OAuth 2.0 client_credentials token request. */
 export const LLM_OAUTH_TOKEN_TIMEOUT_MS = 10_000;

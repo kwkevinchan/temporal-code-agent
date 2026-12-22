@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { ApplicationFailure } from '@temporalio/activity';
 import { orchestratorActivities } from '../../orchestrator/activities';
 import { PatchStore } from './filePatchStore';
-import { LlmProxy } from '../../orchestrator/proxy';
+import { LlmProxy } from '../http/orchestratorHttpServer';
 
 test('PatchStore handles >2 MB patches and removes them after verified read', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'patch-store-'));

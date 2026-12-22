@@ -1,3 +1,4 @@
+import { isRecord } from '../../domain/shared/record';
 import { MCP_PROTOCOL_VERSION, type ToolAnnotations } from './limits';
 
 export type UpstreamTool = {
@@ -36,7 +37,6 @@ export type UpstreamClientOptions = {
   timeoutMs: number;
   maxResponseBytes: number;
   fetchImpl?: typeof fetch;
-  signal?: AbortSignal;
 };
 
 type RpcResult = { result: unknown; bytes: number };
@@ -52,6 +52,8 @@ export class McpUpstreamClient {
   private protocolVersion = MCP_PROTOCOL_VERSION;
   private nextId = 1;
   private opened = false;
+  /** One deadline for the whole operation (initialize, tools/list and tools/call together). */
+  private deadline?: AbortSignal;
   private readonly fetchImpl: typeof fetch;
 
   constructor(private readonly options: UpstreamClientOptions) {
@@ -65,13 +67,8 @@ export class McpUpstreamClient {
     for (let page = 0; page < 20; page++) {
       const { result } = await this.request('tools/list', cursor ? { cursor } : {});
       const body = asRecord(result);
-      const listed = body?.tools;
-      if (Array.isArray(listed)) {
-        for (const entry of listed) {
-          const tool = parseTool(entry);
-          if (tool) tools.push(tool);
-        }
-      }
+      const listed = Array.isArray(body?.tools) ? body.tools : [];
+      tools.push(...listed.flatMap(entry => parseTool(entry) ?? []));
       const next = body?.nextCursor;
       if (typeof next !== 'string' || next.length === 0) break;
       cursor = next;
@@ -99,15 +96,11 @@ export class McpUpstreamClient {
     });
     const version = asRecord(result)?.protocolVersion;
     if (typeof version === 'string' && version.trim()) this.protocolVersion = version.trim();
-    await this.notify('notifications/initialized');
+    await this.post('notifications/initialized', undefined, true);
     this.opened = true;
   }
 
-  private async notify(method: string): Promise<void> {
-    await this.post(method, undefined, true);
-  }
-
-  private async request(method: string, params: unknown): Promise<RpcResult> {
+  private request(method: string, params: unknown): Promise<RpcResult> {
     return this.post(method, params, false);
   }
 
@@ -124,8 +117,12 @@ export class McpUpstreamClient {
     if (this.sessionId) headers['mcp-session-id'] = this.sessionId;
     if (method !== 'initialize') headers['mcp-protocol-version'] = this.protocolVersion;
 
-    const signal = this.timeoutSignal();
+    const signal = (this.deadline ??= AbortSignal.timeout(this.options.timeoutMs));
+    // maxResponseBytes limits tool results. initialize and tools/list (schemas) get a larger fixed cap.
+    const { maxResponseBytes } = this.options;
+    const cap = method === 'tools/call' ? maxResponseBytes : Math.max(maxResponseBytes, MAX_UPSTREAM_CONTROL_BYTES);
     let response: Response;
+    let read: CappedBody;
     try {
       response = await this.fetchImpl(this.options.url, {
         method: 'POST',
@@ -134,36 +131,18 @@ export class McpUpstreamClient {
         signal,
         redirect: 'error',
       });
-    } catch (error) {
-      if (isTimeout(error, signal)) throw new UpstreamCallError('timeout', method, 'upstream timed out');
-      throw new UpstreamCallError('protocol', method, 'upstream request failed');
-    }
-
-    const session = response.headers.get('mcp-session-id');
-    if (session?.trim()) this.sessionId = session.trim();
-
-    let read: { text: string; bytes: number; overflow: boolean };
-    try {
-      // maxResponseBytes limits tool results. initialize and tools/list (schemas) get a larger fixed cap.
-      const cap = method === 'tools/call' ? this.options.maxResponseBytes : Math.max(this.options.maxResponseBytes, MAX_UPSTREAM_CONTROL_BYTES);
+      this.sessionId = response.headers.get('mcp-session-id')?.trim() || this.sessionId;
       read = await readCapped(response, cap, signal);
     } catch (error) {
-      if (error instanceof UpstreamCallError) throw error;
       if (isTimeout(error, signal)) throw new UpstreamCallError('timeout', method, 'upstream timed out');
       throw new UpstreamCallError('protocol', method, 'upstream request failed');
     }
     if (read.overflow) {
       throw new UpstreamCallError('too_large', method, 'upstream response exceeds the byte limit', read.bytes);
     }
-    if (notification) {
-      if (response.status !== 200 && response.status !== 202 && response.status !== 204) {
-        throw new UpstreamCallError('http', method, `upstream HTTP ${response.status}`, read.bytes);
-      }
-      return { result: undefined, bytes: read.bytes };
-    }
-    if (!response.ok) {
-      throw new UpstreamCallError('http', method, `upstream HTTP ${response.status}`, read.bytes);
-    }
+    const accepted = notification ? [200, 202, 204].includes(response.status) : response.ok;
+    if (!accepted) throw new UpstreamCallError('http', method, `upstream HTTP ${response.status}`, read.bytes);
+    if (notification) return { result: undefined, bytes: read.bytes };
     let messages: unknown[];
     try {
       messages = parseMessages(response.headers.get('content-type') ?? '', read.text);
@@ -185,42 +164,27 @@ export class McpUpstreamClient {
     return { result: record.result, bytes: read.bytes };
   }
 
-  /** One deadline for the whole operation (initialize, tools/list and tools/call together). */
-  private timeoutSignal(): AbortSignal {
-    if (this.deadline) return this.deadline;
-    this.deadline = this.composeDeadline();
-    return this.deadline;
-  }
-
-  private deadline?: AbortSignal;
-
-  private composeDeadline(): AbortSignal {
-    const timeout = AbortSignal.timeout(this.options.timeoutMs);
-    const parent = this.options.signal;
-    if (!parent) return timeout;
-    return AbortSignal.any([timeout, parent]);
-  }
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
-  if (typeof value === 'object' && value !== null && !Array.isArray(value)) return value as Record<string, unknown>;
-  return undefined;
+  return isRecord(value) ? value : undefined;
 }
 
 function parseTool(value: unknown): UpstreamTool | undefined {
   const record = asRecord(value);
-  if (!record || typeof record.name !== 'string' || !record.name.trim()) return undefined;
-  const annotations = asRecord(record.annotations);
-  const tool: UpstreamTool = { name: record.name };
-  if (typeof record.description === 'string') tool.description = record.description;
-  if (record.inputSchema !== undefined) tool.inputSchema = record.inputSchema;
-  if (annotations) {
-    const parsed: ToolAnnotations = {};
-    if (typeof annotations.readOnlyHint === 'boolean') parsed.readOnlyHint = annotations.readOnlyHint;
-    if (typeof annotations.destructiveHint === 'boolean') parsed.destructiveHint = annotations.destructiveHint;
-    if (Object.keys(parsed).length > 0) tool.annotations = parsed;
-  }
-  return tool;
+  if (typeof record?.name !== 'string' || !record.name.trim()) return undefined;
+  const { name, description, inputSchema } = record;
+  const { readOnlyHint, destructiveHint } = asRecord(record.annotations) ?? {};
+  const annotations: ToolAnnotations = {
+    ...(typeof readOnlyHint === 'boolean' ? { readOnlyHint } : {}),
+    ...(typeof destructiveHint === 'boolean' ? { destructiveHint } : {}),
+  };
+  return {
+    name,
+    ...(typeof description === 'string' ? { description } : {}),
+    ...(inputSchema !== undefined ? { inputSchema } : {}),
+    ...(Object.keys(annotations).length > 0 ? { annotations } : {}),
+  };
 }
 
 function parseMessages(contentType: string, body: string): unknown[] {
@@ -242,51 +206,28 @@ function parseMessages(contentType: string, body: string): unknown[] {
   return Array.isArray(parsed) ? parsed : [parsed];
 }
 
-async function readCapped(
-  response: Response,
-  maxBytes: number,
-  signal: AbortSignal,
-): Promise<{ text: string; bytes: number; overflow: boolean }> {
+type CappedBody = { text: string; bytes: number; overflow: boolean };
+
+/** Stops reading one byte past `maxBytes`. An over-limit body is reported without its text. */
+async function readCapped(response: Response, maxBytes: number, signal: AbortSignal): Promise<CappedBody> {
   const reader = response.body?.getReader();
-  if (!reader) {
-    const buf = Buffer.from(await response.arrayBuffer());
-    if (buf.length > maxBytes) return { text: '', bytes: maxBytes + 1, overflow: true };
-    return { text: buf.toString('utf8'), bytes: buf.length, overflow: false };
-  }
-  const chunks: Buffer[] = [];
+  if (!reader) return { text: '', bytes: 0, overflow: false };
+  const chunks: Uint8Array[] = [];
   let total = 0;
-  const cap = maxBytes + 1;
-  while (total <= maxBytes) {
-    if (signal.aborted) {
-      await reader.cancel().catch(() => undefined);
-      throw new UpstreamCallError('timeout', 'read', 'upstream timed out', total);
+  try {
+    while (total <= maxBytes) {
+      signal.throwIfAborted();
+      const next = await reader.read();
+      if (next.done) return { text: Buffer.concat(chunks).toString('utf8'), bytes: total, overflow: false };
+      chunks.push(next.value);
+      total += next.value.length;
     }
-    let next: ReadableStreamReadResult<Uint8Array>;
-    try {
-      next = await reader.read();
-    } catch (error) {
-      await reader.cancel().catch(() => undefined);
-      if (isTimeout(error, signal)) throw new UpstreamCallError('timeout', 'read', 'upstream timed out', total);
-      throw error;
-    }
-    if (next.done) break;
-    const buf = Buffer.from(next.value);
-    const room = cap - total;
-    if (buf.length > room) {
-      chunks.push(buf.subarray(0, room));
-      total += room;
-      await reader.cancel().catch(() => undefined);
-      break;
-    }
-    chunks.push(buf);
-    total += buf.length;
+  } catch (error) {
+    await reader.cancel().catch(() => undefined);
+    throw error;
   }
-  const overflow = total > maxBytes;
-  return {
-    text: overflow ? '' : Buffer.concat(chunks).toString('utf8'),
-    bytes: total,
-    overflow,
-  };
+  await reader.cancel().catch(() => undefined);
+  return { text: '', bytes: maxBytes + 1, overflow: true };
 }
 
 function isTimeout(error: unknown, signal: AbortSignal): boolean {

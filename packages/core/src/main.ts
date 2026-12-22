@@ -2,7 +2,7 @@ import { Client, Connection } from '@temporalio/client';
 import { NativeConnection, Worker } from '@temporalio/worker';
 import { ORCHESTRATOR_QUEUE } from './domain/shared/constants';
 import { parseLlmConfig } from './adapters/env-config/configEntry';
-import { orchestratorActivities, type McpRuntime } from './orchestrator/activities';
+import { orchestratorActivities } from './orchestrator/activities';
 import {
   createDelegationAddStepHandler,
   createTemporalQuotaClient,
@@ -13,17 +13,17 @@ import {
   createGrantVerifierFromEnv,
   type GrantVerifierFromEnvOptions,
 } from './adapters/grant/grantEnv';
-import { deriveMcpPublicUrl, emptyMcpGatewayConfig, loadMcpGatewayConfig } from './orchestrator/mcp/config';
-import { McpGateway } from './orchestrator/mcp/gateway';
-import { runContextFromStore } from './orchestrator/mcp/runContext';
+import { deriveMcpPublicUrl, emptyMcpGatewayConfig, loadMcpGatewayConfig, type McpRuntime } from './adapters/mcp/config';
+import { McpGateway } from './adapters/mcp/gateway';
+import { runContextFromStore } from './adapters/mcp/runContext';
 import {
   loadCoreTokenExchangeConfig,
   TokenExchangeService,
   type TokenExchangeAdapter,
   type TokenExchangeConfig,
-} from './orchestrator/mcp/tokenExchange';
+} from './adapters/token-exchange/tokenExchangeService';
 import { createLlmAuthProvider } from './adapters/llm-client/llmAuth';
-import { LlmProxy } from './orchestrator/proxy';
+import { LlmProxy } from './adapters/http/orchestratorHttpServer';
 import {
   authorizeBundleBaseCommit,
   authorizeBundleDownload,
