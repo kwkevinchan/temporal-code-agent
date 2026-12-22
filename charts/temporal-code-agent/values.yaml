@@ -186,6 +186,9 @@ tokenExchange:
   clientId: ''
   # Token endpoint. Set tokenUrl, or both baseUrl and realm.
   tokenUrl: ''
+  # Optional token revocation endpoint override. Rendered as TOKEN_EXCHANGE_REVOKE_URL
+  # when enabled and set. Required for revocation if tokenUrl does not end in /token.
+  revokeUrl: ''
   baseUrl: ''
   realm: ''
   # Existing Secret with the 32-byte encryption key (base64 or base64url).

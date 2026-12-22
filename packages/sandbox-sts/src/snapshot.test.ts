@@ -342,8 +342,6 @@ test('restoreWorkspaceSnapshot checks out baseCommit when base branch moves forw
 
     // Edit same line in dirA on top of commit1 and pack snapshot.
     await writeFile(join(dirA, 'service.ts'), 'export const port = 4000;\n');
-    const bumpedMtime = new Date(Date.now() + 2_000);
-    await utimes(join(dirA, 'service.ts'), bumpedMtime, bumpedMtime);
     const packed = await packWorkspaceSnapshot({ workdir: dirA, repo: 'org/svc', baseBranch: 'main' });
     assert.equal(packed.envelope.baseCommit, commit1);
 
@@ -371,6 +369,47 @@ test('restoreWorkspaceSnapshot checks out baseCommit when base branch moves forw
       restoreWorkspaceSnapshot({ workdir: dirB, archive: missingArchive }),
       err => isWorkspaceError(err, 'workspace_base_commit_missing'),
     );
+  } finally {
+    await rm(dirA, { recursive: true, force: true });
+    await rm(dirB, { recursive: true, force: true });
+  }
+});
+
+test('packWorkspaceSnapshot captures same-second same-size edits by preserving git index mtime', async () => {
+  const dirA = mkdtempSync(join(tmpdir(), 'snap-racy-a-'));
+  const dirB = mkdtempSync(join(tmpdir(), 'snap-racy-b-'));
+  try {
+    const original = 'export const port = 3000;\n';
+    const modified = 'export const port = 4000;\n';
+    assert.equal(Buffer.byteLength(original), 26);
+    assert.equal(Buffer.byteLength(modified), 26);
+
+    await run('git', ['init', '-q', '-b', 'main'], { cwd: dirA, env: GIT_ENV });
+    await run('git', ['config', 'core.trustctime', 'false'], { cwd: dirA, env: GIT_ENV });
+    await writeFile(join(dirA, 'service.ts'), original);
+    await run('git', ['add', '-A'], { cwd: dirA, env: GIT_ENV });
+    await run('git', ['commit', '-q', '-m', 'initial'], { cwd: dirA, env: GIT_ENV });
+    await run('git', ['clone', '-q', dirA, dirB], { env: GIT_ENV });
+
+    // Pin both file and .git/index to the same fixed past timestamp so git relies on racy-git detection.
+    const fixed = new Date('2025-01-01T00:00:00.000Z');
+    await utimes(join(dirA, 'service.ts'), fixed, fixed);
+    await run('git', ['update-index', '--refresh'], { cwd: dirA, env: GIT_ENV });
+    await utimes(join(dirA, '.git', 'index'), fixed, fixed);
+
+    // Overwrite in place with exact same byte length and keep the exact same timestamp.
+    await writeFile(join(dirA, 'service.ts'), modified);
+    await utimes(join(dirA, 'service.ts'), fixed, fixed);
+
+    const packed = await packWorkspaceSnapshot({ workdir: dirA, repo: 'org/svc', baseBranch: 'main' });
+    assert.ok(
+      packed.envelope.diffBase64 && packed.envelope.diffBase64.length > 0,
+      'expected non-empty diffBase64 for same-second same-size edit',
+    );
+
+    const restored = await restoreWorkspaceSnapshot({ workdir: dirB, archive: packed.archive });
+    assert.equal(restored.appliedDiff, true);
+    assert.equal(await readFile(join(dirB, 'service.ts'), 'utf8'), modified);
   } finally {
     await rm(dirA, { recursive: true, force: true });
     await rm(dirB, { recursive: true, force: true });

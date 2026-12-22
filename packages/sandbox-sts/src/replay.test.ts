@@ -317,11 +317,21 @@ const REQUIRED_ACTIVITIES_BY_FIXTURE: Record<string, string[]> = {
   'user-quota-fifo-queue.json': [
     'isWorkflowRunning',
   ],
+  'delegation-stopped.json': [
+    'verifyGrant',
+    'requestQuotaSlot',
+    'createWorkspace',
+    'snapshotWorkspace',
+    'commitWorkspaceSnapshot',
+    'cleanupWorkspace',
+    'releaseWorkspaceLease',
+    'releaseQuotaSlot',
+  ],
 };
 
 const EXPECTED_REPLAY_FIXTURES = Object.keys(REQUIRED_ACTIVITIES_BY_FIXTURE).sort();
 
-test('Worker.runReplayHistory replays all 12 recorded scenario fixtures', async () => {
+test('Worker.runReplayHistory replays all 13 recorded scenario fixtures', async () => {
   const fixturesDir = path.resolve(__dirname, '../src/__fixtures__/replay');
   const files = readdirSync(fixturesDir)
     .filter(name => name.endsWith('.json'))
@@ -341,6 +351,12 @@ test('Worker.runReplayHistory replays all 12 recorded scenario fixtures', async 
       events?: Array<{
         eventType?: string;
         activityTaskScheduledEventAttributes?: { activityType?: { name?: string } };
+        workflowExecutionUpdateAcceptedEventAttributes?: {
+          acceptedRequest?: { input?: { name?: string } };
+        };
+        workflowExecutionCompletedEventAttributes?: {
+          result?: { payloads?: Array<{ data?: string }> };
+        };
       }>;
     };
     const scheduled = new Set<string>();
@@ -356,6 +372,43 @@ test('Worker.runReplayHistory replays all 12 recorded scenario fixtures', async 
       [],
       `Fixture ${file} is missing required scheduled activities: ${missing.join(', ')}`,
     );
+
+    if (file === 'delegation-stopped.json') {
+      const events = parsed.events ?? [];
+      const hasStopUpdateAccepted = events.some(
+        event =>
+          event.eventType === 'EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED' &&
+          event.workflowExecutionUpdateAcceptedEventAttributes?.acceptedRequest?.input?.name ===
+            'stopDelegation',
+      );
+      assert.equal(
+        hasStopUpdateAccepted,
+        true,
+        'delegation-stopped.json must contain EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED for stopDelegation',
+      );
+
+      const completedEvents = events.filter(
+        event => event.eventType === 'EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED',
+      );
+      assert.ok(
+        completedEvents.length > 0,
+        'delegation-stopped.json must contain EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED',
+      );
+      const completedEvent = completedEvents[completedEvents.length - 1];
+      const encodedPayload =
+        completedEvent.workflowExecutionCompletedEventAttributes?.result?.payloads?.[0]?.data;
+      if (typeof encodedPayload !== 'string') {
+        assert.fail(
+          'delegation-stopped.json completed event must include base64-encoded JSON result payload',
+        );
+      }
+      const result = JSON.parse(Buffer.from(encodedPayload, 'base64').toString('utf8')) as {
+        status?: string;
+        reason?: string;
+      };
+      assert.equal(result.status, 'stopped');
+      assert.equal(result.reason, 'operator requested stop');
+    }
 
     const history = temporal.api.history.v1.History.fromObject(parsed);
     await Worker.runReplayHistory({ workflowBundle }, history, workflowIds[file] ?? file);

@@ -16,6 +16,7 @@ const require = createRequire(import.meta.url);
 const { temporal } = require('@temporalio/proto');
 
 const { ORCHESTRATOR_QUEUE, sandboxQueue } = require('@temporal-code-agent/core/config');
+const { stopDelegation } = require('@temporal-code-agent/core/workflows');
 const workflowsPath = require.resolve('@temporal-code-agent/sandbox-sts/workflows');
 const outDir = path.resolve(__dirname, '../src/__fixtures__/replay');
 
@@ -218,7 +219,59 @@ const REQUIRED_ACTIVITIES_BY_FIXTURE = {
   'user-quota-fifo-queue.json': [
     'isWorkflowRunning',
   ],
+  'delegation-stopped.json': [
+    'verifyGrant',
+    'requestQuotaSlot',
+    'createWorkspace',
+    'snapshotWorkspace',
+    'commitWorkspaceSnapshot',
+    'cleanupWorkspace',
+    'releaseWorkspaceLease',
+    'releaseQuotaSlot',
+  ],
 };
+
+function assertDelegationStoppedHistory(plainHistory) {
+  const events = plainHistory.events ?? [];
+  const hasStopUpdateAccepted = events.some(
+    event =>
+      event.eventType === 'EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED' &&
+      event.workflowExecutionUpdateAcceptedEventAttributes?.acceptedRequest?.input?.name ===
+        'stopDelegation',
+  );
+  assert.equal(
+    hasStopUpdateAccepted,
+    true,
+    'delegation-stopped.json must contain EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED for stopDelegation',
+  );
+
+  const completedEvents = events.filter(
+    event => event.eventType === 'EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED',
+  );
+  assert.ok(
+    completedEvents.length > 0,
+    'delegation-stopped.json must contain EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED',
+  );
+  const completedEvent = completedEvents[completedEvents.length - 1];
+  const encodedPayload =
+    completedEvent.workflowExecutionCompletedEventAttributes?.result?.payloads?.[0]?.data;
+  assert.equal(
+    typeof encodedPayload,
+    'string',
+    'delegation-stopped.json completed event must include base64-encoded JSON result payload',
+  );
+  const result = JSON.parse(Buffer.from(encodedPayload, 'base64').toString('utf8'));
+  assert.equal(
+    result.status,
+    'stopped',
+    `delegation-stopped.json completed payload status must be "stopped" (got ${JSON.stringify(result.status)})`,
+  );
+  assert.equal(
+    result.reason,
+    'operator requested stop',
+    `delegation-stopped.json completed payload reason must be "operator requested stop" (got ${JSON.stringify(result.reason)})`,
+  );
+}
 
 function assertRequiredActivities(filename, plainHistory) {
   const required = REQUIRED_ACTIVITIES_BY_FIXTURE[filename];
@@ -247,6 +300,9 @@ function writeHistory(filename, rawHistory) {
     enums: String,
   });
   const stats = assertRequiredActivities(filename, plain);
+  if (filename === 'delegation-stopped.json') {
+    assertDelegationStoppedHistory(plain);
+  }
   const sanitized = sanitizeHistory(plain);
   const text = JSON.stringify(sanitized, null, 2) + '\n';
   assertCleanHistoryJson(text, filename);
@@ -1244,6 +1300,67 @@ async function recordAll() {
         await holder1.executeUpdate('stopRun', { args: [{ reason: 'done', stoppedBy: OWNER }] });
         await holder2.executeUpdate('stopRun', { args: [{ reason: 'done', stoppedBy: OWNER }] });
         await Promise.all([holder1.result(), holder2.result()]);
+      },
+    );
+
+    // 13. delegation-stopped.json
+    await withWorkers(
+      env,
+      client,
+      workflowBundle,
+      {
+        upsertSearchAttributes: hasSearchAttributes,
+        onRunAgent: (_q, input) => ({
+          summary: `agent ok: ${input.role}`,
+          artifacts: [],
+          sessionId: 'ses_replay_001',
+        }),
+      },
+      async () => {
+        const handle = await client.start('delegationWorkflow', {
+          taskQueue: ORCHESTRATOR_QUEUE,
+          workflowId: 'wf-rec-13-delegation-stopped',
+          args: [
+            {
+              delegationId: 'del-stopped-13',
+              owner: OWNER,
+              workspaceKey: 'billing',
+              quota: { exempt: false },
+              brief: { instructions: 'Run step 1 then wait for approval on step 2 before stopDelegation' },
+              delegation: {
+                requestedBy: OWNER,
+                approvedBy: OWNER,
+                grant: 'grant-13',
+              },
+              steps: [
+                {
+                  id: 'step-1',
+                  title: 'Analyze repo',
+                  kind: 'agent',
+                  role: 'researcher',
+                  instructions: 'Inspect the repository structure',
+                },
+                {
+                  id: 'step-2',
+                  title: 'Wait for approval',
+                  kind: 'agent',
+                  role: 'researcher',
+                  requiresApproval: true,
+                  instructions: 'Draft the implementation plan',
+                  dod: 'Plan approved by owner',
+                },
+              ],
+            },
+          ],
+        });
+        await waitForQuery(handle, 'delegationStatus', s => s?.waitingForApproval?.stepId === 'step-2');
+        await handle.executeUpdate(stopDelegation, {
+          args: [{ reason: 'operator requested stop', stoppedBy: 'user:default/bob' }],
+        });
+        const result = await handle.result();
+        assert.equal(result.status, 'stopped');
+        assert.equal(result.reason, 'operator requested stop');
+        writeHistory('delegation-stopped.json', await handle.fetchHistory());
       },
     );
   } finally {

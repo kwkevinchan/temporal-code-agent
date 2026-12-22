@@ -896,3 +896,42 @@ test('exchange rejected with invalid_token, invalid_grant, or invalid_request fo
     }
   }
 });
+
+test('forgetRun logs a warning without leaking tokens when revokeToken fails and still clears the ticket', async () => {
+  const now = 1_700_000_000_000;
+  const stores = createMemoryOrchestratorStores({ now: () => now });
+  const warnings: string[] = [];
+  const origWarn = console.warn;
+  console.warn = (message?: unknown) => {
+    warnings.push(String(message));
+  };
+  let revokedToken: string | undefined;
+  const adapter: TokenExchangeAdapter = {
+    ...makeTestAdapter(async () => jsonResponse({ access_token: UPSTREAM_TOKEN, expires_in: 300 }), () => now),
+    async revokeToken(refreshToken) {
+      revokedToken = refreshToken;
+      throw new Error('keycloak token revocation failed (500)');
+    },
+  };
+  const exchange = new TokenExchangeService({
+    config: loadCoreTokenExchangeConfig(baseEnv)!,
+    adapter,
+    runs: stores.runs,
+    now: () => now,
+  });
+  const runId = 'wf-1/revoke-500';
+  await seed(stores.runs, runId, seal(now, { accessToken: jwt(Math.floor(now / 1000) + 3600), refreshToken: REFRESH }));
+  try {
+    await exchange.forgetRun(runId, { revoke: true });
+    assert.equal(revokedToken, REFRESH);
+    assert.equal((await stores.runs.find(runId))?.extra.ticket, undefined);
+    assert.equal(exchange.memoryFootprint().cached, 0);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], new RegExp(`token revocation failed for run ${runId}: keycloak token revocation failed \\(500\\)`));
+    assert.equal(warnings[0].includes(REFRESH), false);
+    assert.equal(warnings[0].includes(CLIENT_SECRET), false);
+  } finally {
+    console.warn = origWarn;
+    await stores.close();
+  }
+});

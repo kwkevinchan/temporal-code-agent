@@ -27,7 +27,9 @@ import {
   Connection,
   NativeConnection,
   Worker,
+  coreReferenceRepoDirName,
   parseMcpGatewayConfig,
+  sandboxReferenceRepoDirName,
   unpackWorkspaceSnapshot,
 } from './contractHarness.mjs';
 
@@ -264,4 +266,35 @@ test('version 1 snapshot envelopes round-trip git and scratch golden fixtures an
       ),
     /invalid workspace snapshot envelope/,
   );
+});
+
+test('core and sandbox-sts referenceRepoDirName implementations match across <200, =200, and >200 char paths', () => {
+  const exact200 = `${'a'.repeat(100)}/${'b'.repeat(98)}`; // 100 + '__' (2) + 98 = 200
+  assert.equal(exact200.replace(/\//g, '__').length, 200);
+
+  const exact201 = `${'a'.repeat(100)}/${'b'.repeat(99)}`; // 100 + '__' (2) + 99 = 201
+  assert.equal(exact201.replace(/\//g, '__').length, 201);
+
+  const cases = [
+    'org/repo',
+    'group/subgroup/nested-service',
+    'corp.io/team_1/sub-2/api.v2',
+    `${'x'.repeat(90)}/${'y'.repeat(107)}`, // 199 chars flat (<200)
+    exact200, // =200 chars flat
+    exact201, // 201 chars flat (>200)
+    `${'group'.repeat(12)}/${'sub'.repeat(25)}/${'team'.repeat(20)}/${'service'.repeat(12)}`, // >200 multi-segment
+    `org/${'deep-sub/'.repeat(30)}final-repo`, // >200 deep hierarchy
+  ];
+
+  for (const repo of cases) {
+    const fromCore = coreReferenceRepoDirName(repo);
+    const fromSandbox = sandboxReferenceRepoDirName(repo);
+    assert.equal(fromCore, fromSandbox, `mismatch for repo (${repo.length} chars): ${repo}`);
+    const flatLen = repo.replace(/\//g, '__').length;
+    if (flatLen <= 200) {
+      assert.equal(fromCore.length, flatLen);
+    } else {
+      assert.equal(fromCore.length, 197); // 180 + '-' + 16 hex chars
+    }
+  }
 });

@@ -28,6 +28,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Reject non-JWT or `sub`-less exchanged Backstage tokens in `deliverDelegationResult` with non-retryable `DelegationOwnerMismatch`.
+- Truncate `>200`-character multi-segment reference repository paths in `codeAgentWorkflow` prompt notes (`180` chars + `-<sha256[0..16]>`) using workflow-safe pure-TypeScript SHA-256 to match sandbox reference checkout directories.
+- Support multi-segment GitLab subgroup repository paths (`group/subgroup/.../project`) in `.gitlab/code-agent/revise.mjs`.
+- Add optional `TOKEN_EXCHANGE_REVOKE_URL` (`tokenExchange.revokeUrl` in Helm chart) and emit `console.warn` diagnostics on startup when a revocation endpoint cannot be derived from a custom `TOKEN_EXCHANGE_TOKEN_URL`, as well as on skipped or failed token revocations without blocking delegation teardown.
+- Unify `WorkspaceError` HTTP status mapping across all `/workspaces/:id/*` orchestrator proxy endpoints so unlisted conflict/state error codes (such as `workspace_lost` and `workspace_busy` on `GET /workspaces/:id/snapshots/latest`) consistently return HTTP `409`.
+- Match all 10 orchestrator HTTP proxy routes (including `GET /health`, `POST /patches`, and `POST */chat/completions`) against URL `pathname` after stripping query strings.
+- Preserve original `.git/index` timestamps when copying temporary index files during `captureGitDiff` so workspace snapshots never drop same-second, same-byte-length tracked file edits.
 - Include parsed `opencode run --format json` `error` events along with `stdout` and `stderr` tails when the agent exits non-zero, and include parsed `error` events when it exits `0` without an answer, clamping total length with `truncateHeadTail`.
 
 ## [0.1.1] - 2026-12-16

@@ -24,6 +24,15 @@ import { pathToFileURL } from 'node:url';
 export const MAX_SPEC_CHARS = 32_000;
 const BRANCH_RE = /^[A-Za-z0-9_][A-Za-z0-9._/-]{0,99}$/;
 const AGENT_BRANCH_RE = /^code-agent\/[A-Za-z0-9._/-]+$/;
+const REPO_SEGMENT_RE = /^[A-Za-z0-9_.-]+$/;
+
+/** Matches core's `isRepoPath`: two or more safe slash-separated segments (supports nested GitLab subgroups). */
+export function isRepoPath(repo) {
+  if (typeof repo !== 'string' || repo.length === 0) return false;
+  const parts = repo.split('/');
+  if (parts.length < 2) return false;
+  return parts.every(part => part !== '.' && part !== '..' && REPO_SEGMENT_RE.test(part));
+}
 const INSTRUCTION =
   'Address the feedback on the existing merge request. Revise the current branch and do not open a new merge request.';
 const EMPTY_NOTE = 'No review comments or failed CI logs were found.';
@@ -295,15 +304,13 @@ async function main() {
   const token = mustEnv('CODE_AGENT_GITLAB_TOKEN');
   const projectId = mustEnv('CI_PROJECT_ID');
   const repo = mustEnv('CI_PROJECT_PATH');
-  // The sandbox workspace check accepts only `owner/name` (one slash), so a
-  // project in a nested group would fail later in workspace preparation.
   // While the label stays on, every push starts another merge request pipeline.
   // A push by the agent itself must not dispatch another revise run.
   if (isAgentCommitAuthor(process.env.CI_COMMIT_AUTHOR || '')) {
     skip('skip: head commit was pushed by the agent');
   }
-  if (!/^[^/]+\/[^/]+$/.test(repo)) {
-    skip(`skip: project path ${repo} is not group/project; nested groups are not supported`);
+  if (!isRepoPath(repo)) {
+    skip(`skip: invalid project path ${repo}`);
   }
   const api = mustEnv('CI_API_V4_URL').replace(/\/$/, '');
   const pipelineId = mustEnv('CI_PIPELINE_ID');

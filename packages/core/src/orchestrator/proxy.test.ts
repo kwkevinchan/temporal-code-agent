@@ -1,6 +1,7 @@
 import { strict as assert } from 'node:assert';
 import { createServer } from 'node:http';
 import { test } from 'node:test';
+import { WorkspaceError } from '../workspaceTypes';
 import { OAuthClientCredentialsTokenProvider } from './llmAuth';
 import { LlmProxy, usageOf } from './proxy';
 
@@ -223,5 +224,52 @@ test('LlmProxy retries at most once on persistent 401 and never logs OAuth secre
   } finally {
     console.error = origError;
     await failingProxy.close();
+  }
+});
+
+test('LlmProxy strips query strings on /health, /patches, and /chat/completions and returns 409 for unlisted WorkspaceError on snapshots/latest', async () => {
+  const up = await upstream();
+  const wsId = 'ws-0123456789abcdef0123456789abcdef';
+  const proxy = new LlmProxy({
+    upstreamBaseUrl: up.url,
+    upstreamKey: 'REAL',
+    model: 'm',
+    savePatch: async data => ({ id: 'patch-1', sha256: '0'.repeat(64), bytes: data.byteLength }),
+    workspaceSnapshots: {
+      save: async data => ({ id: 'snap-1', sha256: '0'.repeat(64), bytes: data.data.byteLength }),
+      readLatest: async () => {
+        throw new WorkspaceError('workspace_lost', 'lost');
+      },
+    },
+  });
+  const port = await proxy.listen(0, '127.0.0.1');
+  const key = await proxy.issue('wf-qs', 60_000, 10_000);
+  try {
+    const health = await fetch(`http://127.0.0.1:${port}/health?probe=1`);
+    assert.equal(health.status, 200);
+    assert.equal(await health.text(), 'ok');
+
+    const patch = await fetch(`http://127.0.0.1:${port}/patches?x=1`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${key}` },
+      body: 'diff',
+    });
+    assert.equal(patch.status, 201);
+
+    const chat = await fetch(`http://127.0.0.1:${port}/v1/chat/completions?api-version=2025`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
+      body: JSON.stringify({ model: 'm', messages: [] }),
+    });
+    assert.equal(chat.status, 200);
+    await chat.text();
+
+    const snap = await fetch(`http://127.0.0.1:${port}/workspaces/${wsId}/snapshots/latest`, {
+      headers: { authorization: `Bearer ${key}` },
+    });
+    assert.equal(snap.status, 409);
+  } finally {
+    await proxy.close();
+    up.close();
   }
 });

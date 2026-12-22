@@ -1,6 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { copyFile, lstat, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, readdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
@@ -118,7 +118,11 @@ async function captureGitDiff(workdir: string): Promise<{ baseCommit: string; di
   const tmpIndex = join(tmpdir(), `ws-snap-index-${randomBytes(8).toString('hex')}`);
 
   try {
-    await copyFile(realIndex, tmpIndex).catch(() => {});
+    const realStat = await stat(realIndex).catch(() => undefined);
+    if (realStat) {
+      await copyFile(realIndex, tmpIndex);
+      await utimes(tmpIndex, realStat.atime, realStat.mtime);
+    }
     const env = { ...GIT_ENV, GIT_INDEX_FILE: tmpIndex };
     await run(
       'git',
