@@ -16,25 +16,32 @@ When a child workflow step sets `target.passWorkspaceLease: true`, `delegationWo
 
 ## Governance Rules and Timers
 
-All limits and `denyEntities` are frozen into the plan at confirmation time and re-checked on dynamically added steps. The default values for steps (`10`), tool calls (`40`), tokens (`100,000`), execution time (`2` hours), approval wait (`24` hours), and consecutive failures (`3`) are also the **hard ceilings** enforced (clamped) by `normalizeDelegationLimits`:
+All limits and `denyEntities` are frozen into the plan at confirmation time and re-checked on dynamically added steps. The tool call, token and execution time limits cover `agent` steps only. A `workflow` step has the limits of its own workflow (for `codeAgentWorkflow`, see its token limits and `humanAnswerTimeoutHours`), so a delegation has no total token limit. The default values for steps (`10`), tool calls (`40`), tokens (`100,000`), execution time (`2` hours), approval wait (`24` hours), and consecutive failures (`3`) are also the **hard ceilings** enforced (clamped) by `normalizeDelegationLimits`:
 
 | Rule | Default / Ceiling | Behavior |
 |---|---|---|
 | Circuit breaker | `3` consecutive failures | Resets on any step success; tripping halts the chain (`reason: "circuit_breaker"`) and exposes `circuitBreakerTrippedAt` via `delegationStatus`. |
 | Step cap & DoD | `10` steps | Initial plan and `addStep` Updates cannot exceed `maxSteps`. Self-added steps require non-empty `dod` and `entityRef` and are re-checked against `limits.denyEntities`. |
-| Tool call cap | `40` calls | Enforced in real time by the MCP gateway via the run's remaining `maxToolCalls` cap (counting upstream MCP `isError: true` responses) plus child-reported `toolCalls`; reaching the cap stops the chain (`tool_call_budget_exceeded`). |
-| Token budget | `100,000` tokens | Enforced per step via `issueRunKey` remaining cap and accumulated cleanly across interleaved agent and child steps (`token_budget_exceeded`). |
-| Execution wall clock | `2` hours | Measures active step execution only; **pauses** during approval waits and quota queueing. Firing mid-step cancels the active step and exits with `execution_timeout`. |
+| Tool call cap | `40` calls | Enforced in real time by the MCP gateway via the run's remaining `maxToolCalls` cap (counting upstream MCP `isError: true` responses) and counts agent steps only; reaching the cap stops the chain (`tool_call_budget_exceeded`). |
+| Token budget | `100,000` tokens | Enforced per step via `issueRunKey` remaining cap and accumulated across agent steps (`token_budget_exceeded`). `usedTokens` in the result also includes child workflows. |
+| Execution wall clock | `2` hours | Measures agent steps only; **pauses** during approval waits and quota queueing. Firing mid-step cancels the active step and exits with `execution_timeout`. |
+| Workflow step time | `23` hours per step | Not configurable. When it ends, the child is cancelled and the chain exits with `execution_timeout`. The workspace lease and the run record are renewed while the child runs. A waiting child keeps its quota slot. |
 | Approval wait timeout | `24` hours | Independent timer per approval wait. Expiring stops the entire chain (`approval_timeout`). Workspace leases renew on a coarse 10-minute interval with a 25-minute wait TTL while paused, and the run record expiry is extended so encrypted auth state outlives long queue + approval waits. |
 | Plan TTL | `8` hours | Clamped to at most 8 hours from plan creation. Applies **while queued** in `userQuotaWorkflow`; expiring while queued cancels the quota request and exits with `plan_expired`. |
 | Concurrency quota | `2` active / user (`1..20`) | Per-user `userQuotaWorkflow` (`quotaWorkflowIdFor(owner)` normalizes to `delegation-quota:<owner.trim().toLowerCase()>`) queues excess chains in strict FIFO order and notifies queued `delegationWorkflow` runs via the internal `quotaSlotGranted` Signal. Queued chains may be stopped/cancelled at any time; periodic liveness sweeps (default 5 min via `isWorkflowRunning`) evict force-terminated active workflows, the quota workflow exits after 10 min idle, and calls `continueAsNew` after 500 processed events. Proactive report chains set `quota.exempt: true` to bypass quota slots. |
+
+A `workflow` step fails when its child returns the `reason` `human_answer_timeout`, `stopped` or `revision_limit`: the child ended normally, but did not do its work.
+
+**Limitation**: the sandbox deletes a worktree that was idle for 24 hours. When more than 24 hours pass between two agent steps, the second one does not find the files of the first one.
+
+Delegations that started before this version keep the old rules until they end: child workflows count toward the limits and share the 2 hours.
 
 ## Temporal Updates and Queries
 
 `delegationWorkflow` uses validated Temporal Updates (not signals) for human and upstream interactions:
 
 - **`approveStep`**: approves or rejects the currently pending step (`stepId` must match; duplicate decisions are rejected by the validator so an approved step executes at most once).
-- **`addStep`**: dynamically appends a step after validating `maxSteps`, non-empty `dod`, non-empty `entityRef`, uniqueness, and `limits.denyEntities`. Sandboxed agents running inside a delegation step can invoke `addStep` via either the built-in MCP tool `delegation_add_step` or `POST /delegation/steps` on the orchestrator proxy, authenticated with their live `runKey`; for `kind: "workflow"` steps, the orchestrator strictly resolves `target` from the confirmed plan for that `entityRef` by default (embedders may allow additional resolution only by explicitly injecting the optional `resolveTarget` resolver), rejecting invalid calls with `UnapprovedWorkflowTarget`, `NestedDelegationForbidden`, `TargetSpoofingForbidden`, `NotADelegationRun`, or `AddStepNotConfigured`. Workflow-level validation rules remain enforced by the Update validator.
+- **`addStep`**: dynamically appends a step after validating `maxSteps`, non-empty `dod`, non-empty `entityRef`, uniqueness, and `limits.denyEntities`. Sandboxed agents running inside a delegation step can invoke `addStep` via either the built-in MCP tool `delegation_add_step` or `POST /delegation/steps` on the orchestrator proxy, authenticated with their live `runKey`; for `kind: "workflow"` steps, the orchestrator strictly resolves `target` from the confirmed plan for that `entityRef` by default (embedders may allow additional resolution only by explicitly injecting the optional `resolveTarget` resolver), rejecting invalid calls with `UnapprovedWorkflowTarget`, `NestedDelegationForbidden`, `TargetSpoofingForbidden`, `NotADelegationRun`, or `AddStepNotConfigured`. Workflow-level validation rules remain enforced by the Update validator. An added `kind: "workflow"` step always waits for `approveStep`, because nobody saw it when the plan was confirmed.
 - **`appendMessage`**: attaches a verbatim user message for subsequent agent steps without creating a separate sub-session.
 - **`stopDelegation`**: cancels the active step scope (if any) and gracefully finalizes the chain (snapshot, result delivery, token revocation, quota release).
 - **`delegationStatus`** (Query): returns live progress, `waitingForApproval`, `circuitBreakerTrippedAt`, `resultFinalized`, and `finalResult`.

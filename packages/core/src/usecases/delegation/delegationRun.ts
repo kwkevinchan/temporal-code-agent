@@ -13,6 +13,7 @@ import {
   type PendingApprovalState,
   type StopDelegationInput,
 } from '../../domain/delegation/types';
+import { messageOf } from '../../domain/shared/errorMessage';
 import type { OrchestratorActivities } from '../ports/orchestratorActivities';
 import type { SandboxProvider } from '../ports/sandboxProvider';
 import type { CancelScope, DelegationRuntime } from '../ports/workflowRuntime';
@@ -20,6 +21,12 @@ import { ChainWorkspace } from './chainWorkspace';
 
 /** Shortest lifetime of a run key, and the margin added when the run row is extended. */
 export const RUN_KEY_TTL_SECONDS = 3600;
+
+/**
+ * Replay marker, read once when a delegation starts. With it, the limits of the chain cover agent
+ * steps only, and a workflow step has its own time limit. A delegation without it keeps the old rules.
+ */
+export const AGENT_STEP_LIMITS_PATCH = 'delegation-agent-step-limits';
 
 /**
  * Abstraction for invoking a target workflow entity from a delegation step.
@@ -62,29 +69,45 @@ export type DelegationDeps = {
 /** How a delegation ends when it does not complete all steps. */
 export type Ending = { status: Exclude<DelegationFinalResult['status'], 'completed'>; reason: string };
 
+type Usage = { tokens: number; toolCalls: number; executionMs: number };
+
 /** What the chain has used, compared with its limits. */
 class ChainUsage {
-  tokens = 0;
-  toolCalls = 0;
-  executionMs = 0;
+  /** Everything the chain used, child workflows included. This is what the delegation reports. */
+  readonly total: Usage = { tokens: 0, toolCalls: 0, executionMs: 0 };
+  /** The part that counts toward the limits. */
+  private readonly limited: Usage = { tokens: 0, toolCalls: 0, executionMs: 0 };
   /** Agent steps share one run, so its counters keep growing from step to step. */
   private agentRunTokens = 0;
   private agentRunToolCalls = 0;
 
-  constructor(private readonly limits: DelegationPlan['limits']) {}
+  constructor(
+    private readonly limits: DelegationPlan['limits'],
+    private readonly childrenCount: boolean,
+  ) {}
+
+  /** Adds what one step of this kind used. */
+  add(kind: DelegationStep['kind'], used: Partial<Usage>): void {
+    const counters = kind === 'agent' || this.childrenCount ? [this.total, this.limited] : [this.total];
+    for (const counter of counters) {
+      counter.tokens += used.tokens ?? 0;
+      counter.toolCalls += used.toolCalls ?? 0;
+      counter.executionMs += used.executionMs ?? 0;
+    }
+  }
 
   /** Adds what the agent run used since the last step, and returns it. */
   addAgentRunTokens(total: number): number {
     const used = Math.max(0, total - this.agentRunTokens);
     this.agentRunTokens = Math.max(this.agentRunTokens, total);
-    this.tokens += used;
+    this.add('agent', { tokens: used });
     return used;
   }
 
   addAgentRunToolCalls(total: number): number {
     const used = Math.max(0, total - this.agentRunToolCalls);
     this.agentRunToolCalls = total;
-    this.toolCalls += used;
+    this.add('agent', { toolCalls: used });
     return used;
   }
 
@@ -93,22 +116,22 @@ class ChainUsage {
     return { usedTokens: this.agentRunTokens, calls: this.agentRunToolCalls };
   }
 
-  /** The gateway compares this with the calls of the agent run, which leave out child workflows. */
+  /** The gateway compares this with the calls of the agent run, which never include child workflows. */
   get agentRunToolCallLimit(): number {
-    return Math.max(1, this.limits.maxToolCalls - (this.toolCalls - this.agentRunToolCalls));
+    return Math.max(1, this.limits.maxToolCalls - (this.limited.toolCalls - this.agentRunToolCalls));
   }
 
   get remainingTokens(): number {
-    return Math.max(1, this.limits.maxTokens - this.tokens);
+    return Math.max(1, this.limits.maxTokens - this.limited.tokens);
   }
 
   get remainingExecutionMs(): number {
-    return this.limits.maxExecutionMs - this.executionMs;
+    return this.limits.maxExecutionMs - this.limited.executionMs;
   }
 
   get overBudget(): Ending | undefined {
-    if (this.tokens >= this.limits.maxTokens) return { status: 'failed', reason: 'token_budget_exceeded' };
-    if (this.toolCalls >= this.limits.maxToolCalls) return { status: 'failed', reason: 'tool_call_budget_exceeded' };
+    if (this.limited.tokens >= this.limits.maxTokens) return { status: 'failed', reason: 'token_budget_exceeded' };
+    if (this.limited.toolCalls >= this.limits.maxToolCalls) return { status: 'failed', reason: 'tool_call_budget_exceeded' };
     return undefined;
   }
 }
@@ -122,6 +145,8 @@ export class DelegationRun {
   readonly quota: { exempt: boolean; workflowId: string; maxConcurrent?: number };
   readonly workspace: ChainWorkspace;
   readonly usage: ChainUsage;
+  /** False for a delegation that started before `AGENT_STEP_LIMITS_PATCH`. */
+  readonly limitsCoverAgentStepsOnly: boolean;
   /** Grows when a running agent adds steps. */
   readonly steps: DelegationStep[];
   readonly outcomes: DelegationStepOutcome[] = [];
@@ -171,7 +196,8 @@ export class DelegationRun {
     this.queuedForQuota = !this.quota.exempt;
     this.quotaGranted = this.quota.exempt;
     this.steps = [...plan.steps];
-    this.usage = new ChainUsage(limits);
+    this.limitsCoverAgentStepsOnly = runtime.patched(AGENT_STEP_LIMITS_PATCH);
+    this.usage = new ChainUsage(limits, !this.limitsCoverAgentStepsOnly);
     const { runId, delegationId } = this;
     this.workspace = new ChainWorkspace(deps, runtime, { runId, delegationId, owner, workspaceKey });
   }
@@ -222,15 +248,36 @@ export class DelegationRun {
       consecutiveFailures: this.consecutiveFailures,
       circuitBreakerTripped: circuitBreakerTrippedAt !== undefined,
       ...(circuitBreakerTrippedAt !== undefined ? { circuitBreakerTrippedAt } : {}),
-      usedTokens: usage.tokens,
-      toolCalls: usage.toolCalls,
-      executionMs: usage.executionMs,
+      usedTokens: usage.total.tokens,
+      toolCalls: usage.total.toolCalls,
+      executionMs: usage.total.executionMs,
       planExpiresAt: this.plan.expiresAt,
       appendedMessages: [...this.messages],
       resultFinalized: finalResult !== undefined,
       ...(finalResult ? { finalResult } : {}),
     };
   }
+}
+
+/**
+ * Renews the workspace lease and the run row during a long wait. A failed renewal
+ * must not end the wait: the next one tries again.
+ */
+export async function renewDuringWait(
+  run: DelegationRun,
+  wait: string,
+  { leaseTtlMs, remainingMs }: { leaseTtlMs: number; remainingMs: number },
+): Promise<void> {
+  const { delegationId, runtime, workspace } = run;
+  const attempt = (renewal: Promise<void>, warning: string, attrs: Record<string, unknown> = {}) =>
+    renewal.catch(error => runtime.log.warn(warning, { delegationId, ...attrs, error: messageOf(error) }));
+  await attempt(workspace.heartbeat({ leaseTtlMs }), `workspace lease renewal during ${wait} failed`, {
+    workspaceId: workspace.id,
+  });
+  await attempt(
+    run.extendRunExpiry(remainingMs + run.plan.limits.maxExecutionMs),
+    `delegation run expiry extension during ${wait} failed`,
+  );
 }
 
 /** Outcome fields that are the same for every step. */

@@ -308,6 +308,17 @@ const REQUIRED_ACTIVITIES_BY_FIXTURE: Record<string, string[]> = {
     'revokeDelegationAuth',
     'releaseQuotaSlot',
   ],
+  'delegation-agent-step-limits.json': [
+    'verifyGrant',
+    'createWorkspace',
+    'prepareChildDelegation',
+    'heartbeatWorkspaceLease',
+    'extendDelegationRunExpiry',
+    'runAgent',
+    'revokeRunKey',
+    'snapshotWorkspace',
+    'releaseWorkspaceLease',
+  ],
   'delegation-circuit-breaker-and-stop.json': [
     'verifyGrant',
     'requestQuotaSlot',
@@ -331,7 +342,7 @@ const REQUIRED_ACTIVITIES_BY_FIXTURE: Record<string, string[]> = {
 
 const EXPECTED_REPLAY_FIXTURES = Object.keys(REQUIRED_ACTIVITIES_BY_FIXTURE).sort();
 
-test('Worker.runReplayHistory replays all 13 recorded scenario fixtures', async () => {
+test('Worker.runReplayHistory replays all 14 recorded scenario fixtures', async () => {
   const fixturesDir = path.resolve(__dirname, '../src/__fixtures__/replay');
   const files = readdirSync(fixturesDir)
     .filter(name => name.endsWith('.json'))
@@ -344,6 +355,7 @@ test('Worker.runReplayHistory replays all 13 recorded scenario fixtures', async 
 
   const workflowIds: Record<string, string> = {
     'delegation-multistep-full.json': 'wf-rec-10-delegation-full',
+    'delegation-agent-step-limits.json': 'wf-rec-14-delegation-limits',
   };
   for (const file of files) {
     const raw = readFileSync(path.join(fixturesDir, file), 'utf8');

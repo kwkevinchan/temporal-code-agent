@@ -22,6 +22,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Count only `agent` steps toward the token, tool-call and execution-time limits of a delegation. A `workflow` step has the limits of its own workflow and may run for up to 23 hours, with the workspace lease and the run record renewed. Reported totals still include child workflows. Running delegations keep the old rules (`patched()` marker `delegation-agent-step-limits`).
+- Require approval for every `workflow` step that is added to a running delegation.
+- Describe `role`, `workspaceKey`, `repo` and `baseBranch` in `contracts/code-agent.contract.json`, and require `repo` and `baseBranch` unless `workspace.scratch` is `true`. The runtime check does not change; clients with a full JSON Schema validator can reject an incomplete input earlier.
 - Check the layer direction and the runtime isolation of `packages/core/src` in `scripts/check-boundaries.mjs`.
 - Internal refactor, no behavior change: move `packages/core/src` to four layers (`domain`, `usecases`, `adapters`, `infra`). Public subpaths and their exports are unchanged.
 - Switch sandbox `collectGarbage` to expire idle worktrees per `<taskId>` instead of by parent `<workspaceKey>` directory mtime.
@@ -30,6 +33,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Fail a delegation's `workflow` step when its child ended with `human_answer_timeout`, `stopped` or `revision_limit`. The delegation reported `completed` before.
 - Save and restore the OpenCode session in workspace snapshots with `opencode export` and `opencode import`. The previous commands do not exist in OpenCode, so every snapshot of a workspace with an agent session failed and the previous snapshot was kept. Large sessions are no longer cut short.
 - Bill a delegation agent step only once when a stop, a timeout or a failed tool-call count interrupts the billing. Usage totals were already correct, but `revokeRunKey` and `runToolCallCount` could run twice. Delegations that are already past that point keep the old order (`patched()` marker `delegation-bill-once`).
 - Wake the per-user quota workflow when a request arrives right after it finished granting slots, instead of waiting for the next message.
