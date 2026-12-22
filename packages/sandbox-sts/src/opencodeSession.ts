@@ -21,7 +21,8 @@ export type OpenCodeSessionOptions = {
   execProc?: (options: ProcOptions) => Promise<ProcResult>;
 };
 
-function defaultOpenCodeEnv(): NodeJS.ProcessEnv {
+/** Standard PATH/HOME/XDG pass-through for every `opencode` process. */
+export function openCodeEnv(): NodeJS.ProcessEnv {
   const home = process.env.HOME ?? '/tmp';
   return {
     PATH: process.env.PATH ?? '/usr/bin:/bin',
@@ -49,7 +50,7 @@ export async function exportOpenCodeSession(
     command: 'opencode',
     args: ['session', 'export', id],
     cwd: options.cwd,
-    env: options.env ?? defaultOpenCodeEnv(),
+    env: options.env ?? openCodeEnv(),
     timeoutMs: options.timeoutMs ?? SESSION_EXPORT_TIMEOUT_MS,
     signal: options.signal,
     maxStderr: MAX_STDERR_CHARS,
@@ -91,7 +92,7 @@ export async function importOpenCodeSession(
       command: 'opencode',
       args: ['session', 'import', tmpFile],
       cwd: options.cwd,
-      env: options.env ?? defaultOpenCodeEnv(),
+      env: options.env ?? openCodeEnv(),
       timeoutMs: options.timeoutMs ?? SESSION_IMPORT_TIMEOUT_MS,
       signal: options.signal,
       maxStderr: MAX_STDERR_CHARS,

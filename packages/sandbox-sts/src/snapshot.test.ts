@@ -12,7 +12,8 @@ import { ApplicationFailure } from '@temporalio/activity';
 import { isWorkspaceError, isWorkspaceLostError } from '@temporal-code-agent/core/workspaceTypes';
 import { createSandboxActivities } from './activities';
 import { extractSessionId } from './opencode';
-import { buildOpenCodeConfig, buildStsBashPermissions, OpenCodeRunner } from './openCodeRunner';
+import { buildOpenCodeConfig, OpenCodeRunner } from './openCodeRunner';
+import { buildStsBashPermissions } from './softGuard';
 import { exportOpenCodeSession, importOpenCodeSession } from './opencodeSession';
 import { packWorkspaceSnapshot, restoreWorkspaceSnapshot, unpackWorkspaceSnapshot } from './snapshot';
 

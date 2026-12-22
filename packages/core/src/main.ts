@@ -32,7 +32,7 @@ import {
   repoAccessEnabled,
 } from './orchestrator/repoAccess';
 import { createOrchestratorStoresFromEnv } from './infra/storeFactory';
-import { parseWorkspaceConfig, WorkspaceError, WorkspaceService } from './orchestrator/workspace';
+import { parseWorkspaceConfig, WorkspaceError, WorkspaceService } from './adapters/env-config/workspaceEntry';
 
 export type StartOrchestratorOptions = {
   env?: NodeJS.ProcessEnv;

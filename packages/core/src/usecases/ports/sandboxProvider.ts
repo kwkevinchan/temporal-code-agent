@@ -6,7 +6,7 @@ import type {
   SnapshotWorkspaceResult,
   VerifyInput,
   VerifyResult,
-} from '../domain/shared/constants';
+} from '../../domain/shared/constants';
 
 /**
  * Returns true when an activity error indicates the selected sandbox died,

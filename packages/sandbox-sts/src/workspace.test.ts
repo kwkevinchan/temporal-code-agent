@@ -40,7 +40,7 @@ test('input that could escape the workspace or inject options is refused', async
 });
 
 test('collectGarbage reclaims idle tasks per taskId even under a frequently used workspaceKey', async () => {
-  const { collectGarbage } = await import('./workspace');
+  const { collectGarbage } = await import('./gc');
   const root = process.env.WORKSPACE_ROOT!;
   const ageTask = async (key: string, taskId: string, hours: number) => {
     const taskDir = join(root, 'sessions', key, taskId);
@@ -240,7 +240,8 @@ test('prepare checks out checkoutBranch from a private-repo bundle instead of ba
 });
 
 test('reference repositories are checked out read-only outside the worktree and stay out of the patch', async () => {
-  const { syncReferenceRepos, writePatchFile } = await import('./workspace');
+  const { syncReferenceRepos } = await import('./refRepos');
+  const { writePatchFile } = await import('./workspace');
   const root = process.env.WORKSPACE_ROOT!;
   const seedDir = mkdtempSync(join(tmpdir(), 'ws-ref-seed-'));
   const gitEnv = {
@@ -394,7 +395,8 @@ test('reference repositories are checked out read-only outside the worktree and 
 });
 
 test('prepare handles multi-segment GitLab subgroup repos, colliding __ names, and >240-char paths safely', async () => {
-  const { prepare, referenceRepoDirName, repoMirrorKey } = await import('./workspace');
+  const { referenceRepoDirName } = await import('./refRepos');
+  const { prepare, repoMirrorKey } = await import('./workspace');
   const root = process.env.WORKSPACE_ROOT!;
   const seedDir = mkdtempSync(join(tmpdir(), 'ws-multi-seed-'));
   const gitEnv = {

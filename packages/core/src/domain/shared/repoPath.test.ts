@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import { runCodeAgentWorkflow, type CodeAgentWorkflowDeps } from '../../codeAgent';
 import type { PendingWriteApprovals } from '../../orchestrator/activities';
 import { referenceRepoDirName, sha256Hex } from './repoPath';
-import { FakeSandboxProvider } from '../../sandbox/fakeProvider';
+import { FakeSandboxProvider } from '../../adapters/sandbox-fake/fakeProvider';
 import type { PendingQuestion, WaitRuntime } from '../../wait';
 
 function nodeSha256(input: string): string {

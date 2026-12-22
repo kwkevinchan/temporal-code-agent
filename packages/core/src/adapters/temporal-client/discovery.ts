@@ -1,5 +1,5 @@
 import { resolve4, reverse } from 'node:dns/promises';
-import { SANDBOX_QUEUE_PREFIX } from '../domain/shared/constants';
+import { SANDBOX_QUEUE_PREFIX } from '../../domain/shared/constants';
 
 const TASK_QUEUE_TYPE_ACTIVITY = 2;
 const DEFAULT_MAX_SHARDS = 32;

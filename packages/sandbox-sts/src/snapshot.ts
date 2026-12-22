@@ -1,29 +1,16 @@
-import { execFile, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { copyFile, lstat, mkdir, readdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
-import { promisify } from 'node:util';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { DEFAULT_MAX_PATCH_BYTES } from '@temporal-code-agent/core/config';
 import { WorkspaceError, type WorkspaceSnapshotKind } from '@temporal-code-agent/core/workspaceTypes';
+import { MEMORY_PATH, QUESTION_PATH, git, headCommit, isGitDirectory, stageAll, stagedDiff } from './git';
 import {
   exportOpenCodeSession,
   importOpenCodeSession,
   type OpenCodeSessionOptions,
 } from './opencodeSession';
-
-const run = promisify(execFile);
-
-const GIT_ENV = {
-  PATH: process.env.PATH ?? '/usr/bin:/bin',
-  HOME: process.env.HOME ?? '/tmp',
-  GIT_TERMINAL_PROMPT: '0',
-  GIT_CONFIG_NOSYSTEM: '1',
-};
-
-const QUESTION_PATH = '.code-agent/question.md';
-const MEMORY_PATH = '.code-agent/memory.md';
 
 const SCRATCH_SKIP_DIRS = new Set(['.git', 'node_modules']);
 const SCRATCH_SKIP_REL = new Set([QUESTION_PATH, MEMORY_PATH]);
@@ -89,73 +76,28 @@ export type RestoredWorkspaceSnapshot = {
   appliedDiff: boolean;
 };
 
-async function isGitWorkTree(workdir: string): Promise<boolean> {
-  try {
-    const out = await run('git', ['rev-parse', '--is-inside-work-tree'], {
-      cwd: workdir,
-      env: GIT_ENV,
-    });
-    return out.stdout.trim() === 'true';
-  } catch {
-    return false;
-  }
-}
-
-async function resolveGitDir(workdir: string): Promise<string> {
-  const out = await run('git', ['rev-parse', '--git-dir'], { cwd: workdir, env: GIT_ENV });
-  const raw = out.stdout.trim();
-  return isAbsolute(raw) ? raw : resolve(workdir, raw);
-}
-
 /**
  * Captures a binary git diff against HEAD including untracked files while
  * respecting `.gitignore` and without mutating the worktree's real git index.
  */
-async function captureGitDiff(workdir: string): Promise<{ baseCommit: string; diff: Buffer }> {
-  const head = (await run('git', ['rev-parse', 'HEAD'], { cwd: workdir, env: GIT_ENV })).stdout.trim();
-  const gitDir = await resolveGitDir(workdir);
-  const realIndex = join(gitDir, 'index');
-  const tmpIndex = join(tmpdir(), `ws-snap-index-${randomBytes(8).toString('hex')}`);
-
+async function captureGitDiff(cwd: string): Promise<{ baseCommit: string; diff: Buffer }> {
+  const baseCommit = await headCommit(cwd);
+  const gitDir = (await git(['rev-parse', '--git-dir'], { cwd })).trim();
+  const realIndex = join(resolve(cwd, gitDir), 'index');
+  const indexFile = join(tmpdir(), `ws-snap-index-${randomBytes(8).toString('hex')}`);
   try {
     const realStat = await stat(realIndex).catch(() => undefined);
     if (realStat) {
-      await copyFile(realIndex, tmpIndex);
-      await utimes(tmpIndex, realStat.atime, realStat.mtime);
+      await copyFile(realIndex, indexFile);
+      // Git compares index timestamps to find changes, so the copy must keep them.
+      await utimes(indexFile, realStat.atime, realStat.mtime);
     }
-    const env = { ...GIT_ENV, GIT_INDEX_FILE: tmpIndex };
-    await run(
-      'git',
-      ['add', '-A', '--', '.', `:(exclude)${QUESTION_PATH}`, `:(exclude)${MEMORY_PATH}`],
-      { cwd: workdir, env, maxBuffer: 16 << 20 },
-    );
-    await run('git', ['reset', '-q', 'HEAD', '--', QUESTION_PATH], { cwd: workdir, env }).catch(() => {});
-    await run('git', ['reset', '-q', 'HEAD', '--', MEMORY_PATH], { cwd: workdir, env }).catch(() => {});
-
+    await stageAll({ cwd, indexFile });
     const chunks: Buffer[] = [];
-    let stderr = '';
-    await new Promise<void>((resolveDiff, rejectDiff) => {
-      const child = spawn('git', ['diff', '--cached', '--binary', '--no-color', 'HEAD'], {
-        cwd: workdir,
-        env,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
-      child.stdout.on('data', (chunk: Buffer) => chunks.push(chunk));
-      child.stderr.on('data', d => {
-        stderr += d;
-      });
-      child.on('error', rejectDiff);
-      child.on('close', code => {
-        if (code !== 0) {
-          rejectDiff(new Error(`git diff failed (${code}): ${stderr.trim().slice(-400)}`));
-        } else {
-          resolveDiff();
-        }
-      });
-    });
-    return { baseCommit: head, diff: Buffer.concat(chunks) };
+    for await (const chunk of stagedDiff({ cwd, indexFile })) chunks.push(chunk);
+    return { baseCommit, diff: Buffer.concat(chunks) };
   } finally {
-    await rm(tmpIndex, { force: true }).catch(() => {});
+    await rm(indexFile, { force: true }).catch(() => {});
   }
 }
 
@@ -238,7 +180,7 @@ export async function packWorkspaceSnapshot(
   }
 
   const maxBytes = options.maxBytes ?? DEFAULT_MAX_PATCH_BYTES;
-  const gitRepo = await isGitWorkTree(options.workdir);
+  const gitRepo = await isGitDirectory(options.workdir);
   const now = options.now ?? Date.now;
 
   const envelope: WorkspaceSnapshotEnvelope = {
@@ -311,35 +253,27 @@ function assertSafeRelativePath(workdir: string, relPosix: string): string {
 
 const COMMIT_SHA_RE = /^[0-9a-f]{40}$/;
 
-async function commitExists(workdir: string, sha: string): Promise<boolean> {
-  try {
-    await run('git', ['cat-file', '-e', `${sha}^{commit}`], { cwd: workdir, env: GIT_ENV });
-    return true;
-  } catch {
-    return false;
-  }
+async function commitExists(cwd: string, sha: string): Promise<boolean> {
+  return git(['cat-file', '-e', `${sha}^{commit}`], { cwd }).then(() => true, () => false);
 }
 
-async function checkoutSnapshotBaseCommit(workdir: string, baseCommit: string): Promise<void> {
+async function checkoutSnapshotBaseCommit(cwd: string, baseCommit: string): Promise<void> {
   if (!COMMIT_SHA_RE.test(baseCommit)) {
     throw new WorkspaceError('workspace_base_commit_missing', `invalid snapshot base commit: ${baseCommit}`);
   }
-  const currentHead = (await run('git', ['rev-parse', 'HEAD'], { cwd: workdir, env: GIT_ENV })).stdout.trim();
-  if (currentHead === baseCommit) return;
+  if ((await headCommit(cwd)) === baseCommit) return;
 
-  let present = await commitExists(workdir, baseCommit);
-  if (!present) {
+  if (!(await commitExists(cwd, baseCommit))) {
     // Public mirrors have an origin remote; attempt to fetch the exact commit if not in the local mirror yet.
-    await run('git', ['fetch', '--quiet', 'origin', baseCommit], { cwd: workdir, env: GIT_ENV }).catch(() => {});
-    present = await commitExists(workdir, baseCommit);
+    await git(['fetch', '--quiet', 'origin', baseCommit], { cwd }).catch(() => {});
+    if (!(await commitExists(cwd, baseCommit))) {
+      throw new WorkspaceError(
+        'workspace_base_commit_missing',
+        `snapshot base commit ${baseCommit} is not available in this repository`,
+      );
+    }
   }
-  if (!present) {
-    throw new WorkspaceError(
-      'workspace_base_commit_missing',
-      `snapshot base commit ${baseCommit} is not available in this repository`,
-    );
-  }
-  await run('git', ['checkout', '--quiet', '--detach', baseCommit], { cwd: workdir, env: GIT_ENV });
+  await git(['checkout', '--quiet', '--detach', baseCommit], { cwd });
 }
 
 /**
@@ -366,11 +300,7 @@ export async function restoreWorkspaceSnapshot(
         const tmpPatch = join(tmpdir(), `ws-restore-${randomBytes(8).toString('hex')}.patch`);
         await writeFile(tmpPatch, patchBytes);
         try {
-          await run('git', ['apply', '--binary', '--whitespace=nowarn', tmpPatch], {
-            cwd: options.workdir,
-            env: GIT_ENV,
-            maxBuffer: 16 << 20,
-          });
+          await git(['apply', '--binary', '--whitespace=nowarn', tmpPatch], { cwd: options.workdir });
           appliedDiff = true;
         } finally {
           await rm(tmpPatch, { force: true }).catch(() => {});

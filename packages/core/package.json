@@ -20,12 +20,12 @@
       "default": "./dist/domain/shared/truncate.js"
     },
     "./provider": {
-      "types": "./dist/sandbox/provider.d.ts",
-      "default": "./dist/sandbox/provider.js"
+      "types": "./dist/usecases/ports/sandboxProvider.d.ts",
+      "default": "./dist/usecases/ports/sandboxProvider.js"
     },
     "./agentRunner": {
-      "types": "./dist/sandbox/agentRunner.d.ts",
-      "default": "./dist/sandbox/agentRunner.js"
+      "types": "./dist/usecases/ports/agentRunner.d.ts",
+      "default": "./dist/usecases/ports/agentRunner.js"
     },
     "./codeAgent": {
       "types": "./dist/codeAgent.d.ts",
@@ -56,8 +56,8 @@
       "default": "./dist/domain/workspace/types.js"
     },
     "./workspace": {
-      "types": "./dist/orchestrator/workspace.d.ts",
-      "default": "./dist/orchestrator/workspace.js"
+      "types": "./dist/adapters/env-config/workspaceEntry.d.ts",
+      "default": "./dist/adapters/env-config/workspaceEntry.js"
     },
     "./delegation": {
       "types": "./dist/delegation.d.ts",
@@ -88,8 +88,8 @@
     "*": {
       "config": ["dist/adapters/env-config/configEntry.d.ts"],
       "truncate": ["dist/domain/shared/truncate.d.ts"],
-      "provider": ["dist/sandbox/provider.d.ts"],
-      "agentRunner": ["dist/sandbox/agentRunner.d.ts"],
+      "provider": ["dist/usecases/ports/sandboxProvider.d.ts"],
+      "agentRunner": ["dist/usecases/ports/agentRunner.d.ts"],
       "codeAgent": ["dist/codeAgent.d.ts"],
       "workflows": ["dist/workflows.d.ts"],
       "grant": ["dist/adapters/grant/grantEnv.d.ts"],
@@ -97,7 +97,7 @@
       "tokenExchange": ["dist/orchestrator/mcp/tokenExchange.d.ts"],
       "ticket": ["dist/orchestrator/mcp/ticket.d.ts"],
       "workspaceTypes": ["dist/domain/workspace/types.d.ts"],
-      "workspace": ["dist/orchestrator/workspace.d.ts"],
+      "workspace": ["dist/adapters/env-config/workspaceEntry.d.ts"],
       "delegation": ["dist/delegation.d.ts"],
       "delegationTypes": ["dist/delegationTypes.d.ts"],
       "userQuota": ["dist/userQuota.d.ts"],

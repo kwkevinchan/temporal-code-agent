@@ -1,5 +1,4 @@
-import { DEFAULT_MAX_PATCH_BYTES, type PatchRef } from '../domain/shared/constants';
-import { parseSnapshotMaxBytes } from '../adapters/env-config/configEntry';
+import { DEFAULT_MAX_PATCH_BYTES, type PatchRef } from '../../domain/shared/constants';
 import {
   DEFAULT_WORKSPACE_IDLE_TTL_DAYS,
   DEFAULT_WORKSPACE_LEASE_HEARTBEAT_MS,
@@ -11,11 +10,8 @@ import {
   type WorkspaceRecord,
   type WorkspaceSnapshotKind,
   type WorkspaceSnapshotMeta,
-} from '../domain/workspace/types';
-import { isReadable, repoAccessEnabled } from './repoAccess';
-import type { PatchStoreBackend, WorkspaceStore, WorkspaceSweepResult } from '../domain/ledger/ports';
-
-export * from '../domain/workspace/types';
+} from '../../domain/workspace/types';
+import type { PatchStoreBackend, WorkspaceStore, WorkspaceSweepResult } from '../../domain/ledger/ports';
 
 const DAY_MS = 24 * 3600_000;
 
@@ -28,56 +24,6 @@ export type WorkspaceServiceConfig = {
   maxSnapshotBytes: number;
 };
 
-function parsePositiveInt(raw: string | undefined, name: string, fallback: number): number {
-  if (raw === undefined || raw.trim() === '') return fallback;
-  const parsed = Number(raw);
-  if (!Number.isInteger(parsed) || parsed <= 0) {
-    throw new Error(`${name} must be a positive integer, got "${raw}"`);
-  }
-  return parsed;
-}
-
-/**
- * Loads workspace lifecycle, lease, and snapshot limits from environment variables.
- */
-export function parseWorkspaceConfig(env: NodeJS.ProcessEnv = process.env): WorkspaceServiceConfig {
-  const idleDays = parsePositiveInt(env.WORKSPACE_IDLE_TTL_DAYS, 'WORKSPACE_IDLE_TTL_DAYS', DEFAULT_WORKSPACE_IDLE_TTL_DAYS);
-  const maxLifetimeDays = parsePositiveInt(
-    env.WORKSPACE_MAX_LIFETIME_DAYS,
-    'WORKSPACE_MAX_LIFETIME_DAYS',
-    DEFAULT_WORKSPACE_MAX_LIFETIME_DAYS,
-  );
-  const tombstoneDays = parsePositiveInt(
-    env.WORKSPACE_TOMBSTONE_DAYS,
-    'WORKSPACE_TOMBSTONE_DAYS',
-    DEFAULT_WORKSPACE_TOMBSTONE_DAYS,
-  );
-  const leaseTtlMs = parsePositiveInt(
-    env.WORKSPACE_LEASE_TTL_MS,
-    'WORKSPACE_LEASE_TTL_MS',
-    DEFAULT_WORKSPACE_LEASE_TTL_MS,
-  );
-  const leaseHeartbeatMs = parsePositiveInt(
-    env.WORKSPACE_LEASE_HEARTBEAT_MS,
-    'WORKSPACE_LEASE_HEARTBEAT_MS',
-    DEFAULT_WORKSPACE_LEASE_HEARTBEAT_MS,
-  );
-  if (leaseHeartbeatMs >= leaseTtlMs) {
-    throw new Error(
-      `WORKSPACE_LEASE_HEARTBEAT_MS (${leaseHeartbeatMs}) must be smaller than WORKSPACE_LEASE_TTL_MS (${leaseTtlMs})`,
-    );
-  }
-  const maxSnapshotBytes = parseSnapshotMaxBytes(env);
-  return {
-    idleTtlMs: idleDays * DAY_MS,
-    maxLifetimeMs: maxLifetimeDays * DAY_MS,
-    tombstoneTtlMs: tombstoneDays * DAY_MS,
-    leaseTtlMs,
-    leaseHeartbeatMs,
-    maxSnapshotBytes,
-  };
-}
-
 export type RepoAccessChecker = (args: {
   owner: string;
   repo: string;
@@ -88,11 +34,7 @@ export type WorkspaceServiceOptions = {
   workspaces: WorkspaceStore;
   patches: PatchStoreBackend;
   config?: Partial<WorkspaceServiceConfig>;
-  /**
-   * Re-checks repository permission whenever an existing workspace bound to a
-   * repo is resumed. Defaults to checking orchestrator readability (`isReadable`)
-   * only when a custom checker is not supplied and the repo is bound.
-   */
+  /** Re-checks repository permission whenever a workspace bound to a repo is resumed. */
   checkRepoAccess?: RepoAccessChecker;
   now?: () => number;
 };
@@ -118,20 +60,21 @@ export type ClaimWorkspaceArgs = {
   worktreePath?: string;
 };
 
-export type VerifyWorkspaceLeaseArgs = {
+/** Names one lease held by the owner of a workspace. */
+export type ReleaseWorkspaceArgs = {
   workspaceId: string;
   owner: string;
   leaseId: string;
+};
+
+export type VerifyWorkspaceLeaseArgs = ReleaseWorkspaceArgs & {
   repo?: string;
   baseBranch?: string;
   expectedWorktreePath?: string;
   expectedSandboxQueue?: string;
 };
 
-export type HeartbeatWorkspaceArgs = {
-  workspaceId: string;
-  owner: string;
-  leaseId: string;
+export type HeartbeatWorkspaceArgs = ReleaseWorkspaceArgs & {
   sandboxQueue?: string;
   worktreePath?: string;
   /**
@@ -142,10 +85,7 @@ export type HeartbeatWorkspaceArgs = {
   leaseTtlMs?: number;
 };
 
-export type SaveWorkspaceSnapshotBlobArgs = {
-  workspaceId: string;
-  owner: string;
-  leaseId: string;
+export type SaveWorkspaceSnapshotBlobArgs = ReleaseWorkspaceArgs & {
   archive: Buffer;
   kind: WorkspaceSnapshotKind;
   repo?: string;
@@ -154,19 +94,10 @@ export type SaveWorkspaceSnapshotBlobArgs = {
   opencodeSessionId?: string;
 };
 
-export type CommitWorkspaceSnapshotArgs = {
-  workspaceId: string;
-  owner: string;
-  leaseId: string;
+export type CommitWorkspaceSnapshotArgs = ReleaseWorkspaceArgs & {
   snapshot: WorkspaceSnapshotMeta;
   repo?: string;
   baseBranch?: string;
-};
-
-export type ReleaseWorkspaceArgs = {
-  workspaceId: string;
-  owner: string;
-  leaseId: string;
 };
 
 export type DestroyWorkspaceArgs = {
@@ -238,28 +169,9 @@ export class WorkspaceService {
    * before handing the lease to the caller.
    */
   async claimLease(args: ClaimWorkspaceArgs): Promise<{ workspace: WorkspaceRecord; lease: WorkspaceLease }> {
-    const existing = await this.workspaces.inspect(args.workspaceId, args.owner, this.config.tombstoneTtlMs);
-    if (existing.status === 'expired') {
-      throw new WorkspaceError('workspace_expired', `workspace ${args.workspaceId} has expired`);
-    }
-    if (existing.status === 'destroyed') {
-      throw new WorkspaceError('workspace_destroyed', `workspace ${args.workspaceId} has been destroyed`);
-    }
-    const repoToCheck = args.repo ?? existing.repo ?? existing.latestSnapshot?.repo;
-    const branchToCheck = args.baseBranch ?? existing.baseBranch ?? existing.latestSnapshot?.baseBranch;
-    if (repoToCheck) {
-      await this.assertRepoAllowed(args.owner, repoToCheck, branchToCheck);
-    }
-    return this.workspaces.claimLease({
-      workspaceId: args.workspaceId,
-      owner: args.owner,
-      holder: args.holder,
-      leaseTtlMs: this.config.leaseTtlMs,
-      idleTtlMs: this.config.idleTtlMs,
-      tombstoneTtlMs: this.config.tombstoneTtlMs,
-      sandboxQueue: args.sandboxQueue,
-      worktreePath: args.worktreePath,
-    });
+    await this.assertRepoAllowed(args, await this.inspectActive(args.workspaceId, args.owner));
+    const { leaseTtlMs, idleTtlMs, tombstoneTtlMs } = this.config;
+    return this.workspaces.claimLease({ ...args, leaseTtlMs, idleTtlMs, tombstoneTtlMs });
   }
 
   /**
@@ -269,40 +181,21 @@ export class WorkspaceService {
    * match the live lease binding.
    */
   async verifyLease(args: VerifyWorkspaceLeaseArgs): Promise<{ workspace: WorkspaceRecord; lease: WorkspaceLease }> {
-    const verified = await this.workspaces.verifyLease({
-      workspaceId: args.workspaceId,
-      owner: args.owner,
-      leaseId: args.leaseId,
-      tombstoneTtlMs: this.config.tombstoneTtlMs,
-      ...(args.expectedWorktreePath !== undefined ? { expectedWorktreePath: args.expectedWorktreePath } : {}),
-      ...(args.expectedSandboxQueue !== undefined ? { expectedSandboxQueue: args.expectedSandboxQueue } : {}),
-    });
-    const repoToCheck = args.repo ?? verified.workspace.repo ?? verified.workspace.latestSnapshot?.repo;
-    const branchToCheck = args.baseBranch ?? verified.workspace.baseBranch ?? verified.workspace.latestSnapshot?.baseBranch;
-    if (repoToCheck) {
-      await this.assertRepoAllowed(args.owner, repoToCheck, branchToCheck);
-    }
+    const verified = await this.workspaces.verifyLease({ ...args, tombstoneTtlMs: this.config.tombstoneTtlMs });
+    await this.assertRepoAllowed(args, verified.workspace);
     return verified;
   }
 
   async heartbeatLease(args: HeartbeatWorkspaceArgs): Promise<WorkspaceLease> {
-    let leaseTtlMs = this.config.leaseTtlMs;
+    const { maxLifetimeMs, idleTtlMs, tombstoneTtlMs } = this.config;
+    let { leaseTtlMs } = this.config;
     if (args.leaseTtlMs !== undefined) {
       if (!Number.isFinite(args.leaseTtlMs) || args.leaseTtlMs <= 0) {
         throw new Error('leaseTtlMs must be a positive number');
       }
-      leaseTtlMs = Math.min(Math.max(Math.floor(args.leaseTtlMs), this.config.leaseTtlMs), this.config.maxLifetimeMs);
+      leaseTtlMs = Math.min(Math.max(Math.floor(args.leaseTtlMs), leaseTtlMs), maxLifetimeMs);
     }
-    return this.workspaces.heartbeatLease({
-      workspaceId: args.workspaceId,
-      owner: args.owner,
-      leaseId: args.leaseId,
-      leaseTtlMs,
-      idleTtlMs: this.config.idleTtlMs,
-      tombstoneTtlMs: this.config.tombstoneTtlMs,
-      sandboxQueue: args.sandboxQueue,
-      worktreePath: args.worktreePath,
-    });
+    return this.workspaces.heartbeatLease({ ...args, leaseTtlMs, idleTtlMs, tombstoneTtlMs });
   }
 
   /**
@@ -335,11 +228,12 @@ export class WorkspaceService {
    * snapshot remains intact.
    */
   async saveSnapshotBlob(args: SaveWorkspaceSnapshotBlobArgs): Promise<WorkspaceRecord> {
+    const { workspaceId, owner, leaseId, repo, baseBranch } = args;
     // Verify lease first so unauthorized/expired callers cannot pollute blob storage.
     const { workspace } = await this.workspaces.verifyLease({
-      workspaceId: args.workspaceId,
-      owner: args.owner,
-      leaseId: args.leaseId,
+      workspaceId,
+      owner,
+      leaseId,
       tombstoneTtlMs: this.config.tombstoneTtlMs,
     });
     const remainingLifetimeMs = Math.max(1_000, workspace.hardExpiresAt - this.now());
@@ -347,40 +241,24 @@ export class WorkspaceService {
     const snapshot: WorkspaceSnapshotMeta = {
       patchRef,
       kind: args.kind,
-      ...(args.repo ? { repo: args.repo } : {}),
-      ...(args.baseBranch ? { baseBranch: args.baseBranch } : {}),
+      ...(repo ? { repo } : {}),
+      ...(baseBranch ? { baseBranch } : {}),
       ...(args.baseCommit ? { baseCommit: args.baseCommit } : {}),
       ...(args.opencodeSessionId ? { opencodeSessionId: args.opencodeSessionId } : {}),
       compression: 'gzip',
       createdAt: this.now(),
     };
     try {
-      return await this.commitSnapshot({
-        workspaceId: args.workspaceId,
-        owner: args.owner,
-        leaseId: args.leaseId,
-        snapshot,
-        repo: args.repo,
-        baseBranch: args.baseBranch,
-      });
+      return await this.commitSnapshot({ workspaceId, owner, leaseId, snapshot, repo, baseBranch });
     } catch (error) {
-      await this.patches.remove(patchRef.id).catch(() => {});
+      await this.removeBlob(patchRef.id);
       throw error;
     }
   }
 
   async commitSnapshot(args: CommitWorkspaceSnapshotArgs): Promise<WorkspaceRecord> {
-    const { workspace, previousSnapshotId } = await this.workspaces.saveSnapshot({
-      workspaceId: args.workspaceId,
-      owner: args.owner,
-      leaseId: args.leaseId,
-      snapshot: args.snapshot,
-      repo: args.repo,
-      baseBranch: args.baseBranch,
-    });
-    if (previousSnapshotId) {
-      await this.patches.remove(previousSnapshotId).catch(() => {});
-    }
+    const { workspace, previousSnapshotId } = await this.workspaces.saveSnapshot(args);
+    if (previousSnapshotId) await this.removeBlob(previousSnapshotId);
     return workspace;
   }
 
@@ -388,64 +266,61 @@ export class WorkspaceService {
     workspaceId: string,
     owner: string,
   ): Promise<{ meta: WorkspaceSnapshotMeta; archive: Buffer } | undefined> {
-    const record = await this.workspaces.inspect(workspaceId, owner, this.config.tombstoneTtlMs);
+    const { latestSnapshot } = await this.inspectActive(workspaceId, owner);
+    if (!latestSnapshot) return undefined;
+    const archive = await this.patches.readVerified(latestSnapshot.patchRef, {
+      maxBytes: Math.max(this.config.maxSnapshotBytes, latestSnapshot.patchRef.bytes),
+    });
+    return { meta: latestSnapshot, archive };
+  }
+
+  async releaseLease(args: ReleaseWorkspaceArgs): Promise<WorkspaceRecord> {
+    return this.workspaces.releaseLease({ ...args, idleTtlMs: this.config.idleTtlMs });
+  }
+
+  async destroy(args: DestroyWorkspaceArgs): Promise<WorkspaceRecord> {
+    const { workspace, removedSnapshotId } = await this.workspaces.destroy({
+      ...args,
+      tombstoneTtlMs: this.config.tombstoneTtlMs,
+    });
+    if (removedSnapshotId) await this.removeBlob(removedSnapshotId);
+    return workspace;
+  }
+
+  async sweep(nowMs = this.now()): Promise<WorkspaceSweepResult> {
+    const res = await this.workspaces.sweepWorkspaces(this.config.tombstoneTtlMs, nowMs);
+    await Promise.all(res.expiredSnapshotIds.map(id => this.removeBlob(id)));
+    return res;
+  }
+
+  /** A blob that cannot be removed now expires on its own later. */
+  private async removeBlob(id: string): Promise<void> {
+    await this.patches.remove(id).catch(() => {});
+  }
+
+  private async inspectActive(workspaceId: string, owner: string): Promise<WorkspaceRecord> {
+    const record = await this.inspect(workspaceId, owner);
     if (record.status === 'expired') {
       throw new WorkspaceError('workspace_expired', `workspace ${workspaceId} has expired`);
     }
     if (record.status === 'destroyed') {
       throw new WorkspaceError('workspace_destroyed', `workspace ${workspaceId} has been destroyed`);
     }
-    if (!record.latestSnapshot) return undefined;
-    const archive = await this.patches.readVerified(record.latestSnapshot.patchRef, {
-      maxBytes: Math.max(this.config.maxSnapshotBytes, record.latestSnapshot.patchRef.bytes),
-    });
-    return { meta: record.latestSnapshot, archive };
+    return record;
   }
 
-  async releaseLease(args: ReleaseWorkspaceArgs): Promise<WorkspaceRecord> {
-    return this.workspaces.releaseLease({
-      workspaceId: args.workspaceId,
-      owner: args.owner,
-      leaseId: args.leaseId,
-      idleTtlMs: this.config.idleTtlMs,
-    });
-  }
-
-  async destroy(args: DestroyWorkspaceArgs): Promise<WorkspaceRecord> {
-    const { workspace, removedSnapshotId } = await this.workspaces.destroy({
-      workspaceId: args.workspaceId,
-      owner: args.owner,
-      tombstoneTtlMs: this.config.tombstoneTtlMs,
-      force: args.force,
-    });
-    if (removedSnapshotId) {
-      await this.patches.remove(removedSnapshotId).catch(() => {});
-    }
-    return workspace;
-  }
-
-  async sweep(nowMs = this.now()): Promise<WorkspaceSweepResult> {
-    const res = await this.workspaces.sweepWorkspaces(this.config.tombstoneTtlMs, nowMs);
-    await Promise.all(res.expiredSnapshotIds.map(id => this.patches.remove(id).catch(() => {})));
-    return res;
-  }
-
-  private async assertRepoAllowed(owner: string, repo: string, baseBranch?: string): Promise<void> {
-    if (this.checkRepoAccess) {
-      const allowed = await this.checkRepoAccess({ owner, repo, baseBranch });
-      if (!allowed) {
-        throw new WorkspaceError(
-          'workspace_repo_denied',
-          `owner ${owner} no longer has access to repository ${repo}`,
-        );
-      }
-      return;
-    }
-    // When no custom checker is injected and repository access enforcement is enabled, re-check readability.
-    if (repoAccessEnabled() && !isReadable(repo)) {
+  /** Checks the requested repository, or else the one the workspace is bound to. */
+  private async assertRepoAllowed(
+    args: { owner: string; repo?: string; baseBranch?: string },
+    workspace: WorkspaceRecord,
+  ): Promise<void> {
+    const repo = args.repo ?? workspace.repo ?? workspace.latestSnapshot?.repo;
+    const baseBranch = args.baseBranch ?? workspace.baseBranch ?? workspace.latestSnapshot?.baseBranch;
+    if (!repo || !this.checkRepoAccess) return;
+    if (!(await this.checkRepoAccess({ owner: args.owner, repo, baseBranch }))) {
       throw new WorkspaceError(
         'workspace_repo_denied',
-        `repository ${repo} is not readable by this orchestrator`,
+        `owner ${args.owner} no longer has access to repository ${repo}`,
       );
     }
   }

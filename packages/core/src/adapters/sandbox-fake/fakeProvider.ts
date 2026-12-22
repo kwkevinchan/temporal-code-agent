@@ -1,4 +1,4 @@
-import type { AgentResult, SnapshotWorkspaceResult, VerifyResult } from '../domain/shared/constants';
+import type { AgentResult, SnapshotWorkspaceResult, VerifyResult } from '../../domain/shared/constants';
 import type {
   SandboxCreateInput,
   SandboxExecInput,
@@ -6,7 +6,7 @@ import type {
   SandboxProvider,
   SandboxSnapshotInput,
   SandboxVerifyInput,
-} from './provider';
+} from '../../usecases/ports/sandboxProvider';
 
 export type FakeSandboxOptions = {
   sha?: string;

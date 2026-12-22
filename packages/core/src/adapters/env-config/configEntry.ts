@@ -1,3 +1,4 @@
+import { parsePositiveInt } from './parse';
 import {
   DEFAULT_LLM_OAUTH_REFRESH_SKEW_SECONDS,
   DEFAULT_MAX_PATCH_BYTES,
@@ -53,14 +54,6 @@ export {
   MEMORY_BRANCH_RE,
   isMemoryBranch,
 } from '../../domain/shared/repoPath';
-
-function parsePositiveInt(raw: string, name: string): number {
-  const parsed = Number(raw);
-  if (!Number.isInteger(parsed) || parsed <= 0) {
-    throw new Error(`${name} must be a positive integer, got "${raw}"`);
-  }
-  return parsed;
-}
 
 function parseNonNegativeInt(raw: string, message: string): number {
   const parsed = Number(raw);

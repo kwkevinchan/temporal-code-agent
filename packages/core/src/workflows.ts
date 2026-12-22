@@ -15,7 +15,7 @@ import { runCodeAgentWorkflow } from './codeAgent';
 import { runDelegationWorkflow, type InvokeTargetFn } from './delegation';
 import type { DelegationFinalResult, DelegationWorkflowInput, UserQuotaState, UserQuotaWorkflowInput } from './delegationTypes';
 import type { OrchestratorActivities } from './orchestrator/activities';
-import type { SandboxProvider } from './sandbox/provider';
+import type { SandboxProvider } from './usecases/ports/sandboxProvider';
 import { userQuotaWorkflow } from './userQuota';
 import type { WaitRuntime } from './wait';
 

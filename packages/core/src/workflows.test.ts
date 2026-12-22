@@ -13,7 +13,7 @@ import type {
   ReauthStatus,
 } from './orchestrator/activities';
 import type { VerifiedGrant, VerifyGrantInput } from './usecases/ports/grantVerifier';
-import { FakeSandboxProvider } from './sandbox/fakeProvider';
+import { FakeSandboxProvider } from './adapters/sandbox-fake/fakeProvider';
 import type { PendingQuestion, PendingReauth, WaitRuntime } from './wait';
 
 type WaitAction =

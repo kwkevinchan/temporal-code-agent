@@ -21,7 +21,7 @@ const {
   unpackWorkspaceSnapshot,
   packWorkspaceSnapshot,
 } = require('../../sandbox-sts/dist/snapshot.js');
-const { referenceRepoDirName: sandboxReferenceRepoDirName } = require('../../sandbox-sts/dist/workspace.js');
+const { referenceRepoDirName: sandboxReferenceRepoDirName } = require('../../sandbox-sts/dist/refRepos.js');
 const { createSandboxActivities } = require('../../sandbox-sts/dist/activities.js');
 const { encryptTicket } = require('../dist/orchestrator/mcp/ticket.js');
 const { TokenExchangeService } = require('../dist/orchestrator/mcp/tokenExchange.js');
@@ -29,25 +29,25 @@ const { NativeConnection, Worker } = require('@temporalio/worker');
 const { Connection, Client } = require('@temporalio/client');
 const { Pool } = require('pg');
 
+// `paths.js` reads WORKSPACE_ROOT when it loads, so every module that uses it is loaded again.
+const ROOT_DEPENDENT_MODULES = ['paths', 'workspace', 'refRepos', 'activities'].map(name =>
+  require.resolve(`../../sandbox-sts/dist/${name}.js`),
+);
+
 function createSandboxActivitiesForRoot(root, deps = {}) {
   const prev = process.env.WORKSPACE_ROOT;
-  const wsPath = require.resolve('../../sandbox-sts/dist/workspace.js');
-  const actPath = require.resolve('../../sandbox-sts/dist/activities.js');
-  const savedWs = require.cache[wsPath];
-  const savedAct = require.cache[actPath];
+  const saved = ROOT_DEPENDENT_MODULES.map(path => [path, require.cache[path]]);
   process.env.WORKSPACE_ROOT = root;
-  delete require.cache[wsPath];
-  delete require.cache[actPath];
+  for (const path of ROOT_DEPENDENT_MODULES) delete require.cache[path];
   try {
-    const mod = require(actPath);
-    return mod.createSandboxActivities(deps);
+    return require('../../sandbox-sts/dist/activities.js').createSandboxActivities(deps);
   } finally {
     if (prev === undefined) delete process.env.WORKSPACE_ROOT;
     else process.env.WORKSPACE_ROOT = prev;
-    if (savedWs) require.cache[wsPath] = savedWs;
-    else delete require.cache[wsPath];
-    if (savedAct) require.cache[actPath] = savedAct;
-    else delete require.cache[actPath];
+    for (const [path, module] of saved) {
+      if (module) require.cache[path] = module;
+      else delete require.cache[path];
+    }
   }
 }
 

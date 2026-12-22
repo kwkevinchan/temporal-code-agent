@@ -12,7 +12,6 @@ import {
   workflowInfo,
 } from '@temporalio/workflow';
 import {
-  DEFAULT_WAIT_TICK_MS,
   MAX_SPEC_CHARS,
   ORCHESTRATOR_QUEUE,
   type RunKey,
@@ -50,11 +49,11 @@ import {
   type PendingApprovalState,
   type StopDelegationInput,
 } from './delegationTypes';
-import type { SandboxHandle, SandboxProvider } from './sandbox/provider';
+import type { SandboxHandle, SandboxProvider } from './usecases/ports/sandboxProvider';
+import { waitLeaseRenewMs, waitLeaseTtlMs } from './usecases/workspace/leaseMath';
 import { truncateHeadTail } from './domain/shared/truncate';
 import { isWorkspaceLostError } from './domain/workspace/types';
 
-const WAIT_WORKSPACE_LEASE_TTL_MS = 25 * 60_000;
 const RUN_KEY_TTL_SECONDS = 3600;
 const SNAPSHOT_KEY_TTL_SECONDS = 300;
 const DEFAULT_LEASE_TTL_MS = 120_000;
@@ -616,14 +615,6 @@ export async function runDelegationWorkflow(
     });
   };
 
-  const waitLeaseTtlMs = (windowMs: number): number => {
-    const bounded = Math.max(workspaceLeaseTtlMs, WAIT_WORKSPACE_LEASE_TTL_MS);
-    return Math.min(bounded, windowMs + workspaceLeaseTtlMs);
-  };
-
-  const waitLeaseRenewMs = (ttl: number): number =>
-    Math.max(workspaceLeaseHeartbeatMs, Math.min(DEFAULT_WAIT_TICK_MS, Math.floor((ttl * 2) / 5)));
-
   const extendRunExpiry = async (extraMs: number): Promise<void> => {
     if (!deps.orchestrator.extendDelegationRunExpiry) return;
     const ttlSeconds = Math.max(RUN_KEY_TTL_SECONDS, Math.ceil(extraMs / 1000));
@@ -633,8 +624,8 @@ export async function runDelegationWorkflow(
   const waitForStepApproval = async (step: DelegationStep): Promise<'approved' | 'rejected' | 'stopped' | 'timeout'> => {
     const waitStarted = now();
     const timeoutMs = limits.approvalTimeoutMs;
-    const ttl = waitLeaseTtlMs(timeoutMs);
-    const tickInterval = waitLeaseRenewMs(ttl);
+    const ttl = waitLeaseTtlMs(workspaceLeaseTtlMs, timeoutMs);
+    const tickInterval = waitLeaseRenewMs(ttl, workspaceLeaseHeartbeatMs);
 
     waitingForApproval = {
       stepId: step.id,

@@ -25,7 +25,6 @@ import type {
 // TODO(refactor): migrate in subsequent layer commit
 import type { ProposeRepoMemoryArgs, ProposeRepoMemoryResult } from '../../orchestrator/repoMemory';
 import type { BundleDownloadStore, RepoGrantStore } from '../../domain/ledger/ports';
-// TODO(refactor): migrate in subsequent layer commit
 import type {
   ClaimWorkspaceArgs,
   CommitWorkspaceSnapshotArgs,
@@ -34,9 +33,8 @@ import type {
   HeartbeatWorkspaceArgs,
   ReleaseWorkspaceArgs,
   VerifyWorkspaceLeaseArgs,
-  WorkspaceLease,
-  WorkspaceRecord,
-} from '../../orchestrator/workspace';
+} from '../workspace/workspaceService';
+import type { WorkspaceLease, WorkspaceRecord } from '../../domain/workspace/types';
 
 export type IssueRunKeyArgs = {
   runId: string;

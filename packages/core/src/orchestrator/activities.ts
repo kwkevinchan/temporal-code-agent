@@ -9,7 +9,8 @@ import type {
 import { createDefaultGrantVerifier } from '../adapters/grant/grantEnv';
 import { createVerifyGrantActivity } from '../adapters/temporal-activities/grantAndKey';
 import type { GrantVerifier } from '../usecases/ports/grantVerifier';
-import { discoverLiveSandboxes, type SandboxDiscoveryOptions } from './discovery';
+import type { SandboxDiscoveryOptions } from '../adapters/temporal-client/discovery';
+import { createWorkspaceActivities } from '../adapters/temporal-activities/workspace';
 import { resolveRunUpstreams, servableUpstreams } from './mcp/config';
 import { resolveTrigger } from './mcp/runContext';
 import { decryptTicket, TicketError, type TicketHeader, type TicketPayload } from './mcp/ticket';
@@ -37,7 +38,7 @@ import {
 import { PatchStore } from '../adapters/store-memory/filePatchStore';
 import { MemoryWorkspaceStore } from '../adapters/store-memory/memoryStores';
 import type { PatchStoreBackend, RunStore } from '../domain/ledger/ports';
-import { isWorkspaceError, WorkspaceService, type WorkspaceRecord } from './workspace';
+import { WorkspaceService } from '../adapters/env-config/workspaceEntry';
 import {
   createDelegationActivities,
   INTERNAL_CHILD_GRANT_PREFIX,
@@ -73,25 +74,9 @@ export function orchestratorActivities(
     mcpConfig: mcp?.config,
     ...delegationDeps,
   });
-  const baseUrl = publicUrl.replace(/\/v1\/?$/, '');
-  const snapshotUrls = (record: WorkspaceRecord) => ({
-    snapshotUploadUrl: `${baseUrl}/workspaces/${encodeURIComponent(record.id)}/snapshots`,
-    heartbeatUrl: `${baseUrl}/workspaces/${encodeURIComponent(record.id)}/heartbeat`,
-    leaseHeartbeatMs: workspaces.config.leaseHeartbeatMs,
-    leaseTtlMs: workspaces.config.leaseTtlMs,
-    maxSnapshotBytes: workspaces.config.maxSnapshotBytes,
-    ...(record.latestSnapshot
-      ? { snapshotUrl: `${baseUrl}/workspaces/${encodeURIComponent(record.id)}/snapshots/latest` }
-      : {}),
-  });
-  const mapWorkspaceError = (error: unknown): never => {
-    if (isWorkspaceError(error)) {
-      throw ApplicationFailure.nonRetryable(error.message, error.code);
-    }
-    throw error;
-  };
   return {
     ...delegation,
+    ...createWorkspaceActivities(workspaces, publicUrl, discoveryOptions),
     verifyGrant: createVerifyGrantActivity({
       grantVerifier,
       internalChildGrantPrefix: INTERNAL_CHILD_GRANT_PREFIX,
@@ -159,10 +144,6 @@ export function orchestratorActivities(
       }
       if (!mcp || !args.mcp) return issued;
       return issued;
-    },
-    /** Lists live sandbox task queues (`agent-sandbox-<N>`) so workflow replay stays deterministic. */
-    async discoverSandboxes() {
-      return discoverLiveSandboxes(discoveryOptions);
     },
     /** A repo the orchestrator can read with its own credential is handed to the sandbox as a bundle URL. */
     async sourceFor(args) {
@@ -479,81 +460,6 @@ export function orchestratorActivities(
         await exchange?.forgetRun(args.runId);
       }
       return { usedTokens, ...toolMeta };
-    },
-    /** Creates a new first-class workspace (optionally with an initial lease). */
-    async createWorkspace(args) {
-      try {
-        const created = await workspaces.create(args);
-        return { ...created, ...snapshotUrls(created.workspace) };
-      } catch (error) {
-        return mapWorkspaceError(error);
-      }
-    },
-    /** Claims a lease on an existing workspace and re-checks repository permissions. */
-    async claimWorkspaceLease(args) {
-      try {
-        const claimed = await workspaces.claimLease(args);
-        return { ...claimed, ...snapshotUrls(claimed.workspace) };
-      } catch (error) {
-        return mapWorkspaceError(error);
-      }
-    },
-    /** Verifies a parent-delegated lease handed down to a child workflow without claiming a new lease. */
-    async verifyWorkspaceLease(args) {
-      try {
-        const verified = await workspaces.verifyLease(args);
-        return { ...verified, ...snapshotUrls(verified.workspace) };
-      } catch (error) {
-        return mapWorkspaceError(error);
-      }
-    },
-    /** Renews an active workspace lease via activity heartbeat. */
-    async heartbeatWorkspaceLease(args) {
-      try {
-        return await workspaces.heartbeatLease(args);
-      } catch (error) {
-        return mapWorkspaceError(error);
-      }
-    },
-    /** Advances the workspace's latestSnapshot pointer after a snapshot blob has been stored. */
-    async commitWorkspaceSnapshot(args) {
-      try {
-        return await workspaces.commitSnapshot(args);
-      } catch (error) {
-        return mapWorkspaceError(error);
-      }
-    },
-    /** Releases a held workspace lease. */
-    async releaseWorkspaceLease(args) {
-      try {
-        return await workspaces.releaseLease(args);
-      } catch (error) {
-        return mapWorkspaceError(error);
-      }
-    },
-    /** Marks a workspace destroyed with tombstone retention and removes its snapshot blob. */
-    async destroyWorkspace(args) {
-      try {
-        return await workspaces.destroy(args);
-      } catch (error) {
-        return mapWorkspaceError(error);
-      }
-    },
-    /** Inspects one workspace owned by the caller (including expired/destroyed tombstones). */
-    async inspectWorkspace(args) {
-      try {
-        return await workspaces.inspect(args.workspaceId, args.owner);
-      } catch (error) {
-        return mapWorkspaceError(error);
-      }
-    },
-    /** Lists workspaces owned by the caller without waking any sandbox. */
-    async listWorkspaces(args) {
-      try {
-        return await workspaces.list(args.owner, { includeTombstones: args.includeTombstones });
-      } catch (error) {
-        return mapWorkspaceError(error);
-      }
     },
   };
 }
