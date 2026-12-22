@@ -1,16 +1,18 @@
 import { randomBytes } from 'node:crypto';
 import { Pool, type PoolClient } from 'pg';
-import { DEFAULT_TOMBSTONE_TTL_MS } from '../../domain/workspace/rules';
 import type { PatchRef } from '../../domain/shared/constants';
 import {
   MCP_CALL_RETENTION_MS,
+  type BundleDownloadDraft,
   type BundleDownloadRecord,
   type BundleDownloadStore,
   type JtiStore,
   type McpCallDraft,
   type McpCallLogRecord,
   type McpCallLogStore,
+  type McpCallResult,
   type McpCallUsage,
+  type McpReserveRequest,
   type McpReserveResult,
   type McpRunRecord,
   type McpRunRegister,
@@ -21,7 +23,6 @@ import {
   type PatchStoreBackend,
   type RepoGrantDraft,
   type RepoGrantRecord,
-  type RepoGrantRequester,
   type RepoGrantStore,
   type RunKeyRecord,
   type RunKeyStore,
@@ -39,6 +40,7 @@ import {
   normalizeRunTrigger,
   normalizeUpstreams,
 } from '../../domain/ledger/rules';
+import { sweepStores } from '../../domain/ledger/sweep';
 import {
   checkPatchRef,
   configuredMaxPatchBytes,
@@ -48,6 +50,7 @@ import {
 } from '../store-memory/filePatchStore';
 import { PostgresWorkspaceStore } from './postgresWorkspaceStore';
 import { initSchema } from './schema';
+import { inTransaction } from './transaction';
 
 const DEFAULT_PATCH_TTL_MS = 24 * 3600_000;
 const DEFAULT_SWEEP_INTERVAL_MS = 15 * 60_000;
@@ -58,6 +61,22 @@ export type PostgresStoreOptions = {
   sweepIntervalMs?: number;
   now?: () => number;
 };
+
+/**
+ * A selected row whose column aliases already match the record's field names.
+ * Only the `timestamptz` columns differ: `pg` returns them as `Date`.
+ */
+type Row<T, DateField extends keyof T> = Omit<T, DateField> & Record<DateField, Date>;
+
+const withExpiresAt = <T extends { expiresAt: number }>(row: Row<T, 'expiresAt'>) => ({
+  ...row,
+  expiresAt: row.expiresAt.getTime(),
+});
+
+const withCreatedAt = <T extends { createdAt: number }>(row: Row<T, 'createdAt'>) => ({
+  ...row,
+  createdAt: row.createdAt.getTime(),
+});
 
 /** Shared by stores that own a single table with an `expires_at` column. */
 abstract class ExpiringTableStore {
@@ -98,21 +117,12 @@ export class PostgresRunKeyStore extends ExpiringTableStore implements RunKeySto
   async findByKey(key: string): Promise<RunKeyRecord | undefined> {
     if (!key) return undefined;
     const res = await this.pool.query(
-      `SELECT run_id, key, expires_at, max_tokens, used, revoked
+      `SELECT run_id AS "runId", key, expires_at AS "expiresAt", max_tokens AS "maxTokens", used, revoked
        FROM orchestrator_run_keys
        WHERE key = $1`,
       [key],
     );
-    const row = res.rows[0];
-    if (!row) return undefined;
-    return {
-      runId: row.run_id,
-      key: row.key,
-      expiresAt: row.expires_at.getTime(),
-      maxTokens: row.max_tokens,
-      used: row.used,
-      revoked: row.revoked,
-    };
+    return res.rows[0] && withExpiresAt<RunKeyRecord>(res.rows[0]);
   }
 
   async addUsage(runId: string, tokens: number): Promise<{ used: number; maxTokens: number } | undefined> {
@@ -120,11 +130,10 @@ export class PostgresRunKeyStore extends ExpiringTableStore implements RunKeySto
       `UPDATE orchestrator_run_keys
        SET used = used + $2
        WHERE run_id = $1
-       RETURNING used, max_tokens`,
+       RETURNING used, max_tokens AS "maxTokens"`,
       [runId, tokens],
     );
-    const row = res.rows[0];
-    return row && { used: row.used, maxTokens: row.max_tokens };
+    return res.rows[0];
   }
 
   async revoke(runId: string): Promise<{ used: number; key: string } | undefined> {
@@ -135,8 +144,7 @@ export class PostgresRunKeyStore extends ExpiringTableStore implements RunKeySto
        RETURNING used, key`,
       [runId],
     );
-    const row = res.rows[0];
-    return row && { used: row.used, key: row.key };
+    return res.rows[0];
   }
 }
 
@@ -212,63 +220,14 @@ export class PostgresJtiStore extends ExpiringTableStore implements JtiStore {
   }
 }
 
+/** The WHERE clause mirrors `callCountsTowardLimit`. */
 const USAGE_SQL = `
-  SELECT
-    count(*) FILTER (
-      WHERE outcome IN ('success', 'error', 'timeout', 'pending')
-         OR (outcome = 'over_limit' AND bytes > 0)
-    )::int AS calls,
-    coalesce(sum(bytes) FILTER (
-      WHERE outcome IN ('success', 'error', 'timeout', 'pending')
-         OR (outcome = 'over_limit' AND bytes > 0)
-    ), 0)::int AS bytes
+  SELECT count(*)::int AS calls, coalesce(sum(bytes), 0)::int AS bytes
   FROM orchestrator_mcp_calls
-  WHERE run_id = $1 AND ($2::text IS NULL OR upstream = $2)
+  WHERE run_id = $1
+    AND ($2::text IS NULL OR upstream = $2)
+    AND (outcome IN ('success', 'error', 'timeout', 'pending') OR (outcome = 'over_limit' AND bytes > 0))
 `;
-
-function mcpRunFromRow(row: {
-  run_id: string;
-  initiator: string | null;
-  verified: boolean;
-  upstreams: unknown;
-  expires_at: Date;
-}): McpRunRecord {
-  return {
-    runId: row.run_id,
-    initiator: row.initiator,
-    verified: row.verified,
-    upstreams: normalizeUpstreams(row.upstreams),
-    expiresAt: row.expires_at.getTime(),
-  };
-}
-
-function mcpCallFromRow(row: {
-  id: string | number;
-  run_id: string;
-  initiator: string | null;
-  upstream: string | null;
-  tool: string;
-  params: unknown;
-  result_count: number;
-  bytes: number;
-  duration_ms: number;
-  outcome: McpCallLogRecord['outcome'];
-  created_at: Date;
-}): McpCallLogRecord {
-  return {
-    id: String(row.id),
-    runId: row.run_id,
-    initiator: row.initiator,
-    upstream: row.upstream,
-    tool: row.tool,
-    params: row.params,
-    resultCount: row.result_count,
-    bytes: row.bytes,
-    durationMs: row.duration_ms,
-    outcome: row.outcome,
-    createdAt: row.created_at.getTime(),
-  };
-}
 
 /** Legacy fallback store for rows written before `orchestrator_runs`. */
 export class PostgresMcpRunStore extends ExpiringTableStore implements McpRunStore {
@@ -284,65 +243,42 @@ export class PostgresMcpRunStore extends ExpiringTableStore implements McpRunSto
        ON CONFLICT (run_id) DO NOTHING`,
       [input.runId, input.initiator, input.verified, JSON.stringify([...input.upstreams]), expiresAt],
     );
-    const found = await this.findAny(input.runId);
+    const found = await this.select(input.runId, null);
     if (!found) throw new Error(`mcp run ${input.runId} was not stored`);
     return found;
   }
 
   async find(runId: string): Promise<McpRunRecord | undefined> {
-    const res = await this.pool.query(
-      `SELECT run_id, initiator, verified, upstreams, expires_at
-       FROM orchestrator_mcp_runs
-       WHERE run_id = $1 AND expires_at > $2`,
-      [runId, new Date(this.now())],
-    );
-    return res.rows[0] ? mcpRunFromRow(res.rows[0]) : undefined;
+    return this.select(runId, new Date(this.now()));
   }
 
-  private async findAny(runId: string): Promise<McpRunRecord | undefined> {
+  private async select(runId: string, aliveAt: Date | null): Promise<McpRunRecord | undefined> {
     const res = await this.pool.query(
-      `SELECT run_id, initiator, verified, upstreams, expires_at
+      `SELECT run_id AS "runId", initiator, verified, upstreams, expires_at AS "expiresAt"
        FROM orchestrator_mcp_runs
-       WHERE run_id = $1`,
-      [runId],
+       WHERE run_id = $1 AND ($2::timestamptz IS NULL OR expires_at > $2)`,
+      [runId, aliveAt],
     );
-    return res.rows[0] ? mcpRunFromRow(res.rows[0]) : undefined;
+    const row = res.rows[0];
+    return row && { ...withExpiresAt<McpRunRecord>(row), upstreams: normalizeUpstreams(row.upstreams) };
   }
 }
 
-function runFromRow(row: {
-  run_id: string;
-  trigger: string;
-  initiator: string | null;
-  verified: boolean;
-  upstreams: unknown;
-  max_tokens: number;
-  used_tokens: number;
-  accumulated_key: string | null;
-  waiting: boolean;
-  wait_reason: string | null;
-  expires_at: Date;
-  extra: unknown;
-}): RunRecord {
+function runFromRow(row: Row<RunRecord, 'expiresAt'>): RunRecord {
   return {
-    runId: row.run_id,
+    ...withExpiresAt<RunRecord>(row),
     trigger: normalizeRunTrigger(row.trigger),
-    initiator: row.initiator,
-    verified: row.verified,
     upstreams: normalizeUpstreams(row.upstreams),
-    maxTokens: row.max_tokens,
-    usedTokens: row.used_tokens,
-    accumulatedKey: row.accumulated_key,
-    waiting: row.waiting,
-    waitReason: row.wait_reason,
-    expiresAt: row.expires_at.getTime(),
     extra: asStringRecord(row.extra),
   };
 }
 
-const RUN_SELECT = `SELECT run_id, trigger, initiator, verified, upstreams, max_tokens, used_tokens,
-         accumulated_key, waiting, wait_reason, expires_at, extra
-       FROM orchestrator_runs`;
+const RUN_SELECT = `
+  SELECT run_id AS "runId", trigger, initiator, verified, upstreams, max_tokens AS "maxTokens",
+         used_tokens AS "usedTokens", accumulated_key AS "accumulatedKey", waiting,
+         wait_reason AS "waitReason", expires_at AS "expiresAt", extra
+  FROM orchestrator_runs
+  WHERE run_id = $1`;
 
 export class PostgresRunStore extends ExpiringTableStore implements RunStore {
   constructor(pool: Pool, now: () => number = Date.now) {
@@ -373,119 +309,68 @@ export class PostgresRunStore extends ExpiringTableStore implements RunStore {
   }
 
   async find(runId: string, options?: { includeExpired?: boolean }): Promise<RunRecord | undefined> {
-    const res = options?.includeExpired
-      ? await this.pool.query(`${RUN_SELECT} WHERE run_id = $1`, [runId])
-      : await this.pool.query(`${RUN_SELECT} WHERE run_id = $1 AND expires_at > $2`, [runId, new Date(this.now())]);
-    return res.rows[0] ? runFromRow(res.rows[0]) : undefined;
+    const aliveAt = options?.includeExpired ? null : new Date(this.now());
+    const res = await this.pool.query(`${RUN_SELECT} AND ($2::timestamptz IS NULL OR expires_at > $2)`, [
+      runId,
+      aliveAt,
+    ]);
+    return res.rows[0] && runFromRow(res.rows[0]);
   }
 
   async extendExpiry(runId: string, ttlMs: number): Promise<void> {
     const next = new Date(nextExtendedExpiry(0, ttlMs, this.now()));
-    await this.pool.query(
-      `UPDATE orchestrator_runs
-       SET expires_at = GREATEST(expires_at, $2)
-       WHERE run_id = $1`,
-      [runId, next],
-    );
-    // A long wait must not sweep grants and downloads before the run itself.
-    await this.pool.query(
-      `UPDATE orchestrator_repo_grants
-       SET expires_at = GREATEST(expires_at, $2)
-       WHERE run_id = $1`,
-      [runId, next],
-    );
-    await this.pool.query(
-      `UPDATE orchestrator_bundle_downloads
-       SET expires_at = GREATEST(expires_at, $2)
-       WHERE run_id = $1`,
-      [runId, next],
-    );
+    // Grants and downloads follow the run, so a long wait must not sweep them before the run itself.
+    for (const table of ['orchestrator_runs', 'orchestrator_repo_grants', 'orchestrator_bundle_downloads']) {
+      await this.pool.query(`UPDATE ${table} SET expires_at = GREATEST(expires_at, $2) WHERE run_id = $1`, [
+        runId,
+        next,
+      ]);
+    }
   }
 
   async accumulateUsage(runId: string, key: string, used: number): Promise<{ usedTokens: number } | undefined> {
-    const updated = await this.pool.query(
+    // Same rule as `addUsageOnce`: repeating the last counted key adds nothing.
+    const res = await this.pool.query(
       `UPDATE orchestrator_runs
-       SET used_tokens = used_tokens + $3,
+       SET used_tokens = used_tokens + CASE WHEN accumulated_key IS DISTINCT FROM $2 THEN $3::int ELSE 0 END,
            accumulated_key = $2
        WHERE run_id = $1
-         AND (accumulated_key IS NULL OR accumulated_key IS DISTINCT FROM $2)
-       RETURNING used_tokens`,
+       RETURNING used_tokens AS "usedTokens"`,
       [runId, key, used],
     );
-    if (updated.rows[0]) return { usedTokens: updated.rows[0].used_tokens };
-    const existing = await this.pool.query(`SELECT used_tokens FROM orchestrator_runs WHERE run_id = $1`, [runId]);
-    return existing.rows[0] && { usedTokens: existing.rows[0].used_tokens };
+    return res.rows[0];
   }
 
   async setWaiting(runId: string, waiting: RunWaitState | null): Promise<void> {
-    if (waiting === null) {
-      await this.pool.query(
-        `UPDATE orchestrator_runs SET waiting = FALSE, wait_reason = NULL WHERE run_id = $1`,
-        [runId],
-      );
-      return;
-    }
-    await this.pool.query(
-      `UPDATE orchestrator_runs SET waiting = $2, wait_reason = $3 WHERE run_id = $1`,
-      [runId, waiting.waiting, waiting.reason],
-    );
+    await this.pool.query(`UPDATE orchestrator_runs SET waiting = $2, wait_reason = $3 WHERE run_id = $1`, [
+      runId,
+      waiting?.waiting ?? false,
+      waiting?.reason ?? null,
+    ]);
   }
 
   async lockRun<T>(
     runId: string,
     fn: (record: RunRecord | undefined) => Promise<{ result: T; update?: RunLockUpdate }>,
   ): Promise<T> {
-    const client = await this.pool.connect();
-    try {
-      await client.query('BEGIN');
-      const res = await client.query(`${RUN_SELECT} WHERE run_id = $1 FOR UPDATE`, [runId]);
-      const record = res.rows[0] ? runFromRow(res.rows[0]) : undefined;
-      const out = await fn(record);
-      if (record && out.update) {
-        const extra = out.update.extra ?? record.extra;
-        const trigger = out.update.trigger ?? record.trigger;
+    return inTransaction(this.pool, async client => {
+      const res = await client.query(`${RUN_SELECT} FOR UPDATE`, [runId]);
+      const record: RunRecord | undefined = res.rows[0] && runFromRow(res.rows[0]);
+      const { result, update } = await fn(record);
+      if (record && update) {
         await client.query(`UPDATE orchestrator_runs SET extra = $2::jsonb, trigger = $3 WHERE run_id = $1`, [
           runId,
-          JSON.stringify(extra),
-          trigger,
+          JSON.stringify(update.extra ?? record.extra),
+          update.trigger ?? record.trigger,
         ]);
       }
-      await client.query('COMMIT');
-      return out.result;
-    } catch (error) {
-      await client.query('ROLLBACK');
-      throw error;
-    } finally {
-      client.release();
-    }
+      return result;
+    });
   }
 }
 
-function grantFromRow(row: {
-  id: string | number;
-  run_id: string;
-  repo: string;
-  branch: string;
-  requester: string;
-  initiator: string | null;
-  approver: string;
-  decision: string;
-  reason: string | null;
-  created_at: Date;
-}): RepoGrantRecord {
-  return {
-    id: String(row.id),
-    runId: row.run_id,
-    repo: row.repo,
-    branch: row.branch,
-    requester: row.requester as RepoGrantRequester,
-    initiator: row.initiator,
-    approver: row.approver,
-    decision: row.decision === 'rejected' ? 'rejected' : 'granted',
-    reason: row.reason,
-    createdAt: row.created_at.getTime(),
-  };
-}
+const GRANT_COLUMNS = `id::text, run_id AS "runId", repo, branch, requester, initiator, approver, decision, reason,
+  created_at AS "createdAt"`;
 
 export class PostgresRepoGrantStore extends ExpiringTableStore implements RepoGrantStore {
   constructor(pool: Pool, now: () => number = Date.now) {
@@ -497,7 +382,7 @@ export class PostgresRepoGrantStore extends ExpiringTableStore implements RepoGr
       `INSERT INTO orchestrator_repo_grants
          (run_id, repo, branch, requester, initiator, approver, decision, reason, created_at, expires_at)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-       RETURNING id, run_id, repo, branch, requester, initiator, approver, decision, reason, created_at`,
+       RETURNING ${GRANT_COLUMNS}`,
       [
         input.runId,
         input.repo,
@@ -511,61 +396,50 @@ export class PostgresRepoGrantStore extends ExpiringTableStore implements RepoGr
         new Date(input.expiresAt),
       ],
     );
-    return grantFromRow(res.rows[0]);
+    return withCreatedAt<RepoGrantRecord>(res.rows[0]);
   }
 
   async listRepoGrantsByRun(runId: string): Promise<RepoGrantRecord[]> {
     const res = await this.pool.query(
-      `SELECT id, run_id, repo, branch, requester, initiator, approver, decision, reason, created_at
-       FROM orchestrator_repo_grants
-       WHERE run_id = $1
-       ORDER BY id`,
+      `SELECT ${GRANT_COLUMNS} FROM orchestrator_repo_grants WHERE run_id = $1 ORDER BY orchestrator_repo_grants.id`,
       [runId],
     );
-    return res.rows.map(row => grantFromRow(row));
+    return res.rows.map(row => withCreatedAt<RepoGrantRecord>(row));
   }
 }
+
+const DOWNLOAD_COLUMNS = `id::text, run_id AS "runId", repo, branch, created_at AS "createdAt"`;
 
 export class PostgresBundleDownloadStore extends ExpiringTableStore implements BundleDownloadStore {
   constructor(pool: Pool, now: () => number = Date.now) {
     super(pool, 'orchestrator_bundle_downloads', now);
   }
 
-  async record(input: { runId: string; repo: string; branch: string; expiresAt: number }): Promise<BundleDownloadRecord> {
+  async record(input: BundleDownloadDraft): Promise<BundleDownloadRecord> {
     const res = await this.pool.query(
       `INSERT INTO orchestrator_bundle_downloads
          (run_id, repo, branch, created_at, expires_at)
        VALUES ($1, $2, $3, $4, $5)
-       RETURNING id, run_id, repo, branch, created_at`,
+       RETURNING ${DOWNLOAD_COLUMNS}`,
       [input.runId, input.repo, input.branch, new Date(this.now()), new Date(input.expiresAt)],
     );
-    const row = res.rows[0];
-    return {
-      id: String(row.id),
-      runId: row.run_id,
-      repo: row.repo,
-      branch: row.branch,
-      createdAt: row.created_at.getTime(),
-    };
+    return withCreatedAt<BundleDownloadRecord>(res.rows[0]);
   }
 
   async listBundleDownloadsByRun(runId: string): Promise<BundleDownloadRecord[]> {
     const res = await this.pool.query(
-      `SELECT id, run_id, repo, branch, created_at
+      `SELECT ${DOWNLOAD_COLUMNS}
        FROM orchestrator_bundle_downloads
        WHERE run_id = $1
-       ORDER BY id`,
+       ORDER BY orchestrator_bundle_downloads.id`,
       [runId],
     );
-    return res.rows.map(row => ({
-      id: String(row.id),
-      runId: row.run_id,
-      repo: row.repo,
-      branch: row.branch,
-      createdAt: row.created_at.getTime(),
-    }));
+    return res.rows.map(row => withCreatedAt<BundleDownloadRecord>(row));
   }
 }
+
+const CALL_COLUMNS = `id::text, run_id AS "runId", initiator, upstream, tool, params, result_count AS "resultCount",
+  bytes, duration_ms AS "durationMs", outcome, created_at AS "createdAt"`;
 
 export class PostgresMcpCallLogStore implements McpCallLogStore {
   constructor(
@@ -574,11 +448,79 @@ export class PostgresMcpCallLogStore implements McpCallLogStore {
   ) {}
 
   async append(entry: McpCallDraft): Promise<McpCallLogRecord> {
+    return this.insert(this.pool, entry);
+  }
+
+  /**
+   * One transaction per run. `hashtextextended` gives a bigint lock key.
+   * The pending row is committed before the upstream call so another replica
+   * blocks on the lock, then sees the reservation. Hash collisions only
+   * serialize unrelated runs.
+   */
+  async reserveOrReject(request: McpReserveRequest): Promise<McpReserveResult> {
+    const { runId, initiator, upstream, tool, params } = request;
+    return inTransaction(this.pool, async client => {
+      await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [runId]);
+      const runUsage = await this.usageOn(client, runId);
+      const upstreamUsage = upstream === null ? runUsage : await this.usageOn(client, runId, upstream);
+      const rejection = limitRejection(runUsage, upstreamUsage, request);
+      const row = await this.insert(client, {
+        runId,
+        initiator,
+        upstream,
+        tool,
+        params,
+        resultCount: 0,
+        bytes: 0,
+        durationMs: 0,
+        outcome: rejection ? 'over_limit' : 'pending',
+      });
+      return rejection ? { ok: false, ...rejection } : { ok: true, id: row.id };
+    });
+  }
+
+  async finalize(id: string, { outcome, bytes, durationMs, resultCount }: McpCallResult): Promise<void> {
     const res = await this.pool.query(
+      `UPDATE orchestrator_mcp_calls
+       SET outcome = $2, bytes = $3, duration_ms = $4, result_count = $5
+       WHERE id = $1`,
+      [id, outcome, bytes, durationMs, resultCount],
+    );
+    if ((res.rowCount ?? 0) === 0) throw new Error(`mcp call ${id} not found`);
+  }
+
+  async usage(runId: string): Promise<McpCallUsage> {
+    return this.usageOn(this.pool, runId);
+  }
+
+  async listByRun(runId: string): Promise<McpCallLogRecord[]> {
+    const res = await this.pool.query(
+      `SELECT ${CALL_COLUMNS} FROM orchestrator_mcp_calls WHERE run_id = $1 ORDER BY orchestrator_mcp_calls.id`,
+      [runId],
+    );
+    return res.rows.map(row => withCreatedAt<McpCallLogRecord>(row));
+  }
+
+  async sweepExpired(nowMs = this.now()): Promise<number> {
+    const cutoff = new Date(nowMs - MCP_CALL_RETENTION_MS);
+    const res = await this.pool.query(`DELETE FROM orchestrator_mcp_calls WHERE created_at <= $1`, [cutoff]);
+    return res.rowCount ?? 0;
+  }
+
+  private async usageOn(queryable: Pool | PoolClient, runId: string, upstream?: string): Promise<McpCallUsage> {
+    const res = await queryable.query(USAGE_SQL, [runId, upstream ?? null]);
+    return res.rows[0];
+  }
+
+  private async insert(
+    queryable: Pool | PoolClient,
+    entry: Omit<McpCallLogRecord, 'id' | 'createdAt'>,
+  ): Promise<McpCallLogRecord> {
+    const res = await queryable.query(
       `INSERT INTO orchestrator_mcp_calls
          (run_id, initiator, upstream, tool, params, result_count, bytes, duration_ms, outcome, created_at)
        VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10)
-       RETURNING id, run_id, initiator, upstream, tool, params, result_count, bytes, duration_ms, outcome, created_at`,
+       RETURNING ${CALL_COLUMNS}`,
       [
         entry.runId,
         entry.initiator,
@@ -592,96 +534,7 @@ export class PostgresMcpCallLogStore implements McpCallLogStore {
         new Date(this.now()),
       ],
     );
-    return mcpCallFromRow(res.rows[0]);
-  }
-
-  /**
-   * One transaction per run. `hashtextextended` gives a bigint lock key.
-   * The pending row is committed before the upstream call so another replica
-   * blocks on the lock, then sees the reservation. Hash collisions only
-   * serialize unrelated runs.
-   */
-  async reserveOrReject(args: {
-    runId: string;
-    initiator: string | null;
-    upstream: string | null;
-    tool: string;
-    params: unknown;
-    maxCalls: number;
-    maxBytes: number;
-    runMaxCalls?: number;
-    runMaxBytes?: number;
-  }): Promise<McpReserveResult> {
-    const client = await this.pool.connect();
-    try {
-      await client.query('BEGIN');
-      await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [args.runId]);
-      const runUsage = await this.usageOn(client, args.runId);
-      const upstreamUsage = args.upstream === null ? runUsage : await this.usageOn(client, args.runId, args.upstream);
-      const rejection = limitRejection(runUsage, upstreamUsage, args);
-      const res = await client.query(
-        `INSERT INTO orchestrator_mcp_calls
-           (run_id, initiator, upstream, tool, params, result_count, bytes, duration_ms, outcome, created_at)
-         VALUES ($1, $2, $3, $4, $5::jsonb, 0, 0, 0, $6, $7)
-         RETURNING id`,
-        [
-          args.runId,
-          args.initiator,
-          args.upstream,
-          args.tool,
-          JSON.stringify(args.params ?? null),
-          rejection ? 'over_limit' : 'pending',
-          new Date(this.now()),
-        ],
-      );
-      await client.query('COMMIT');
-      if (rejection) return { ok: false, ...rejection };
-      return { ok: true, id: String(res.rows[0].id) };
-    } catch (error) {
-      await client.query('ROLLBACK').catch(() => undefined);
-      throw error;
-    } finally {
-      client.release();
-    }
-  }
-
-  async finalize(
-    id: string,
-    patch: { outcome: McpCallDraft['outcome']; bytes: number; durationMs: number; resultCount: number },
-  ): Promise<void> {
-    const res = await this.pool.query(
-      `UPDATE orchestrator_mcp_calls
-       SET outcome = $2, bytes = $3, duration_ms = $4, result_count = $5
-       WHERE id = $1`,
-      [id, patch.outcome, patch.bytes, patch.durationMs, patch.resultCount],
-    );
-    if ((res.rowCount ?? 0) === 0) throw new Error(`mcp call ${id} not found`);
-  }
-
-  async usage(runId: string): Promise<McpCallUsage> {
-    return this.usageOn(this.pool, runId);
-  }
-
-  async listByRun(runId: string): Promise<McpCallLogRecord[]> {
-    const res = await this.pool.query(
-      `SELECT id, run_id, initiator, upstream, tool, params, result_count, bytes, duration_ms, outcome, created_at
-       FROM orchestrator_mcp_calls
-       WHERE run_id = $1
-       ORDER BY id`,
-      [runId],
-    );
-    return res.rows.map(row => mcpCallFromRow(row));
-  }
-
-  async sweepExpired(nowMs = this.now()): Promise<number> {
-    const cutoff = new Date(nowMs - MCP_CALL_RETENTION_MS);
-    const res = await this.pool.query(`DELETE FROM orchestrator_mcp_calls WHERE created_at <= $1`, [cutoff]);
-    return res.rowCount ?? 0;
-  }
-
-  private async usageOn(queryable: Pool | PoolClient, runId: string, upstream?: string): Promise<McpCallUsage> {
-    const res = await queryable.query(USAGE_SQL, [runId, upstream ?? null]);
-    return { calls: Number(res.rows[0]?.calls ?? 0), bytes: Number(res.rows[0]?.bytes ?? 0) };
+    return withCreatedAt<McpCallLogRecord>(res.rows[0]);
   }
 }
 
@@ -697,44 +550,19 @@ export async function createPostgresOrchestratorStores(
   pool.on('error', err => console.error('orchestrator store pool error', err));
   await initSchema(pool);
 
-  const runKeys = new PostgresRunKeyStore(pool, now);
-  const patches = new PostgresPatchStore(pool, {
-    patchTtlMs: options.patchTtlMs,
-    now,
-  });
-  const jtis = new PostgresJtiStore(pool, now);
-  const mcpRuns = new PostgresMcpRunStore(pool, now);
-  const mcpCalls = new PostgresMcpCallLogStore(pool, now);
-  const runs = new PostgresRunStore(pool, now);
-  const repoGrants = new PostgresRepoGrantStore(pool, now);
-  const bundleDownloads = new PostgresBundleDownloadStore(pool, now);
-  const workspaces = new PostgresWorkspaceStore(pool, now);
-
-  const sweepExpired = async (nowMs = now()) => {
-    const wsSweep = await workspaces.sweepWorkspaces(DEFAULT_TOMBSTONE_TTL_MS, nowMs);
-    await Promise.all(wsSweep.expiredSnapshotIds.map(id => patches.remove(id).catch(() => {})));
-    const [rk, p, j, mcp, calls, runRows, grants, downloads] = await Promise.all([
-      runKeys.sweepExpired(nowMs),
-      patches.sweepExpired(nowMs),
-      jtis.sweepExpired(nowMs),
-      mcpRuns.sweepExpired(nowMs),
-      mcpCalls.sweepExpired(nowMs),
-      runs.sweepExpired(nowMs),
-      repoGrants.sweepExpired(nowMs),
-      bundleDownloads.sweepExpired(nowMs),
-    ]);
-    return {
-      runKeys: rk,
-      patches: p,
-      jtis: j,
-      mcpRuns: mcp,
-      mcpCalls: calls,
-      runs: runRows,
-      repoGrants: grants,
-      bundleDownloads: downloads,
-      workspaces: wsSweep.expired + wsSweep.purgedTombstones,
-    };
+  const patches = new PostgresPatchStore(pool, { patchTtlMs: options.patchTtlMs, now });
+  const stores = {
+    runKeys: new PostgresRunKeyStore(pool, now),
+    patches,
+    jtis: new PostgresJtiStore(pool, now),
+    mcpRuns: new PostgresMcpRunStore(pool, now),
+    mcpCalls: new PostgresMcpCallLogStore(pool, now),
+    runs: new PostgresRunStore(pool, now),
+    repoGrants: new PostgresRepoGrantStore(pool, now),
+    bundleDownloads: new PostgresBundleDownloadStore(pool, now),
+    workspaces: new PostgresWorkspaceStore(pool, now),
   };
+  const sweepExpired = (nowMs = now()) => sweepStores(stores, ms => patches.sweepExpired(ms), nowMs);
 
   const intervalMs = options.sweepIntervalMs ?? DEFAULT_SWEEP_INTERVAL_MS;
   const timer =
@@ -747,15 +575,7 @@ export async function createPostgresOrchestratorStores(
 
   return {
     kind: 'postgres',
-    runKeys,
-    patches,
-    jtis,
-    mcpRuns,
-    mcpCalls,
-    runs,
-    repoGrants,
-    bundleDownloads,
-    workspaces,
+    ...stores,
     sweepExpired,
     async close() {
       if (timer) clearInterval(timer);

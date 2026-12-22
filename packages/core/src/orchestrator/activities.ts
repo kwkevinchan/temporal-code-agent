@@ -1,13 +1,18 @@
 // TODO(refactor): migrate remaining activities in Commits 3-8
 import { ApplicationFailure } from '@temporalio/activity';
-import type { PatchRef, RunKey } from '../domain/shared/constants';
+import type { RunKey } from '../domain/shared/constants';
+import type {
+  McpRuntime,
+  OrchestratorActivities,
+  RepoAuditStores,
+} from '../usecases/ports/orchestratorActivities';
 import { createDefaultGrantVerifier } from '../adapters/grant/grantEnv';
 import { createVerifyGrantActivity } from '../adapters/temporal-activities/grantAndKey';
 import type { GrantVerifier } from '../usecases/ports/grantVerifier';
 import { discoverLiveSandboxes, type SandboxDiscoveryOptions } from './discovery';
-import { resolveRunUpstreams, servableUpstreams, type McpGatewayConfig } from './mcp/config';
+import { resolveRunUpstreams, servableUpstreams } from './mcp/config';
 import { resolveTrigger } from './mcp/runContext';
-import { decryptTicket, TicketError, type TicketHeader, type TicketPayload, type TicketTrigger } from './mcp/ticket';
+import { decryptTicket, TicketError, type TicketHeader, type TicketPayload } from './mcp/ticket';
 import { isReauthMark, type TokenExchangeService } from './mcp/tokenExchange';
 import {
   applyRepoAccessDecision,
@@ -16,13 +21,10 @@ import {
   pendingWriteViews,
   readRepoAccessRecords,
   readWriteApprovals,
-  type RepoAccessView,
-  type WriteApprovalDecision,
-  type WriteApprovalView,
 } from './mcp/writeApproval';
 import type { LlmProxy } from './proxy';
 import { branchLinksFor, countAgentRevisions as countAgentCommits, pushPatch } from './git';
-import { proposeRepoMemory, type ProposeRepoMemoryArgs, type ProposeRepoMemoryResult } from './repoMemory';
+import { proposeRepoMemory } from './repoMemory';
 import {
   ensureRunRepoList,
   isReadable,
@@ -34,124 +36,15 @@ import {
 } from './repoAccess';
 import { PatchStore } from '../adapters/store-memory/filePatchStore';
 import { MemoryWorkspaceStore } from '../adapters/store-memory/memoryStores';
-import type { BundleDownloadStore, PatchStoreBackend, RepoGrantStore, RunStore } from '../domain/ledger/ports';
-import {
-  isWorkspaceError,
-  WorkspaceService,
-  type ClaimWorkspaceArgs,
-  type CommitWorkspaceSnapshotArgs,
-  type CreateWorkspaceArgs,
-  type DestroyWorkspaceArgs,
-  type HeartbeatWorkspaceArgs,
-  type ReleaseWorkspaceArgs,
-  type VerifyWorkspaceLeaseArgs,
-  type WorkspaceLease,
-  type WorkspaceRecord,
-} from './workspace';
+import type { PatchStoreBackend, RunStore } from '../domain/ledger/ports';
+import { isWorkspaceError, WorkspaceService, type WorkspaceRecord } from './workspace';
 import {
   createDelegationActivities,
   INTERNAL_CHILD_GRANT_PREFIX,
   type DelegationActivitiesDeps,
 } from './delegationActivities';
-import type { DelegationTarget } from '../delegationTypes';
 
-export type IssueRunKeyArgs = {
-  runId: string;
-  ttlSeconds: number;
-  maxTokens: number;
-  /**
-   * Present when the workflow was started on a worker that knows about MCP.
-   * Omitted for runs already in flight. Never carries an upstream token.
-   */
-  mcp?: { verified: boolean; requestedBy?: string | null };
-  /**
-   * Target repository, passed only when the `repo-access` patch is present.
-   * The first key of the run records it on `extra.repos` when it is readable.
-   * A reissue passes the same values and does not reset the list.
-   */
-  repo?: string;
-  branch?: string;
-  /** Optional per-run MCP tool call ceiling enforced in real time by the MCP gateway. */
-  maxToolCalls?: number;
-  /** Parent delegation workflow id recorded on the run row so sandbox agents can invoke addStep. */
-  delegationWorkflowId?: string;
-  /** Confirmed plan workflow targets keyed by entityRef for orchestrator-side agent addStep target resolution. */
-  delegationAllowedTargets?: Record<string, DelegationTarget>;
-};
-
-export type McpRuntime = {
-  config: McpGatewayConfig;
-  /** Absolute URL sandboxes use for `/mcp`. */
-  publicUrl: string;
-};
-
-/** Ciphertext only. Plaintext tokens must not appear in activity arguments or results. */
-export type AcceptTicketArgs = {
-  runId: string;
-  workflowId: string;
-  verified: boolean;
-  requestedBy: string | null;
-  ticket?: string;
-  maxTokens: number;
-  ttlSeconds: number;
-};
-
-export type AcceptTicketResult = {
-  accepted: boolean;
-  trigger?: TicketTrigger;
-  refreshIntervalMs?: number;
-};
-
-export type ReauthStatus = {
-  trigger: 'user' | 'model' | 'automatic';
-  pending?: { upstream: string; at: string };
-};
-
-export type AcceptReauthArgs = {
-  runId: string;
-  workflowId: string;
-  requestedBy: string | null;
-  /** Ciphertext from the `reauth` signal. */
-  ticket: string;
-};
-
-export type PendingWriteApprovals = {
-  pending: WriteApprovalView[];
-  /** Omitted when this round has no pending repository requests. */
-  repoAccess?: RepoAccessView[];
-  /**
-   * Repositories the tool added from the allowlist during the round. Omitted
-   * when there are none. Present only when asked for.
-   */
-  reposAdded?: Array<{ repo: string; branch: string }>;
-};
-
-export type DecideWriteApprovalsArgs = {
-  runId: string;
-  /** Pending write ids from this wait. A retry that finds them already decided updates nothing. */
-  ids: string[];
-  /** Pending repository-access ids decided by the same reply. Omitted on a write-only wait. */
-  repoAccessIds?: string[];
-  decision: WriteApprovalDecision;
-  reason?: string;
-  /** Self-reported. Omitted when the signal did not include it, including a timeout. */
-  answeredBy?: string;
-};
-
-export type RepoAuditStores = {
-  grants: RepoGrantStore;
-  downloads: BundleDownloadStore;
-};
-
-export type RevokeRunKeyArgs = {
-  runId: string;
-  /** Extend the run row so it outlives this wait (never shortens). */
-  extendTtlSeconds?: number;
-  /** Waiting metadata; null clears it. Never includes answer text. */
-  waiting?: { waiting: boolean; reason: string | null } | null;
-};
-
-export type OrchestratorActivities = ReturnType<typeof orchestratorActivities>;
+export type * from '../usecases/ports/orchestratorActivities';
 
 /** What the sandbox may use for one run: a key for the proxy, never the LLM key. */
 export function orchestratorActivities(
@@ -167,7 +60,7 @@ export function orchestratorActivities(
   audit?: RepoAuditStores,
   workspaceService?: WorkspaceService,
   delegationDeps?: DelegationActivitiesDeps,
-) {
+): OrchestratorActivities {
   const workspaces =
     workspaceService ??
     new WorkspaceService({
@@ -204,7 +97,7 @@ export function orchestratorActivities(
       internalChildGrantPrefix: INTERNAL_CHILD_GRANT_PREFIX,
       verifyInternalChildGrant: _verifyInternalChildGrant,
     }),
-    async issueRunKey(args: IssueRunKeyArgs): Promise<RunKey> {
+    async issueRunKey(args) {
       if (!proxy) throw ApplicationFailure.nonRetryable('No LLM key is configured on the orchestrator', 'NoLlmKey');
       let maxTokens = args.maxTokens;
       if (runStore) {
@@ -268,16 +161,11 @@ export function orchestratorActivities(
       return issued;
     },
     /** Lists live sandbox task queues (`agent-sandbox-<N>`) so workflow replay stays deterministic. */
-    async discoverSandboxes(): Promise<string[]> {
+    async discoverSandboxes() {
       return discoverLiveSandboxes(discoveryOptions);
     },
     /** A repo the orchestrator can read with its own credential is handed to the sandbox as a bundle URL. */
-    async sourceFor(args: {
-      runId?: string;
-      repo: string;
-      branch: string;
-      baseCommit?: string;
-    }): Promise<{ bundleUrl?: string }> {
+    async sourceFor(args) {
       if (!isReadable(args.repo)) return {};
       let query = '';
       if (args.baseCommit) {
@@ -291,14 +179,7 @@ export function orchestratorActivities(
       };
     },
     /** Fetches the patch from the orchestrator store, verifies its SHA-256, applies it, and pushes a new branch. */
-    async pushAndOpenPR(args: {
-      repo: string;
-      baseBranch: string;
-      branch: string;
-      patchRef: PatchRef;
-      title: string;
-      revise?: boolean;
-    }) {
+    async pushAndOpenPR(args) {
       let patch: Buffer;
       try {
         patch = await patchStore.readVerified(args.patchRef);
@@ -333,26 +214,18 @@ export function orchestratorActivities(
      * Links to an existing branch and its open PR/MR, for display while waiting.
      * Read-only and best effort: a failed lookup returns whatever links are known.
      */
-    async branchLinks(args: {
-      repo: string;
-      baseBranch: string;
-      branch: string;
-    }): Promise<{ branchUrl?: string; changeUrl?: string }> {
+    async branchLinks(args) {
       return branchLinksFor(args);
     },
     /** Counts code-agent commits on `targetBranch` that are not on `baseBranch`. */
-    async countAgentRevisions(args: {
-      repo: string;
-      baseBranch: string;
-      targetBranch: string;
-    }): Promise<number> {
+    async countAgentRevisions(args) {
       return countAgentCommits(args);
     },
     /**
      * Distil a successful coder push into `.ai-chat/memory/*.md` on the same
      * branch. Never fails the run: every error is returned as a status.
      */
-    async proposeRepoMemory(args: ProposeRepoMemoryArgs): Promise<ProposeRepoMemoryResult> {
+    async proposeRepoMemory(args) {
       const result = await proposeRepoMemory(args, proxy ? { llmAuth: proxy.upstreamAuthProvider } : {});
       if (result.status === 'error') {
         console.warn(`[repo-memory] proposeRepoMemory failed: ${result.reason ?? 'unknown error'}`);
@@ -364,7 +237,7 @@ export function orchestratorActivities(
      * the header trigger on the run row. The switch off skips decryption.
      * The result never includes a token.
      */
-    async acceptTicket(args: AcceptTicketArgs): Promise<AcceptTicketResult> {
+    async acceptTicket(args) {
       const ticket = typeof args.ticket === 'string' && args.ticket.trim() ? args.ticket.trim() : undefined;
       if (!exchange) {
         if (ticket) console.warn('token exchange is disabled; ignoring the user ticket');
@@ -422,13 +295,13 @@ export function orchestratorActivities(
       return { accepted: true, trigger: opened.header.trigger, refreshIntervalMs };
     },
     /** Refresh the stored user token while a run is waiting. No token in the result. */
-    async refreshUserTicket(args: { runId: string }): Promise<{ ok: boolean }> {
+    async refreshUserTicket(args) {
       if (!exchange) return { ok: true };
       const refreshed = await exchange.userAccessToken(args.runId, undefined, { force: true });
       return { ok: refreshed.ok };
     },
     /** Whether the run is waiting for the initiator to sign in again. No token in the result. */
-    async reauthStatus(args: { runId: string }): Promise<ReauthStatus> {
+    async reauthStatus(args) {
       const record = await runStore?.find(args.runId, { includeExpired: true });
       if (!record) return { trigger: 'automatic' };
       const pending = isReauthMark(record.extra.reauthRequired)
@@ -440,7 +313,7 @@ export function orchestratorActivities(
      * Replace the stored ciphertext when a re-login ticket matches this run.
      * An invalid ticket is ignored. The result is only `{ accepted }`.
      */
-    async acceptReauthTicket(args: AcceptReauthArgs): Promise<{ accepted: boolean }> {
+    async acceptReauthTicket(args) {
       if (!exchange || !runStore) {
         console.warn('ignoring reauth ticket: token exchange is disabled');
         return { accepted: false };
@@ -489,11 +362,7 @@ export function orchestratorActivities(
      * Pending write-tool requests recorded by the gateway. Empty when the run
      * has none. Arguments are already redacted. No token is returned.
      */
-    async pendingWriteApprovals(args: {
-      runId: string;
-      /** Also report repositories added from the allowlist during the round. */
-      includeAddedRepos?: boolean;
-    }): Promise<PendingWriteApprovals> {
+    async pendingWriteApprovals(args) {
       const record = await runStore?.find(args.runId, { includeExpired: true });
       if (!record) return { pending: [] };
       const pending = pendingWriteViews(record.extra);
@@ -506,7 +375,7 @@ export function orchestratorActivities(
       };
     },
     /** Forget the allowlisted repositories reported for the round that just ended. */
-    async clearAddedRepos(args: { runId: string }): Promise<void> {
+    async clearAddedRepos(args) {
       if (!runStore) return;
       await runStore.lockRun(args.runId, async record => {
         if (!record || record.extra.reposAdded === undefined) return { result: undefined };
@@ -519,7 +388,7 @@ export function orchestratorActivities(
      * Approve or reject the pending requests from this wait. Already-decided
      * ids are left alone so an activity retry does not change them again.
      */
-    async decideWriteApprovals(args: DecideWriteApprovalsArgs): Promise<{ updated: number }> {
+    async decideWriteApprovals(args) {
       if (!runStore) return { updated: 0 };
       if (args.decision !== 'approve' && args.decision !== 'reject') return { updated: 0 };
       return runStore.lockRun(args.runId, async record => {
@@ -572,7 +441,7 @@ export function orchestratorActivities(
       });
     },
     /** Drop the re-login mark and the stored ticket so the run continues without user authorization. */
-    async clearReauth(args: { runId: string }): Promise<void> {
+    async clearReauth(args) {
       if (!runStore) return;
       await runStore.lockRun(args.runId, async record => {
         if (!record) return { result: undefined };
@@ -582,7 +451,7 @@ export function orchestratorActivities(
         return { result: undefined, update: { extra } };
       });
     },
-    async revokeRunKey(args: RevokeRunKeyArgs): Promise<{ usedTokens: number; toolCalls?: number }> {
+    async revokeRunKey(args) {
       const revoked = await proxy?.revoke(args.runId);
       const toolCalls = delegationDeps?.mcpCalls
         ? (await delegationDeps.mcpCalls.usage(args.runId)).calls
@@ -612,16 +481,7 @@ export function orchestratorActivities(
       return { usedTokens, ...toolMeta };
     },
     /** Creates a new first-class workspace (optionally with an initial lease). */
-    async createWorkspace(args: CreateWorkspaceArgs): Promise<{
-      workspace: WorkspaceRecord;
-      lease?: WorkspaceLease;
-      snapshotUploadUrl: string;
-      heartbeatUrl: string;
-      leaseHeartbeatMs: number;
-      leaseTtlMs: number;
-      maxSnapshotBytes: number;
-      snapshotUrl?: string;
-    }> {
+    async createWorkspace(args) {
       try {
         const created = await workspaces.create(args);
         return { ...created, ...snapshotUrls(created.workspace) };
@@ -630,16 +490,7 @@ export function orchestratorActivities(
       }
     },
     /** Claims a lease on an existing workspace and re-checks repository permissions. */
-    async claimWorkspaceLease(args: ClaimWorkspaceArgs): Promise<{
-      workspace: WorkspaceRecord;
-      lease: WorkspaceLease;
-      snapshotUploadUrl: string;
-      heartbeatUrl: string;
-      leaseHeartbeatMs: number;
-      leaseTtlMs: number;
-      maxSnapshotBytes: number;
-      snapshotUrl?: string;
-    }> {
+    async claimWorkspaceLease(args) {
       try {
         const claimed = await workspaces.claimLease(args);
         return { ...claimed, ...snapshotUrls(claimed.workspace) };
@@ -648,16 +499,7 @@ export function orchestratorActivities(
       }
     },
     /** Verifies a parent-delegated lease handed down to a child workflow without claiming a new lease. */
-    async verifyWorkspaceLease(args: VerifyWorkspaceLeaseArgs): Promise<{
-      workspace: WorkspaceRecord;
-      lease: WorkspaceLease;
-      snapshotUploadUrl: string;
-      heartbeatUrl: string;
-      leaseHeartbeatMs: number;
-      leaseTtlMs: number;
-      maxSnapshotBytes: number;
-      snapshotUrl?: string;
-    }> {
+    async verifyWorkspaceLease(args) {
       try {
         const verified = await workspaces.verifyLease(args);
         return { ...verified, ...snapshotUrls(verified.workspace) };
@@ -666,7 +508,7 @@ export function orchestratorActivities(
       }
     },
     /** Renews an active workspace lease via activity heartbeat. */
-    async heartbeatWorkspaceLease(args: HeartbeatWorkspaceArgs): Promise<WorkspaceLease> {
+    async heartbeatWorkspaceLease(args) {
       try {
         return await workspaces.heartbeatLease(args);
       } catch (error) {
@@ -674,7 +516,7 @@ export function orchestratorActivities(
       }
     },
     /** Advances the workspace's latestSnapshot pointer after a snapshot blob has been stored. */
-    async commitWorkspaceSnapshot(args: CommitWorkspaceSnapshotArgs): Promise<WorkspaceRecord> {
+    async commitWorkspaceSnapshot(args) {
       try {
         return await workspaces.commitSnapshot(args);
       } catch (error) {
@@ -682,7 +524,7 @@ export function orchestratorActivities(
       }
     },
     /** Releases a held workspace lease. */
-    async releaseWorkspaceLease(args: ReleaseWorkspaceArgs): Promise<WorkspaceRecord> {
+    async releaseWorkspaceLease(args) {
       try {
         return await workspaces.releaseLease(args);
       } catch (error) {
@@ -690,7 +532,7 @@ export function orchestratorActivities(
       }
     },
     /** Marks a workspace destroyed with tombstone retention and removes its snapshot blob. */
-    async destroyWorkspace(args: DestroyWorkspaceArgs): Promise<WorkspaceRecord> {
+    async destroyWorkspace(args) {
       try {
         return await workspaces.destroy(args);
       } catch (error) {
@@ -698,7 +540,7 @@ export function orchestratorActivities(
       }
     },
     /** Inspects one workspace owned by the caller (including expired/destroyed tombstones). */
-    async inspectWorkspace(args: { workspaceId: string; owner: string }): Promise<WorkspaceRecord> {
+    async inspectWorkspace(args) {
       try {
         return await workspaces.inspect(args.workspaceId, args.owner);
       } catch (error) {
@@ -706,7 +548,7 @@ export function orchestratorActivities(
       }
     },
     /** Lists workspaces owned by the caller without waking any sandbox. */
-    async listWorkspaces(args: { owner: string; includeTombstones?: boolean }): Promise<WorkspaceRecord[]> {
+    async listWorkspaces(args) {
       try {
         return await workspaces.list(args.owner, { includeTombstones: args.includeTombstones });
       } catch (error) {

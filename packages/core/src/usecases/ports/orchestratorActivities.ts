@@ -134,6 +134,18 @@ export type RevokeRunKeyArgs = {
   waiting?: { waiting: boolean; reason: string | null } | null;
 };
 
+/** A workspace with its lease and what a sandbox needs to renew it and upload snapshots. */
+export type LeasedWorkspace = {
+  workspace: WorkspaceRecord;
+  lease: WorkspaceLease;
+  snapshotUploadUrl: string;
+  heartbeatUrl: string;
+  leaseHeartbeatMs: number;
+  leaseTtlMs: number;
+  maxSnapshotBytes: number;
+  snapshotUrl?: string;
+};
+
 export interface OrchestratorActivities {
   // Delegation activities
   acceptDelegationAuth(args: AcceptDelegationAuthArgs): Promise<{ accepted: boolean }>;
@@ -144,9 +156,10 @@ export interface OrchestratorActivities {
   deliverDelegationResult(args: DeliverDelegationResultArgs): Promise<DeliverDelegationResultOutput>;
   requestQuotaSlot(args: {
     quotaWorkflowId: string;
+    owner: string;
+    maxConcurrent?: number;
     delegationWorkflowId: string;
-    maxConcurrent: number;
-    requestId: string;
+    taskQueue: string;
   }): Promise<void>;
   releaseQuotaSlot(args: { quotaWorkflowId: string; delegationWorkflowId: string }): Promise<void>;
   cancelQuotaRequest(args: { quotaWorkflowId: string; delegationWorkflowId: string }): Promise<void>;
@@ -187,7 +200,8 @@ export interface OrchestratorActivities {
   acceptReauthTicket(args: AcceptReauthArgs): Promise<{ accepted: boolean }>;
   pendingWriteApprovals(args: {
     runId: string;
-    includeReposAdded?: boolean;
+    /** Also report repositories added from the allowlist during the round. */
+    includeAddedRepos?: boolean;
   }): Promise<PendingWriteApprovals>;
   clearAddedRepos(args: { runId: string }): Promise<void>;
   decideWriteApprovals(args: DecideWriteApprovalsArgs): Promise<{ updated: number }>;
@@ -195,36 +209,11 @@ export interface OrchestratorActivities {
   revokeRunKey(args: RevokeRunKeyArgs): Promise<{ usedTokens: number; toolCalls?: number }>;
 
   // Workspace activities
-  createWorkspace(args: CreateWorkspaceArgs): Promise<{
-    workspace: WorkspaceRecord;
-    lease: WorkspaceLease;
-    snapshotUploadUrl: string;
-    heartbeatUrl: string;
-    leaseHeartbeatMs: number;
-    leaseTtlMs: number;
-    maxSnapshotBytes: number;
-    snapshotUrl?: string;
-  }>;
-  claimWorkspaceLease(args: ClaimWorkspaceArgs): Promise<{
-    workspace: WorkspaceRecord;
-    lease: WorkspaceLease;
-    snapshotUploadUrl: string;
-    heartbeatUrl: string;
-    leaseHeartbeatMs: number;
-    leaseTtlMs: number;
-    maxSnapshotBytes: number;
-    snapshotUrl?: string;
-  }>;
-  verifyWorkspaceLease(args: VerifyWorkspaceLeaseArgs): Promise<{
-    workspace: WorkspaceRecord;
-    lease: WorkspaceLease;
-    snapshotUploadUrl: string;
-    heartbeatUrl: string;
-    leaseHeartbeatMs: number;
-    leaseTtlMs: number;
-    maxSnapshotBytes: number;
-    snapshotUrl?: string;
-  }>;
+  createWorkspace(
+    args: CreateWorkspaceArgs,
+  ): Promise<Omit<LeasedWorkspace, 'lease'> & { lease?: WorkspaceLease }>;
+  claimWorkspaceLease(args: ClaimWorkspaceArgs): Promise<LeasedWorkspace>;
+  verifyWorkspaceLease(args: VerifyWorkspaceLeaseArgs): Promise<LeasedWorkspace>;
   heartbeatWorkspaceLease(args: HeartbeatWorkspaceArgs): Promise<WorkspaceLease>;
   commitWorkspaceSnapshot(args: CommitWorkspaceSnapshotArgs): Promise<WorkspaceRecord>;
   releaseWorkspaceLease(args: ReleaseWorkspaceArgs): Promise<WorkspaceRecord>;
