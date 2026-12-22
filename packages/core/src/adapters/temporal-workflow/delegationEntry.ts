@@ -5,6 +5,7 @@ import {
   executeChild,
   isCancellation,
   log,
+  patched,
   type setHandler,
   sleep,
   workflowInfo,
@@ -15,13 +16,14 @@ import { ORCHESTRATOR_QUEUE } from '../../domain/shared/constants';
 import type { DelegationDeps, DelegationOrchestratorDeps, InvokeTargetFn } from '../../usecases/delegation/delegationRun';
 import { runDelegation } from '../../usecases/delegation/runDelegation';
 import type { WaitLog } from '../../usecases/ports/workflowRuntime';
-import { bindSetHandler, conditionMet, toTemporalFailure } from './temporalRuntime';
+import { bindSetHandler, conditionMet, StepScope, toTemporalFailure } from './temporalRuntime';
 
 export type { DelegationOrchestratorDeps, InvokeTargetFn };
 
 export type DelegationWorkflowDeps = Omit<DelegationDeps, 'invokeTarget'> & {
   invokeTarget?: InvokeTargetFn;
   workflowInfo?: () => { workflowId: string; runId: string; taskQueue?: string };
+  patched?: (id: string) => boolean;
   nonCancellable?: <T>(fn: () => Promise<T>) => Promise<T>;
   setHandler?: typeof setHandler;
   condition?: (fn: () => boolean, timeoutMs?: number) => Promise<boolean>;
@@ -74,12 +76,13 @@ export async function runDelegationWorkflow(
       input,
       { orchestrator, sandboxProvider, invokeTarget },
       {
+        patched: deps.patched ?? patched,
         setHandler: bindSetHandler(deps.setHandler),
         condition: deps.condition ?? conditionMet,
         sleep: deps.sleep ?? (ms => sleep(ms)),
         now: deps.now ?? (() => Date.now()),
         log: deps.log ?? log,
-        createScope: () => new CancellationScope(),
+        createScope: () => new StepScope(),
         nonCancellable: deps.nonCancellable ?? (fn => CancellationScope.nonCancellable(fn)),
         isCancellation,
       },

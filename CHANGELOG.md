@@ -30,6 +30,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Bill a delegation agent step only once when a stop, a timeout or a failed tool-call count interrupts the billing. Usage totals were already correct, but `revokeRunKey` and `runToolCallCount` could run twice. Delegations that are already past that point keep the old order (`patched()` marker `delegation-bill-once`).
 - Wake the per-user quota workflow when a request arrives right after it finished granting slots, instead of waiting for the next message.
 - Allow only repository bundles to skip the readable allowlist. Push, revision count and repository memory always check it.
 - Read upstream MCP responses that have no body stream (custom `fetchImpl`) instead of treating them as empty.

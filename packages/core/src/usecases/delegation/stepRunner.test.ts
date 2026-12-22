@@ -1,0 +1,241 @@
+import { strict as assert } from 'node:assert';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { test } from 'node:test';
+import type { CancelScope, DelegationRuntime } from '../ports/workflowRuntime';
+import type { DelegationDeps } from './delegationRun';
+import { runDelegation } from './runDelegation';
+import { BILL_ONCE_PATCH } from './stepRunner';
+
+class Cancelled extends Error {}
+
+/** Cancels the activities and timers that were started inside it, like a Temporal scope. */
+class FakeScope implements CancelScope {
+  static readonly current = new AsyncLocalStorage<FakeScope | undefined>();
+  cancelledBy?: unknown;
+  private readonly listeners: ((error: unknown) => void)[] = [];
+
+  constructor(parent = FakeScope.current.getStore()) {
+    parent?.onCancel(error => this.cancel(error));
+  }
+
+  run<T>(fn: () => Promise<T>): Promise<T> {
+    return FakeScope.current.run(this, fn);
+  }
+
+  cancel(error: unknown = new Cancelled('scope cancelled')): void {
+    if (this.cancelledBy) return;
+    this.cancelledBy = error;
+    this.listeners.forEach(listener => listener(error));
+  }
+
+  onCancel(listener: (error: unknown) => void): void {
+    if (this.cancelledBy) listener(this.cancelledBy);
+    else this.listeners.push(listener);
+  }
+}
+
+/** Rejects when the current scope is cancelled first. */
+function cancellable<T>(work: Promise<T>): Promise<T> {
+  const scope = FakeScope.current.getStore();
+  return new Promise((resolve, reject) => {
+    scope?.onCancel(reject);
+    work.then(resolve, reject);
+  });
+}
+
+type Billing = 'revokeRunKey' | 'runToolCallCount';
+type Interruption = 'stop' | 'timeout';
+type Scenario = {
+  patched: boolean;
+  /** Happens while the first call of this activity runs. */
+  interrupt?: { during: Billing; by: Interruption };
+  /** How many calls of each activity fail. */
+  failures?: Partial<Record<Billing, number>>;
+};
+
+const USED_TOKENS = 30;
+const TOOL_CALLS = 2;
+
+async function runOneStep({ patched, interrupt, failures = {} }: Scenario) {
+  const calls: string[] = [];
+  const patches: string[] = [];
+  const handlers = new Map<string, (input: unknown) => unknown>();
+  const timers: (() => void)[] = [];
+  const interruptions: Record<Interruption, () => void> = {
+    stop: () => void handlers.get('stopDelegation')!({ reason: 'enough' }),
+    timeout: () => timers.forEach(fire => fire()),
+  };
+
+  const activity =
+    <T>(name: string, result: T) =>
+    async (): Promise<T> => {
+      calls.push(name);
+      const attempt = calls.filter(call => call === name).length;
+      return cancellable(
+        (async () => {
+          await new Promise(resolve => setImmediate(resolve));
+          if (interrupt?.during === name && attempt === 1) {
+            interruptions[interrupt.by]();
+            await new Promise(resolve => setImmediate(resolve));
+          }
+          if (attempt <= (failures[name as Billing] ?? 0)) throw new Error(`${name} failed`);
+          return result;
+        })(),
+      );
+    };
+
+  const lease = {
+    workspace: { id: 'ws-1' },
+    lease: { leaseId: 'lease-1' },
+    leaseHeartbeatMs: 30_000,
+    leaseTtlMs: 120_000,
+    maxSnapshotBytes: 1,
+  };
+  const deps = {
+    orchestrator: {
+      verifyGrant: activity('verifyGrant', { verified: false }),
+      createWorkspace: activity('createWorkspace', lease),
+      heartbeatWorkspaceLease: activity('heartbeatWorkspaceLease', {}),
+      issueRunKey: activity('issueRunKey', { key: 'key', baseUrl: 'http://orchestrator.test/v1' }),
+      revokeRunKey: activity('revokeRunKey', { usedTokens: USED_TOKENS }),
+      runToolCallCount: activity('runToolCallCount', { calls: TOOL_CALLS, bytes: 0 }),
+      releaseWorkspaceLease: activity('releaseWorkspaceLease', {}),
+    },
+    sandboxProvider: {
+      create: activity('create', { id: 'sandbox', path: '/workspace' }),
+      exec: activity('exec', { summary: 'done', artifacts: [] }),
+      kill: activity('kill', undefined),
+    },
+    invokeTarget: async () => assert.fail('no workflow step in this test'),
+  } as unknown as DelegationDeps;
+  const runtime: DelegationRuntime = {
+    patched: id => {
+      patches.push(id);
+      return patched;
+    },
+    setHandler: (def, handler) => void handlers.set(def.name, handler as never),
+    condition: async () => assert.fail('nothing to wait for in this test'),
+    sleep: () => cancellable(new Promise<void>(resolve => timers.push(resolve))),
+    now: () => 1_000,
+    log: { info: () => {}, warn: () => {} },
+    createScope: () => new FakeScope(),
+    nonCancellable: fn => FakeScope.current.run(undefined, fn),
+    isCancellation: error => error instanceof Cancelled,
+  };
+
+  const input = {
+    owner: 'user:default/alice',
+    workspaceKey: 'alice',
+    brief: { instructions: 'work' },
+    quota: { exempt: true },
+    steps: [{ id: 's1', title: 'Step', kind: 'agent' as const, instructions: 'work' }],
+  };
+  const info = { workflowId: 'wf', runId: 'run', taskQueue: 'queue' };
+  const result = await runDelegation(input, deps, runtime, info);
+  const billing = calls.filter(call => call === 'revokeRunKey' || call === 'runToolCallCount');
+  return { billing, patches, result };
+}
+
+const REVOKE = 'revokeRunKey';
+const COUNT = 'runToolCallCount';
+
+/** `now` is the order with the patch. `before` is the order that a delegation without the marker must keep. */
+const cases: {
+  name: string;
+  scenario: Omit<Scenario, 'patched'>;
+  now: string[];
+  before: string[];
+  status: string;
+  reason?: string;
+  steps: { status: string; error?: string }[];
+}[] = [
+  {
+    name: 'nothing interrupts the billing',
+    scenario: {},
+    now: [REVOKE, COUNT],
+    before: [REVOKE, COUNT],
+    status: 'completed',
+    steps: [{ status: 'completed' }],
+  },
+  {
+    name: 'a stop arrives while the run key is revoked',
+    scenario: { interrupt: { during: REVOKE, by: 'stop' } },
+    now: [REVOKE, COUNT],
+    before: [REVOKE, REVOKE, COUNT],
+    status: 'stopped',
+    reason: 'enough',
+    steps: [],
+  },
+  {
+    name: 'a stop arrives while the tool calls are counted',
+    scenario: { interrupt: { during: COUNT, by: 'stop' } },
+    now: [REVOKE, COUNT],
+    before: [REVOKE, COUNT, REVOKE, COUNT],
+    status: 'stopped',
+    reason: 'enough',
+    steps: [],
+  },
+  {
+    name: 'the execution time ends while the run key is revoked',
+    scenario: { interrupt: { during: REVOKE, by: 'timeout' } },
+    now: [REVOKE, COUNT],
+    before: [REVOKE, REVOKE, COUNT],
+    status: 'timed_out',
+    reason: 'execution_timeout',
+    steps: [{ status: 'failed', error: 'execution timeout reached' }],
+  },
+  {
+    name: 'the execution time ends while the tool calls are counted',
+    scenario: { interrupt: { during: COUNT, by: 'timeout' } },
+    now: [REVOKE, COUNT],
+    before: [REVOKE, COUNT, REVOKE, COUNT],
+    status: 'timed_out',
+    reason: 'execution_timeout',
+    steps: [{ status: 'failed', error: 'execution timeout reached' }],
+  },
+  {
+    name: 'the tool-call count fails',
+    scenario: { failures: { runToolCallCount: 1 } },
+    now: [REVOKE, COUNT, COUNT],
+    before: [REVOKE, COUNT, REVOKE, COUNT],
+    status: 'failed',
+    reason: 'step_failed',
+    steps: [{ status: 'failed', error: 'runToolCallCount failed' }],
+  },
+  {
+    name: 'the revocation fails',
+    scenario: { failures: { revokeRunKey: 1 } },
+    now: [REVOKE, REVOKE, COUNT],
+    before: [REVOKE, REVOKE, COUNT],
+    status: 'failed',
+    reason: 'step_failed',
+    steps: [{ status: 'failed', error: 'revokeRunKey failed' }],
+  },
+  {
+    name: 'a stop arrives and then the revocation fails',
+    scenario: { interrupt: { during: REVOKE, by: 'stop' }, failures: { revokeRunKey: 1 } },
+    now: [REVOKE, REVOKE, COUNT],
+    before: [REVOKE, REVOKE, COUNT],
+    status: 'stopped',
+    reason: 'enough',
+    steps: [],
+  },
+];
+
+for (const { name, scenario, now, before, status, reason, steps } of cases) {
+  for (const patched of [true, false]) {
+    test(`billing ${patched ? 'with' : 'without'} the patch: ${name}`, async () => {
+      const { billing, patches, result } = await runOneStep({ ...scenario, patched });
+      assert.deepEqual(billing, patched ? now : before);
+      assert.deepEqual(patches, [BILL_ONCE_PATCH]);
+      assert.equal(result.status, status);
+      assert.equal(result.reason, reason);
+      assert.deepEqual(
+        result.steps.map(step => ({ status: step.status, ...(step.error ? { error: step.error } : {}) })),
+        steps,
+      );
+      assert.equal(result.usedTokens, USED_TOKENS);
+      assert.equal(result.toolCalls, TOOL_CALLS);
+    });
+  }
+}
