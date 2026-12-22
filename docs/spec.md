@@ -45,7 +45,7 @@ Validate every workflow input and runtime configuration deterministically before
 
 3. **Signed Grant Verification and Keycloak Token Exchange Adapter**
    - **Behavior**:
-     - `verifyGrant` routes `internal-child-v1.` grants to internal HMAC-SHA256 verification and external grants to `GrantVerifier` (`BackstageGrantVerifier` when `ASYNC_TASK_GRANT_SECRET` is configured, or `ALLOW_UNVERIFIED_RUNS` fallback), enforcing audience (`code-agent-worker` by default), action (`invoke`), expiry, and single-use `jti` replay protection (allowing idempotent retries by the same non-empty `runKey`).
+     - `verifyGrant` routes `internal-child-v1.` grants to internal HMAC-SHA256 verification and external grants to `GrantVerifier` (`BackstageGrantVerifier` when `ASYNC_TASK_GRANT_SECRET` is configured, or `ALLOW_UNVERIFIED_RUNS` fallback), enforcing audience (`code-agent-worker` by default), action (`temporal:start-workflow` by default), expiry, and single-use `jti` replay protection (allowing idempotent retries by the same non-empty `runKey`).
      - When `UPSERT_SEARCH_ATTRIBUTES=false`, `verifyGrant` attaches `upsertSearchAttributes: false` to its return value (omitted when `true` so existing workflow histories match).
      - `KeycloakTokenExchangeAdapter` handles OAuth 2.0 `refresh_token`, RFC 8693 `token-exchange`, Backstage `keycloak-bearer` `/api/auth/keycloak-bearer/refresh` secondary exchange, and token revocation (currently deriving `<prefix>/revoke` only when `TOKEN_EXCHANGE_BASE_URL` is used or `TOKEN_EXCHANGE_TOKEN_URL` ends with `/token`, and treating revocation as silent best-effort when unset or failing).
    - **Frozen Contracts**:
