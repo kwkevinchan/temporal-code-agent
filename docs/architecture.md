@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes the target architecture for `temporal-code-agent`, including workspace package boundaries, the four-layer Clean Architecture inside `packages/core/src`, Temporal SDK and environment isolation rules, workflow lifecycles, public entrypoints, and guidelines for adding new code.
+This document describes the architecture of `temporal-code-agent`, including workspace package boundaries, the four-layer Clean Architecture inside `packages/core/src`, Temporal SDK and environment isolation rules, workflow lifecycles, public entrypoints, and guidelines for adding new code.
 
 ## Workspace Packages
 
