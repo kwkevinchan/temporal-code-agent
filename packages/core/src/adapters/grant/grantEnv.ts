@@ -1,6 +1,6 @@
 import { ApplicationFailure } from '@temporalio/activity';
-// TODO(refactor): update store import in Commit 2
-import { MemoryJtiStore, type JtiStore } from '../../orchestrator/store';
+import { MemoryJtiStore } from '../store-memory/memoryStores';
+import type { JtiStore } from '../../domain/ledger/ports';
 import type {
   GrantVerifier,
   VerifiedGrant,

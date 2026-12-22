@@ -1,16 +1,16 @@
 import { strict as assert } from 'node:assert';
 import { createServer } from 'node:http';
 import { test } from 'node:test';
-import { LlmProxy } from '../proxy';
-import { runContextFromStore } from '../mcp/runContext';
-import { orchestratorActivities } from '../activities';
-import { isWorkspaceError } from '../../workspaceTypes';
-import type { McpCallLogStore, OrchestratorStores, RunStore, WorkspaceStore } from './types';
+import { LlmProxy } from '../../orchestrator/proxy';
+import { runContextFromStore } from '../../orchestrator/mcp/runContext';
+import { orchestratorActivities } from '../../orchestrator/activities';
+import { isWorkspaceError } from '../../domain/workspace/types';
+import type { McpCallLogStore, OrchestratorStores, RunStore, WorkspaceStore } from '../../domain/ledger/ports';
 import {
   createMemoryOrchestratorStores,
   createOrchestratorStoresFromEnv,
   createPostgresOrchestratorStores,
-} from './index';
+} from '../../infra/storeFactory';
 
 async function startFakeLlm(tokensPerCall: number) {
   const server = createServer(async (req, res) => {

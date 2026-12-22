@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { RunStore } from '../store/types';
+import type { RunStore } from '../../domain/ledger/ports';
 import { redactText } from './redact';
 
 /** Pending write calls kept on one run. Older terminal rows are left in place. */

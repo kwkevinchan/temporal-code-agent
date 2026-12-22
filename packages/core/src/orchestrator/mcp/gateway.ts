@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import type { McpCallLogStore, McpCallOutcome, RepoGrantStore, RunKeyRecord, RunStore } from '../store/types';
+import type { McpCallLogStore, McpCallOutcome, RepoGrantStore, RunKeyRecord, RunStore } from '../../domain/ledger/ports';
 import { createAuthProvider, type AuthHeadersResult, type McpRunAuthContext, type UpstreamAuthProvider } from './auth';
 import type { McpGatewayConfig, McpUpstreamConfig } from './config';
 import type { RunContextSource } from './runContext';

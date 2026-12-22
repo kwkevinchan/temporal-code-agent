@@ -1,8 +1,11 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { PatchRef } from '../domain/shared/constants';
-import { parseMaxPatchBytes } from '../adapters/env-config/configEntry';
+import type { PatchReadOptions, PatchSaveOptions } from '../../domain/ledger/ports';
+import type { PatchRef } from '../../domain/shared/constants';
+import { parseMaxPatchBytes } from '../env-config/configEntry';
+
+export type { PatchReadOptions, PatchSaveOptions } from '../../domain/ledger/ports';
 
 const PATCH_ID = /^patch-[a-f0-9]{32}$/;
 const SHA256_HEX = /^[a-f0-9]{64}$/;
@@ -16,20 +19,6 @@ export function isPatchId(id: string): boolean {
 export function configuredMaxPatchBytes(env: NodeJS.ProcessEnv = process.env): number {
   return parseMaxPatchBytes(env.MAX_PATCH_BYTES);
 }
-
-export type PatchSaveOptions = {
-  /** Overrides the default retention TTL for this entry (for example workspace snapshots). */
-  ttlMs?: number;
-  /** When true, allows arbitrary non-empty binary payloads without UTF-8 whitespace trimming checks. */
-  binary?: boolean;
-  /** Overrides the store-wide maxBytes limit for this entry (for example WORKSPACE_SNAPSHOT_MAX_BYTES). */
-  maxBytes?: number;
-};
-
-export type PatchReadOptions = {
-  /** Overrides the store-wide maxBytes validation bound when reading entries saved with a custom limit. */
-  maxBytes?: number;
-};
 
 export function newPatchRef(data: Buffer, maxBytes: number, options: Pick<PatchSaveOptions, 'binary'> = {}): PatchRef {
   if (data.byteLength === 0 || (!options.binary && !data.toString('utf8').trim())) {

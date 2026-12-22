@@ -31,7 +31,7 @@ import {
   recordBundleDownload,
   repoAccessEnabled,
 } from './orchestrator/repoAccess';
-import { createOrchestratorStoresFromEnv } from './orchestrator/store';
+import { createOrchestratorStoresFromEnv } from './infra/storeFactory';
 import { parseWorkspaceConfig, WorkspaceError, WorkspaceService } from './orchestrator/workspace';
 
 export type StartOrchestratorOptions = {

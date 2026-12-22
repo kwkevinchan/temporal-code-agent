@@ -11,13 +11,13 @@ import { runCodeAgentWorkflow, type CodeAgentWorkflowDeps } from '../codeAgent';
 import { readInput } from '../domain/contracts/input';
 import { FakeSandboxProvider } from '../sandbox/fakeProvider';
 import type { WaitRuntime } from '../wait';
-import { isWorkspaceError, isWorkspaceLostError } from '../workspaceTypes';
+import { isWorkspaceError, isWorkspaceLostError } from '../domain/workspace/types';
 import { orchestratorActivities } from './activities';
 import { pushPatch } from './git';
 import type { GitHost } from './gitHost';
 import { LlmProxy } from './proxy';
 import { authorizeBundleBaseCommit } from './repoAccess';
-import { createMemoryOrchestratorStores } from './store';
+import { createMemoryOrchestratorStores } from '../adapters/store-memory/memoryStores';
 import { parseWorkspaceConfig, WorkspaceError, WorkspaceService } from './workspace';
 
 const run = promisify(execFile);

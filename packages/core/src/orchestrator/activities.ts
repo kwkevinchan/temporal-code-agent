@@ -32,9 +32,9 @@ import {
   repoAccessEnabled,
   upsertGrantedRepos,
 } from './repoAccess';
-import { PatchStore } from './patchStore';
-import { MemoryWorkspaceStore } from './store/memory';
-import type { BundleDownloadStore, PatchStoreBackend, RepoGrantStore, RunStore } from './store';
+import { PatchStore } from '../adapters/store-memory/filePatchStore';
+import { MemoryWorkspaceStore } from '../adapters/store-memory/memoryStores';
+import type { BundleDownloadStore, PatchStoreBackend, RepoGrantStore, RunStore } from '../domain/ledger/ports';
 import {
   isWorkspaceError,
   WorkspaceService,

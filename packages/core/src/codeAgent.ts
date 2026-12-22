@@ -25,7 +25,7 @@ import {
   DEFAULT_WORKSPACE_LEASE_HEARTBEAT_MS,
   DEFAULT_WORKSPACE_LEASE_TTL_MS,
   isWorkspaceLostError,
-} from './workspaceTypes';
+} from './domain/workspace/types';
 import {
   appendHumanAnswer,
   askHumanKind,

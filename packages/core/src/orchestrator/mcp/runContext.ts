@@ -1,18 +1,5 @@
-import type { McpRunStore, RunStore } from '../store/types';
-
-/**
- * How a run was started, which decides whether it carries a user identity.
- * - `user`: the user started the task directly.
- * - `model`: the model dispatched it in a conversation and it was confirmed.
- * - `automatic`: everything else (CI or review triggers, schedules, runs
- *   without a user ticket). No user identity, so upstreams whose auth acts as
- *   the initiator are not available.
- *
- * `user` and `model` come only from the encrypted ticket's protected header.
- * A run without a ticket is always `automatic`. Whether the grant was verified
- * is separate: it decides the initiator and the upstream access list, not the trigger.
- */
-export type RunTrigger = 'user' | 'model' | 'automatic';
+import type { McpRunStore, RunStore, RunTrigger } from '../../domain/ledger/ports';
+export type { RunTrigger };
 
 /** What the trigger is derived from. */
 export type TriggerSource = {

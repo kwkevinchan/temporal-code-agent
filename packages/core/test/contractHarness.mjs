@@ -13,8 +13,8 @@ const {
   createMemoryOrchestratorStores,
   createPostgresOrchestratorStores,
   createOrchestratorStoresFromEnv,
-} = require('../dist/orchestrator/store/index.js');
-const { PatchStore } = require('../dist/orchestrator/patchStore.js');
+} = require('../dist/infra/storeFactory.js');
+const { PatchStore } = require('../dist/adapters/store-memory/filePatchStore.js');
 const { readInput } = require('../dist/domain/contracts/input.js');
 const { referenceRepoDirName: coreReferenceRepoDirName } = require('../dist/domain/shared/repoPath.js');
 const {

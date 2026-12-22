@@ -1,13 +1,14 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { DEFAULT_MAX_PATCH_BYTES, type PatchRef } from '../domain/shared/constants';
-import { isWorkspaceError, isWorkspaceId } from '../workspaceTypes';
+import { isWorkspaceError, isWorkspaceId } from '../domain/workspace/types';
 import {
   DelegationStepRequestError,
   type DelegationAddStepHandler,
 } from './delegationActivities';
 import { createStaticLlmAuthProvider, type LlmAuthProvider } from './llmAuth';
 import type { McpGateway } from './mcp/gateway';
-import { MemoryRunKeyStore, type RunKeyStore } from './store';
+import { MemoryRunKeyStore } from '../adapters/store-memory/memoryStores';
+import type { RunKeyStore } from '../domain/ledger/ports';
 
 /**
  * The only place that holds the LLM credentials. The sandbox gets a short-lived key per

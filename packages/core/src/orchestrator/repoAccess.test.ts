@@ -29,7 +29,8 @@ import {
   requestRepoAccess,
   writableRepos,
 } from './repoAccess';
-import { createMemoryOrchestratorStores, type OrchestratorStores } from './store';
+import { createMemoryOrchestratorStores } from '../adapters/store-memory/memoryStores';
+import type { OrchestratorStores } from '../domain/ledger/ports';
 
 const ENV_KEYS = ['GIT_ALLOWED_REPOS', 'GIT_WRITABLE_REPOS', 'GIT_READABLE_REPOS', 'REPO_ACCESS_ENABLED', 'GIT_HOST'] as const;
 

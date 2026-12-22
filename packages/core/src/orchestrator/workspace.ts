@@ -11,11 +11,11 @@ import {
   type WorkspaceRecord,
   type WorkspaceSnapshotKind,
   type WorkspaceSnapshotMeta,
-} from '../workspaceTypes';
+} from '../domain/workspace/types';
 import { isReadable, repoAccessEnabled } from './repoAccess';
-import type { PatchStoreBackend, WorkspaceStore, WorkspaceSweepResult } from './store/types';
+import type { PatchStoreBackend, WorkspaceStore, WorkspaceSweepResult } from '../domain/ledger/ports';
 
-export * from '../workspaceTypes';
+export * from '../domain/workspace/types';
 
 const DAY_MS = 24 * 3600_000;
 

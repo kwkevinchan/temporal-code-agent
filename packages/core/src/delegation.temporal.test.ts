@@ -28,7 +28,7 @@ import { McpGateway } from './orchestrator/mcp/gateway';
 import { encryptTicket } from './orchestrator/mcp/ticket';
 import { TokenExchangeService, type TokenExchangeAdapter } from './orchestrator/mcp/tokenExchange';
 import { LlmProxy } from './orchestrator/proxy';
-import { createMemoryOrchestratorStores } from './orchestrator/store/memory';
+import { createMemoryOrchestratorStores } from './adapters/store-memory/memoryStores';
 import { WorkspaceService } from './orchestrator/workspace';
 import type { SandboxHandle } from './sandbox/provider';
 

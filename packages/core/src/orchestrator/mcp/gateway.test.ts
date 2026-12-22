@@ -4,7 +4,9 @@ import type { Socket } from 'node:net';
 import { test } from 'node:test';
 import { orchestratorActivities, type OrchestratorActivities } from '../activities';
 import { LlmProxy } from '../proxy';
-import { createMemoryOrchestratorStores, createPostgresOrchestratorStores, type OrchestratorStores } from '../store';
+import { createMemoryOrchestratorStores } from '../../adapters/store-memory/memoryStores';
+import { createPostgresOrchestratorStores } from '../../adapters/store-postgres/postgresLedgerStores';
+import type { OrchestratorStores } from '../../domain/ledger/ports';
 import {
   approvalRequestedMessage,
   argumentCapMessage,

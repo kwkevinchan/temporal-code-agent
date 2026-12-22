@@ -8,7 +8,7 @@ import {
   readWriteApprovals,
   type RepoAccessRecord,
 } from './mcp/writeApproval';
-import type { BundleDownloadStore, RepoGrantStore, RunRecord, RunStore } from './store/types';
+import type { BundleDownloadStore, RepoGrantStore, RunRecord, RunStore } from '../domain/ledger/ports';
 
 /** Built-in MCP tool. Listed only while repository access is enabled. */
 export const REPO_ACCESS_TOOL = 'request_repo_access';

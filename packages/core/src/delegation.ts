@@ -52,7 +52,7 @@ import {
 } from './delegationTypes';
 import type { SandboxHandle, SandboxProvider } from './sandbox/provider';
 import { truncateHeadTail } from './domain/shared/truncate';
-import { isWorkspaceLostError } from './workspaceTypes';
+import { isWorkspaceLostError } from './domain/workspace/types';
 
 const WAIT_WORKSPACE_LEASE_TTL_MS = 25 * 60_000;
 const RUN_KEY_TTL_SECONDS = 3600;

@@ -1,17 +1,40 @@
-import type { PatchRef } from '../../domain/shared/constants';
+import type { PatchRef } from '../shared/constants';
 import type {
   WorkspaceLease,
   WorkspaceRecord,
   WorkspaceSnapshotMeta,
   WorkspaceStatus,
-} from '../../workspaceTypes';
-import type { PatchReadOptions, PatchSaveOptions } from '../patchStore';
+} from '../workspace/types';
 
 export type {
   WorkspaceLease,
   WorkspaceRecord,
   WorkspaceSnapshotMeta,
   WorkspaceStatus,
+};
+
+/**
+ * How a run was started, which decides whether it carries a user identity.
+ * - `user`: the user started the task directly.
+ * - `model`: the model dispatched it in a conversation and it was confirmed.
+ * - `automatic`: everything else (CI or review triggers, schedules, runs
+ *   without a user ticket). No user identity, so upstreams whose auth acts as
+ *   the initiator are not available.
+ */
+export type RunTrigger = 'user' | 'model' | 'automatic';
+
+export type PatchSaveOptions = {
+  /** Overrides the default retention TTL for this entry (for example workspace snapshots). */
+  ttlMs?: number;
+  /** When true, allows arbitrary non-empty binary payloads without UTF-8 whitespace trimming checks. */
+  binary?: boolean;
+  /** Overrides the store-wide maxBytes limit for this entry (for example WORKSPACE_SNAPSHOT_MAX_BYTES). */
+  maxBytes?: number;
+};
+
+export type PatchReadOptions = {
+  /** Overrides the store-wide maxBytes validation bound when reading entries saved with a custom limit. */
+  maxBytes?: number;
 };
 
 export type RunKeyRecord = {
@@ -135,7 +158,7 @@ export type RunWaitState = {
  */
 export type RunRecord = {
   runId: string;
-  trigger: 'user' | 'model' | 'automatic';
+  trigger: RunTrigger;
   initiator: string | null;
   verified: boolean;
   upstreams: string[];
@@ -153,7 +176,7 @@ export type RunRecord = {
 
 export type RunRegister = {
   runId: string;
-  trigger: 'user' | 'model' | 'automatic';
+  trigger: RunTrigger;
   initiator: string | null;
   verified: boolean;
   upstreams: readonly string[];
@@ -222,7 +245,9 @@ export type McpCallUsage = {
   bytes: number;
 };
 
-export type McpReserveResult = { ok: true; id: string } | { ok: false; reason: 'calls' | 'bytes'; scope: 'run' | 'upstream' };
+export type McpReserveResult =
+  | { ok: true; id: string }
+  | { ok: false; reason: 'calls' | 'bytes'; scope: 'run' | 'upstream' };
 
 export type McpCallDraft = {
   runId: string;

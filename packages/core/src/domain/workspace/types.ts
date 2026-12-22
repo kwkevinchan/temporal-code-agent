@@ -1,4 +1,4 @@
-import type { PatchRef } from './domain/shared/constants';
+import type { PatchRef } from '../shared/constants';
 
 /**
  * Default workspace lifecycle & lease settings.

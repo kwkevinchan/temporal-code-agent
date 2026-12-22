@@ -24,8 +24,7 @@ import type {
 } from '../../orchestrator/mcp/writeApproval';
 // TODO(refactor): migrate in subsequent layer commit
 import type { ProposeRepoMemoryArgs, ProposeRepoMemoryResult } from '../../orchestrator/repoMemory';
-// TODO(refactor): migrate in subsequent layer commit
-import type { BundleDownloadStore, RepoGrantStore } from '../../orchestrator/store';
+import type { BundleDownloadStore, RepoGrantStore } from '../../domain/ledger/ports';
 // TODO(refactor): migrate in subsequent layer commit
 import type {
   ClaimWorkspaceArgs,

@@ -18,7 +18,8 @@ import type { VerifiedGrant, VerifyGrantInput } from '../usecases/ports/grantVer
 import { resolveRunUpstreams, type McpGatewayConfig } from './mcp/config';
 import { decryptTicket, encryptTicket, readJwtSub, TicketError } from './mcp/ticket';
 import type { TokenExchangeService } from './mcp/tokenExchange';
-import { MemoryJtiStore, type JtiStore, type McpCallLogStore, type RunStore } from './store';
+import { MemoryJtiStore } from '../adapters/store-memory/memoryStores';
+import type { JtiStore, McpCallLogStore, RunStore } from '../domain/ledger/ports';
 
 export const DEFAULT_DELEGATION_RESULT_PLUGIN_ID = 'ai-chat';
 export const DEFAULT_DELEGATION_RESULT_ACTION_ID = 'deliver-delegation-result';

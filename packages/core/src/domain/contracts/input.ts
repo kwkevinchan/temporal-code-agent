@@ -6,8 +6,7 @@ import {
 } from '../shared/constants';
 import { BRANCH_RE, isAgentBranch } from '../shared/repoPath';
 import { truncateHeadTail } from '../shared/truncate';
-// TODO(refactor): import WorkspaceRunInput from ../workspace/types in Commit 2
-import { isWorkspaceId, isWorkspaceLeaseId, type WorkspaceRunInput } from '../../workspaceTypes';
+import { isWorkspaceId, isWorkspaceLeaseId, type WorkspaceRunInput } from '../workspace/types';
 
 /**
  * Neutral delegation metadata supplied by an upstream caller (such as a

@@ -2,8 +2,9 @@ import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import { LlmProxy } from '../proxy';
 import { orchestratorActivities } from '../activities';
-import { createMemoryOrchestratorStores, createPostgresOrchestratorStores } from '../store';
-import type { RunStore } from '../store/types';
+import { createMemoryOrchestratorStores } from '../../adapters/store-memory/memoryStores';
+import { createPostgresOrchestratorStores } from '../../adapters/store-postgres/postgresLedgerStores';
+import type { RunStore } from '../../domain/ledger/ports';
 import { decryptTicket, encryptTicket, readJwtExp, type TicketHeader, type TicketPayload } from './ticket';
 import {
   loadCoreTokenExchangeConfig,

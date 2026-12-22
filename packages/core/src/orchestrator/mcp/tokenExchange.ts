@@ -5,7 +5,7 @@ import type {
   UpstreamTokenResult,
   UserTokenResult,
 } from '../../usecases/ports/tokenExchange';
-import type { RunLockUpdate, RunRecord, RunStore } from '../store/types';
+import type { RunLockUpdate, RunRecord, RunStore } from '../../domain/ledger/ports';
 
 export type {
   ExchangeTarget,
