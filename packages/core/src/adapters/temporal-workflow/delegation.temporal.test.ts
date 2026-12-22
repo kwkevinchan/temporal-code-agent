@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { TestWorkflowEnvironment } from '@temporalio/testing';
+import { isCancellation } from '@temporalio/workflow';
 import { bundleWorkflowCode, Worker, type WorkflowBundleWithSourceMap } from '@temporalio/worker';
 import { ORCHESTRATOR_QUEUE, type AgentResult, type PrepareInput, type RunAgentInput, type SnapshotWorkspaceInput, type SnapshotWorkspaceResult, type VerifyInput, type VerifyResult } from '../../domain/shared/constants';
 import {
@@ -943,6 +944,77 @@ test('Temporal time-skipping: 24h approval timeout stops entire chain', async ()
     assert.equal(result.steps.length, 0);
   });
 });
+
+const CANCELLED_STEPS: { name: string; step: DelegationWorkflowInput['steps'][number] }[] = [
+  { name: 'an agent step', step: { id: 's1', title: 'Agent', kind: 'agent', instructions: 'work' } },
+  {
+    name: 'a workflow step',
+    step: {
+      id: 's1',
+      title: 'Child',
+      kind: 'workflow',
+      entityRef: 'temporalworkflow:default/echo',
+      target: {
+        entityRef: 'temporalworkflow:default/echo',
+        workflowType: 'echoChildWorkflow',
+        taskQueue: ORCHESTRATOR_QUEUE,
+      },
+      input: { label: 'c1', waitForCancel: true },
+    },
+  },
+];
+
+for (const { name, step } of CANCELLED_STEPS) {
+  test(`Temporal: cancelling the workflow during ${name} ends the delegation`, { timeout: 60_000 }, async () => {
+    const workflowId = `wf-cancel-${step.kind}`;
+    const agent = { started: () => {}, release: () => {} };
+    const agentStarted = new Promise<void>(resolve => (agent.started = resolve));
+    // The agent keeps running until the workflow has ended, so that it cannot finish while it is cancelled.
+    const workflowEnded = new Promise<void>(resolve => (agent.release = resolve));
+    await withWorker(
+      {
+        onExec: async () => {
+          agent.started();
+          await workflowEnded;
+          return { summary: 'too late', artifacts: [] };
+        },
+      },
+      async ({ env, taskQueue, workspaces }) => {
+        const { workflow } = env.client;
+        const input: DelegationWorkflowInput = {
+          owner: 'user:default/alice',
+          workspaceKey: 'alice',
+          brief: { instructions: 'cancel while a step runs' },
+          quota: { exempt: true },
+          steps: [step],
+        };
+        const handle = await workflow.start('delegationWorkflow', { taskQueue, workflowId, args: [input] });
+        if (step.kind === 'agent') {
+          await agentStarted;
+        } else {
+          const child = workflow.getHandle(`${workflowId}/step-1-s1`);
+          while (!(await child.describe().catch(() => undefined))) await new Promise(done => setTimeout(done, 50));
+        }
+        await handle.cancel();
+        try {
+          await assert.rejects(handle.result(), (error: Error) => isCancellation(error.cause));
+        } finally {
+          agent.release();
+        }
+
+        const status = await handle.query(delegationStatus);
+        assert.equal(status.finalResult?.status, 'cancelled');
+        assert.equal(status.finalResult?.reason, 'workflow_cancelled');
+        const history = await handle.fetchHistory();
+        assert.equal(history.events?.filter(event => event.workflowTaskFailedEventAttributes).length, 0);
+        // The lease was released: the owner can use the workspace again.
+        const workspaceId = status.workspaceId!;
+        await workspaces.claimLease({ workspaceId, owner: input.owner, holder: 'next' });
+        await Worker.runReplayHistory({ workflowBundle }, history, workflowId);
+      },
+    );
+  });
+}
 
 test('Temporal time-skipping: per-user FIFO quota (max 2 concurrent, cancel while queued, exempt report, and 8h plan expiry while queued)', async () => {
   const owner = 'user:default/quota-fifo-user';

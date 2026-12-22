@@ -43,6 +43,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Match all 10 orchestrator HTTP proxy routes (including `GET /health`, `POST /patches`, and `POST */chat/completions`) against URL `pathname` after stripping query strings.
 - Preserve original `.git/index` timestamps when copying temporary index files during `captureGitDiff` so workspace snapshots never drop same-second, same-byte-length tracked file edits.
 - Include parsed `opencode run --format json` `error` events along with `stdout` and `stderr` tails when the agent exits non-zero, and include parsed `error` events when it exits `0` without an answer, clamping total length with `truncateHeadTail`.
+- Finish a delegation that is cancelled from Temporal while a step runs. Before, its workflow task failed repeatedly with `Unhandled Promise rejection: CancelledFailure`, and the delegation never ended.
 
 ## [0.1.1] - 2026-12-16
 
