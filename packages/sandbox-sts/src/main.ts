@@ -1,7 +1,7 @@
 import { NativeConnection, Worker } from '@temporalio/worker';
 import { parseSandboxShard, SANDBOX_QUEUE_PREFIX } from '@temporal-code-agent/core/config';
 import * as sandboxActivities from './activities';
-import { collectGarbage } from './workspace';
+import { collectGarbage } from './gc';
 
 export type StartSandboxWorkerOptions = {
   env?: NodeJS.ProcessEnv;

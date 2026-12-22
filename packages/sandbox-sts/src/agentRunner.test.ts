@@ -9,7 +9,7 @@ import { ApplicationFailure } from '@temporalio/activity';
 import type { AgentRunInput, AgentRunner } from '@temporal-code-agent/core/agentRunner';
 import { createSandboxActivities } from './activities';
 import { createAgentRunner, OpenCodeRunner } from './openCodeRunner';
-import { withLock } from './workspace';
+import { withLock } from './fileLock';
 
 function initTempGitRepo(root: string, workspaceKey: string, taskId: string): string {
   const workdir = join(root, 'sessions', workspaceKey, taskId);

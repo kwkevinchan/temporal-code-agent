@@ -159,7 +159,7 @@ jobs:
         env:
           DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/code_agent_test
           REQUIRE_POSTGRES_TESTS: 'true'
-        run: node --test packages/core/dist/orchestrator/store/store.test.js packages/core/test/postgres-schema.contract.test.mjs
+        run: node --test packages/core/dist/adapters/store-postgres/store.test.js packages/core/test/postgres-schema.contract.test.mjs
 
   boundaries:
     runs-on: ubuntu-24.04

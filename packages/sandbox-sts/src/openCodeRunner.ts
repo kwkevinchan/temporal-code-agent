@@ -10,7 +10,9 @@ import {
   parseOpenCode,
   TOKEN_LIMIT_REACHED_CODE,
 } from './opencode';
+import { openCodeEnv } from './opencodeSession';
 import { runProc, type ProcOptions, type ProcResult } from './proc';
+import { buildStsBashPermissions, parseExtraBashAllow } from './softGuard';
 
 const MAX_STDERR_BUFFER_CHARS = 16_000;
 const MAX_STREAM_TAIL_CHARS = 500;
@@ -47,139 +49,6 @@ const TOOL_RULES = {
   external_directory: 'deny',
   task: 'deny',
 } as const;
-
-/**
- * Narrow shell allowlist for STS soft guard (accident prevention, NOT hard isolation:
- * all runs on the same StatefulSet pod share a UID and PVC).
- * Hard isolation belongs to per-user sandboxes (agent-sandbox provider).
- */
-export const DEFAULT_STS_BASH_ALLOWLIST: readonly string[] = [
-  'git status*',
-  'git diff*',
-  'git log*',
-  'git show*',
-  'git branch*',
-  'git checkout*',
-  'git add*',
-  'git reset*',
-  'git restore*',
-  'git rev-parse*',
-  'npm *',
-  'npx *',
-  'yarn *',
-  'pnpm *',
-  'node *',
-  'tsc *',
-  'go *',
-  'cargo *',
-  'rustc *',
-  'pytest*',
-  'python3 *',
-  'python *',
-  'make*',
-  'ls',
-  'ls *',
-  'pwd',
-  'cat *',
-  'head *',
-  'tail *',
-  'wc *',
-  'grep *',
-  'rg *',
-  'find *',
-  'diff *',
-  'mkdir *',
-  'cp *',
-  'mv *',
-  'rm *',
-  'touch *',
-  'echo *',
-  'printf *',
-  'sed *',
-  'awk *',
-  'sort *',
-  'uniq *',
-  'jq *',
-  'test *',
-  'true',
-  'false',
-] as const;
-
-function commandDenyPatterns(cmd: string): string[] {
-  // Require whitespace (space/tab) or end-of-string after `cmd` rather than `|` or `)`
-  // so quoted regex alternations such as `grep -E "wget|curl|nc" src` and
-  // `rg "(curl|wget)" src` are not falsely denied. OpenCode's BashTool parses commands
-  // with tree-sitter and evaluates each subcommand individually, while these leading
-  // boundaries (` `, `\t`, `\n`, `|`, `;`, `&`, `(`, `{`, `` ` ``) also cover whole-string
-  // matching across subshells, pipelines, tabs, and newline-separated commands.
-  const patterns: string[] = [
-    cmd,
-    `${cmd} *`,
-    `${cmd}\t*`,
-    `*/${cmd}`,
-    `*/${cmd} *`,
-    `*/${cmd}\t*`,
-  ];
-  for (const sep of [' ', '\t', '\n', '|', ';', '&', '(', '{', '`']) {
-    patterns.push(`*${sep}${cmd}`, `*${sep}${cmd} *`, `*${sep}${cmd}\t*`);
-  }
-  return patterns;
-}
-
-/**
- * Patterns denied even when a command prefix matches the allowlist.
- * Placed after allow entries so OpenCode's last-match-wins rules block obvious
- * cross-directory traversal, shared PVC browsing, network exfiltration, and env dumps.
- */
-export const DEFAULT_STS_BASH_DENYLIST: readonly string[] = [
-  '*../*',
-  '*/workspace/*',
-  '*/etc/*',
-  '*/proc/*',
-  '*/sys/*',
-  '*/var/*',
-  ...commandDenyPatterns('curl'),
-  ...commandDenyPatterns('wget'),
-  ...commandDenyPatterns('ssh'),
-  ...commandDenyPatterns('scp'),
-  ...commandDenyPatterns('nc'),
-  'env',
-  'env *',
-  'printenv*',
-] as const;
-
-function parseExtraBashAllow(raw: string | undefined): string[] {
-  if (!raw?.trim()) return [];
-  return raw
-    .split(',')
-    .map(entry => entry.trim())
-    .filter(Boolean);
-}
-
-/**
- * Builds the OpenCode `permission.bash` rule map for coder runs on STS sandboxes:
- * default-deny (`*`), followed by the narrow allowlist (plus optional
- * `SANDBOX_BASH_EXTRA_ALLOW`), followed by explicit deny patterns and `refsDir`.
- */
-export function buildStsBashPermissions(options: {
-  refsDir?: string;
-  extraAllow?: readonly string[];
-} = {}): Record<string, string> {
-  const rules: Record<string, string> = { '*': 'deny' };
-  for (const pattern of DEFAULT_STS_BASH_ALLOWLIST) {
-    rules[pattern] = 'allow';
-  }
-  for (const pattern of options.extraAllow ?? []) {
-    rules[pattern] = 'allow';
-  }
-  for (const pattern of DEFAULT_STS_BASH_DENYLIST) {
-    rules[pattern] = 'deny';
-  }
-  if (options.refsDir) {
-    rules[`*${options.refsDir}*`] = 'deny';
-  }
-  return rules;
-}
 
 // Added only when the run has the MCP gateway. OpenCode names MCP tools `<server>_<tool>`;
 // hyphens in the server name stay. Both roles may call the gateway; the gateway still blocks write tools.
@@ -336,16 +205,9 @@ export class OpenCodeRunner implements AgentRunner {
       throw ApplicationFailure.retryable('sandbox worker shutting down', 'SandboxShutdown');
     }
 
-    const config = buildOpenCodeConfig(input);
-    const home = process.env.HOME ?? '/tmp';
     const env = {
-      PATH: process.env.PATH ?? '/usr/bin:/bin',
-      HOME: home,
-      XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME ?? `${home}/.config`,
-      XDG_DATA_HOME: process.env.XDG_DATA_HOME ?? `${home}/.local/share`,
-      XDG_CACHE_HOME: process.env.XDG_CACHE_HOME ?? `${home}/.cache`,
-      OPENCODE_CONFIG_CONTENT: JSON.stringify(config),
-      OPENCODE_DISABLE_AUTOUPDATE: '1',
+      ...openCodeEnv(),
+      OPENCODE_CONFIG_CONTENT: JSON.stringify(buildOpenCodeConfig(input)),
       LLM_RUN_KEY: input.runKey,
     };
 
@@ -375,42 +237,31 @@ export class OpenCodeRunner implements AgentRunner {
     }
     const stdout = redactSecret(proc.stdout, input.runKey);
     const stderr = redactSecret(proc.stderr, input.runKey);
+    const errorMessage = (text: string) => truncateHeadTail(redactSecret(text, input.runKey), MAX_ERROR_MESSAGE_CHARS);
     const errors = openCodeErrors(stdout);
     const tokenLimit = errors.find(e => e.code === TOKEN_LIMIT_REACHED_CODE);
+    const tokenLimitReached = () =>
+      ApplicationFailure.nonRetryable(
+        errorMessage(tokenLimit?.message || 'token limit reached for this run'),
+        'TokenLimitReached',
+      );
     if (proc.code !== 0) {
-      if (tokenLimit) {
-        const message = truncateHeadTail(
-          redactSecret(tokenLimit.message || 'token limit reached for this run', input.runKey),
-          MAX_ERROR_MESSAGE_CHARS,
-        );
-        throw ApplicationFailure.nonRetryable(message, 'TokenLimitReached');
-      }
-      const parts: string[] = [];
-      if (errors.length > 0) {
-        parts.push(`errors: ${errors.map(formatOpenCodeError).join(' | ')}`);
-      }
+      if (tokenLimit) throw tokenLimitReached();
       const stderrTail = streamTail(stderr);
-      if (stderrTail) parts.push(`stderr: ${stderrTail}`);
-      if (errors.length === 0) {
-        const stdoutTail = streamTail(stdout);
-        if (stdoutTail) parts.push(`stdout: ${stdoutTail}`);
-      }
-      const detail = truncateHeadTail(redactSecret(parts.join('; '), input.runKey), MAX_ERROR_MESSAGE_CHARS);
-      throw new Error(`opencode exited ${proc.code}: ${detail}`);
+      const stdoutTail = streamTail(stdout);
+      const parts = [
+        ...(errors.length > 0 ? [`errors: ${errors.map(formatOpenCodeError).join(' | ')}`] : []),
+        ...(stderrTail ? [`stderr: ${stderrTail}`] : []),
+        ...(errors.length === 0 && stdoutTail ? [`stdout: ${stdoutTail}`] : []),
+      ];
+      throw new Error(`opencode exited ${proc.code}: ${errorMessage(parts.join('; '))}`);
     }
     let answer: string;
     try {
       answer = parseOpenCode(stdout);
     } catch (error) {
-      if (tokenLimit) {
-        const message = truncateHeadTail(
-          redactSecret(tokenLimit.message || 'token limit reached for this run', input.runKey),
-          MAX_ERROR_MESSAGE_CHARS,
-        );
-        throw ApplicationFailure.nonRetryable(message, 'TokenLimitReached');
-      }
-      const message = redactSecret(error instanceof Error ? error.message : String(error), input.runKey);
-      throw new Error(truncateHeadTail(message, MAX_ERROR_MESSAGE_CHARS));
+      if (tokenLimit) throw tokenLimitReached();
+      throw new Error(errorMessage(error instanceof Error ? error.message : String(error)));
     }
     const writes = input.role === 'coder';
     const sessionId = extractSessionId(stdout) ?? input.sessionId;

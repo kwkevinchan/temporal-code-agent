@@ -1,0 +1,102 @@
+import { messageOf } from '../shared/errorMessage';
+import { WorkflowFailure } from '../shared/workflowFailure';
+import {
+  collectConfirmedWorkflowTargets,
+  normalizeDelegationLimits,
+  resolvePlanExpiresAt,
+  validateStepDefinition,
+  type DelegationBrief,
+  type DelegationLimits,
+  type DelegationStep,
+  type DelegationTarget,
+  type DelegationWorkflowInput,
+} from './types';
+
+/** A checked delegation input with its limits frozen. */
+export type DelegationPlan = {
+  owner: string;
+  workspaceKey: string;
+  brief: DelegationBrief;
+  limits: DelegationLimits;
+  expiresAt: number;
+  steps: DelegationStep[];
+  /** Workflow targets a person confirmed. Steps an agent adds may only use these. */
+  confirmedTargets: Record<string, DelegationTarget>;
+};
+
+export function readDelegationPlan(input: DelegationWorkflowInput, nowMs: number): DelegationPlan {
+  if (!input || typeof input !== 'object') throw invalidInput('delegation input must be an object');
+  const owner = typeof input.owner === 'string' ? input.owner.trim() : '';
+  const workspaceKey = typeof input.workspaceKey === 'string' ? input.workspaceKey.trim() : '';
+  if (!owner) throw invalidInput('owner is required');
+  if (!workspaceKey) throw invalidInput('workspaceKey is required');
+  const { brief } = input;
+  if (!brief || typeof brief.instructions !== 'string' || !brief.instructions.trim()) {
+    throw invalidInput('brief.instructions is required');
+  }
+  const { limits, expiresAt } = readLimits(input, nowMs);
+  const steps = readSteps(input.steps, limits);
+  const delivery = input.resultDelivery;
+  if (delivery && overridesBackstageUrl(delivery)) {
+    throw invalidInput('resultDelivery cannot override orchestrator backstageBaseUrl or backstageAuthUrl');
+  }
+  return {
+    owner,
+    workspaceKey,
+    brief,
+    limits,
+    expiresAt,
+    steps,
+    confirmedTargets: collectConfirmedWorkflowTargets(steps),
+  };
+}
+
+/** The Backstage URLs come only from the orchestrator configuration. */
+export function overridesBackstageUrl(delivery: object): boolean {
+  const { backstageBaseUrl, backstageAuthUrl } = delivery as Record<string, unknown>;
+  return backstageBaseUrl !== undefined || backstageAuthUrl !== undefined;
+}
+
+function invalidInput(message: string): WorkflowFailure {
+  return new WorkflowFailure(message, 'InvalidDelegationInput');
+}
+
+function readLimits(input: DelegationWorkflowInput, nowMs: number): { limits: DelegationLimits; expiresAt: number } {
+  try {
+    return { limits: normalizeDelegationLimits(input.limits), expiresAt: resolvePlanExpiresAt(input, nowMs) };
+  } catch (error) {
+    throw invalidInput(messageOf(error));
+  }
+}
+
+function readSteps(rawSteps: unknown, limits: DelegationLimits): DelegationStep[] {
+  if (!Array.isArray(rawSteps) || rawSteps.length === 0) throw invalidInput('steps must be a non-empty array');
+  if (rawSteps.length > limits.maxSteps) {
+    throw new WorkflowFailure(
+      `plan has ${rawSteps.length} steps, exceeding maxSteps (${limits.maxSteps})`,
+      'StepBudgetExceeded',
+    );
+  }
+  const steps: DelegationStep[] = [];
+  for (const rawStep of rawSteps) {
+    const step = parseStep(rawStep, limits, 'InvalidDelegationPlan');
+    if (steps.some(({ id }) => id === step.id)) {
+      throw new WorkflowFailure(`duplicate step id "${step.id}"`, 'InvalidDelegationPlan');
+    }
+    steps.push(step);
+  }
+  return steps;
+}
+
+/** Reads a step that an agent wants to add. It needs a Definition of Done and an entity ref. */
+export function parseSelfAddedStep(step: object, limits: DelegationLimits): DelegationStep {
+  return parseStep({ ...step, selfAdded: true }, limits, 'InvalidStep');
+}
+
+function parseStep(step: unknown, limits: DelegationLimits, failureType: string): DelegationStep {
+  try {
+    return validateStepDefinition(step, limits);
+  } catch (error) {
+    throw new WorkflowFailure(messageOf(error), failureType);
+  }
+}

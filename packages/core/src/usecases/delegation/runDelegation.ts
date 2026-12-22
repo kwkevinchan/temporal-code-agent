@@ -1,0 +1,185 @@
+import { readDelegationPlan } from '../../domain/delegation/plan';
+import {
+  DEFAULT_PLAN_TTL_MS,
+  type DelegationFinalResult,
+  type DelegationStep,
+  type DelegationWorkflowInput,
+} from '../../domain/delegation/types';
+import { messageOf } from '../../domain/shared/errorMessage';
+import { isRecord } from '../../domain/shared/record';
+import { WorkflowFailure } from '../../domain/shared/workflowFailure';
+import { isWorkspaceLostError } from '../../domain/workspace/types';
+import type { DelegationRuntime } from '../ports/workflowRuntime';
+import { registerDelegationHandlers } from './delegationMessages';
+import { DelegationRun, RUN_KEY_TTL_SECONDS, stepOutcome, type DelegationDeps, type Ending } from './delegationRun';
+import { finalizeDelegationChain } from './finalizeChain';
+import { waitForStepApproval } from './stepApprovalWait';
+import { runStep } from './stepRunner';
+
+const EXECUTION_TIMEOUT: Ending = { status: 'timed_out', reason: 'execution_timeout' };
+const PLAN_EXPIRED: Ending = { status: 'expired', reason: 'plan_expired' };
+
+/**
+ * The delegation workflow: waits for a quota slot, then runs the confirmed
+ * steps one after the other in one shared workspace.
+ *
+ * The order of activity calls, timers and waits is part of the replay
+ * contract: a change breaks delegations that are already in flight.
+ */
+export async function runDelegation(
+  input: DelegationWorkflowInput,
+  deps: DelegationDeps,
+  runtime: DelegationRuntime,
+  info: { workflowId: string; runId: string; taskQueue: string },
+): Promise<DelegationFinalResult> {
+  const plan = readDelegationPlan(input, runtime.now());
+  const run = new DelegationRun(input, plan, deps, runtime, info);
+  registerDelegationHandlers(run);
+  try {
+    await verifyOwner(run);
+    run.ending = await waitForQuota(run);
+    if (!run.ending) {
+      await run.workspace.acquire(input.workspace?.workspaceId);
+      run.ending = await runSteps(run);
+    }
+  } catch (error) {
+    if (runtime.isCancellation(error)) {
+      run.ending = { status: 'cancelled', reason: 'workflow_cancelled' };
+      await finalizeDelegationChain(run);
+      throw error;
+    }
+    run.ending = { status: 'failed', reason: failureTypeOf(error) ?? messageOf(error) };
+  }
+  return finalizeDelegationChain(run);
+}
+
+/** Checks the grant and stores the encrypted offline token. The workflow only ever sees ciphertext. */
+async function verifyOwner(run: DelegationRun): Promise<void> {
+  const { deps, input, plan, runId, workflowId } = run;
+  const { limits, owner } = plan;
+  const { approvedBy, grant, requestedBy, ticket } = input.delegation ?? {};
+  const verified = await deps.orchestrator.verifyGrant({
+    grant,
+    requestedBy: requestedBy ?? owner,
+    approvedBy,
+    workflowId,
+    runId,
+  });
+  run.verified = verified.verified === true;
+  if (verified.verified && verified.requestedBy && verified.requestedBy !== owner) {
+    throw new WorkflowFailure(
+      `verified grant requestedBy "${verified.requestedBy}" does not match owner "${owner}"`,
+      'DelegationOwnerMismatch',
+    );
+  }
+  if (!ticket) return;
+  const longestRunMs = DEFAULT_PLAN_TTL_MS + limits.maxExecutionMs + limits.approvalTimeoutMs;
+  const { accepted } = await deps.orchestrator.acceptDelegationAuth({
+    runId,
+    workflowId,
+    verified: run.verified,
+    owner,
+    ticket,
+    maxTokens: limits.maxTokens,
+    ttlSeconds: Math.max(RUN_KEY_TTL_SECONDS, Math.ceil(longestRunMs / 1000)),
+  });
+  run.authAccepted = accepted;
+}
+
+/** Waits for a slot until the plan expires. A chain that is exempt starts at once. */
+async function waitForQuota(run: DelegationRun): Promise<Ending | undefined> {
+  const { plan, quota, runtime, taskQueue } = run;
+  const { limits, owner } = plan;
+  if (runtime.now() >= plan.expiresAt) return PLAN_EXPIRED;
+  if (quota.exempt) return undefined;
+  await run.deps.orchestrator.requestQuotaSlot({
+    quotaWorkflowId: quota.workflowId,
+    owner,
+    ...(quota.maxConcurrent !== undefined ? { maxConcurrent: quota.maxConcurrent } : {}),
+    delegationWorkflowId: run.workflowId,
+    taskQueue,
+  });
+  run.quotaRequested = true;
+  await runtime.condition(
+    () => run.quotaGranted || run.stopRequested !== undefined,
+    Math.max(0, plan.expiresAt - runtime.now()),
+  );
+  run.queuedForQuota = false;
+  if (run.stopped) return run.stopped;
+  if (!run.quotaGranted) return PLAN_EXPIRED;
+  run.status = 'running';
+  await run.extendRunExpiry(limits.maxExecutionMs + limits.approvalTimeoutMs);
+  return undefined;
+}
+
+/** Runs the steps in order, including steps added on the way. */
+async function runSteps(run: DelegationRun): Promise<Ending | undefined> {
+  const { outcomes, steps, usage } = run;
+  for (let index = 0; index < steps.length; index++) {
+    run.currentStepIndex = index;
+    const step = steps[index];
+    const blocked = run.stopped ?? usage.overBudget;
+    if (blocked) return blocked;
+    if (usage.remainingExecutionMs <= 0) return EXECUTION_TIMEOUT;
+    if (step.requiresApproval) {
+      const approval = await approveStep(run, step);
+      if (approval === 'rejected') continue;
+      if (approval !== 'approved') return approval;
+    }
+    const ending = await executeStep(run, step, index);
+    if (ending) return ending;
+  }
+  return outcomes.at(-1)?.status === 'failed' ? { status: 'failed', reason: 'step_failed' } : undefined;
+}
+
+async function approveStep(run: DelegationRun, step: DelegationStep): Promise<'approved' | 'rejected' | Ending> {
+  const decision = await waitForStepApproval(run, step);
+  if (decision === 'stopped') return run.stopped!;
+  if (decision === 'timeout') return { status: 'timed_out', reason: 'approval_timeout' };
+  // Restore the normal short lease TTL now that active execution is resuming.
+  await run.workspace.heartbeat();
+  const reason = run.approvalDecision?.reason;
+  run.approvalDecision = undefined;
+  if (decision === 'approve') return 'approved';
+  run.outcomes.push(stepOutcome(step, { status: 'rejected', summary: reason ?? 'rejected by approver' }));
+  return 'rejected';
+}
+
+/** Runs one step and records its outcome. A failed step ends the chain only for the reasons below. */
+async function executeStep(run: DelegationRun, step: DelegationStep, index: number): Promise<Ending | undefined> {
+  const { outcomes, plan, runtime, usage } = run;
+  const attempt = await runStep(run, step, index);
+  if ('outcome' in attempt) {
+    outcomes.push(attempt.outcome);
+    run.consecutiveFailures = 0;
+    return usage.overBudget;
+  }
+
+  const { durationMs, error, timedOut } = attempt;
+  const recordFailure = (message: string) =>
+    outcomes.push(stepOutcome(step, { status: 'failed', error: message, durationMs }));
+  if (timedOut) {
+    recordFailure('execution timeout reached');
+    return EXECUTION_TIMEOUT;
+  }
+  if (run.stopped) return run.stopped;
+  if (runtime.isCancellation(error)) throw error;
+  if (isWorkspaceLostError(error)) {
+    run.lostWorktreeStepId = step.id;
+    recordFailure(`workspace_lost at step "${step.id}": ${messageOf(error)}`);
+    return { status: 'failed', reason: 'workspace_lost' };
+  }
+  recordFailure(messageOf(error));
+  run.consecutiveFailures += 1;
+  if (run.consecutiveFailures < plan.limits.circuitBreakerThreshold) return undefined;
+  run.circuitBreakerTrippedAt = runtime.now();
+  return { status: 'failed', reason: 'circuit_breaker' };
+}
+
+/** The Temporal failure type of an error or of its cause. */
+function failureTypeOf(error: unknown): string | undefined {
+  if (!error || typeof error !== 'object') return undefined;
+  const { cause, type } = error as { type?: unknown; cause?: unknown };
+  const candidates = [type, isRecord(cause) ? cause.type : undefined];
+  return candidates.find((item): item is string => typeof item === 'string' && item !== '');
+}

@@ -4,113 +4,113 @@
   "private": true,
   "license": "Apache-2.0",
   "type": "commonjs",
-  "main": "dist/main.js",
-  "types": "dist/main.d.ts",
+  "main": "dist/infra/startOrchestrator.js",
+  "types": "dist/infra/startOrchestrator.d.ts",
   "exports": {
     ".": {
-      "types": "./dist/main.d.ts",
-      "default": "./dist/main.js"
+      "types": "./dist/infra/startOrchestrator.d.ts",
+      "default": "./dist/infra/startOrchestrator.js"
     },
     "./config": {
-      "types": "./dist/config.d.ts",
-      "default": "./dist/config.js"
+      "types": "./dist/adapters/env-config/configEntry.d.ts",
+      "default": "./dist/adapters/env-config/configEntry.js"
     },
     "./truncate": {
-      "types": "./dist/truncate.d.ts",
-      "default": "./dist/truncate.js"
+      "types": "./dist/domain/shared/truncate.d.ts",
+      "default": "./dist/domain/shared/truncate.js"
     },
     "./provider": {
-      "types": "./dist/sandbox/provider.d.ts",
-      "default": "./dist/sandbox/provider.js"
+      "types": "./dist/usecases/ports/sandboxProvider.d.ts",
+      "default": "./dist/usecases/ports/sandboxProvider.js"
     },
     "./agentRunner": {
-      "types": "./dist/sandbox/agentRunner.d.ts",
-      "default": "./dist/sandbox/agentRunner.js"
+      "types": "./dist/usecases/ports/agentRunner.d.ts",
+      "default": "./dist/usecases/ports/agentRunner.js"
     },
     "./codeAgent": {
-      "types": "./dist/codeAgent.d.ts",
-      "default": "./dist/codeAgent.js"
+      "types": "./dist/adapters/temporal-workflow/codeAgentEntry.d.ts",
+      "default": "./dist/adapters/temporal-workflow/codeAgentEntry.js"
     },
     "./workflows": {
-      "types": "./dist/workflows.d.ts",
-      "default": "./dist/workflows.js"
+      "types": "./dist/adapters/temporal-workflow/workflowBindings.d.ts",
+      "default": "./dist/adapters/temporal-workflow/workflowBindings.js"
     },
     "./grant": {
-      "types": "./dist/orchestrator/grant.d.ts",
-      "default": "./dist/orchestrator/grant.js"
+      "types": "./dist/adapters/grant/grantEnv.d.ts",
+      "default": "./dist/adapters/grant/grantEnv.js"
     },
     "./activities": {
-      "types": "./dist/orchestrator/activities.d.ts",
-      "default": "./dist/orchestrator/activities.js"
+      "types": "./dist/adapters/temporal-activities/index.d.ts",
+      "default": "./dist/adapters/temporal-activities/index.js"
     },
     "./tokenExchange": {
-      "types": "./dist/orchestrator/mcp/tokenExchange.d.ts",
-      "default": "./dist/orchestrator/mcp/tokenExchange.js"
+      "types": "./dist/adapters/token-exchange/tokenExchangeService.d.ts",
+      "default": "./dist/adapters/token-exchange/tokenExchangeService.js"
     },
     "./ticket": {
-      "types": "./dist/orchestrator/mcp/ticket.d.ts",
-      "default": "./dist/orchestrator/mcp/ticket.js"
+      "types": "./dist/adapters/token-exchange/ticket.d.ts",
+      "default": "./dist/adapters/token-exchange/ticket.js"
     },
     "./workspaceTypes": {
-      "types": "./dist/workspaceTypes.d.ts",
-      "default": "./dist/workspaceTypes.js"
+      "types": "./dist/domain/workspace/types.d.ts",
+      "default": "./dist/domain/workspace/types.js"
     },
     "./workspace": {
-      "types": "./dist/orchestrator/workspace.d.ts",
-      "default": "./dist/orchestrator/workspace.js"
+      "types": "./dist/adapters/env-config/workspaceEntry.d.ts",
+      "default": "./dist/adapters/env-config/workspaceEntry.js"
     },
     "./delegation": {
-      "types": "./dist/delegation.d.ts",
-      "default": "./dist/delegation.js"
+      "types": "./dist/adapters/temporal-workflow/delegationEntry.d.ts",
+      "default": "./dist/adapters/temporal-workflow/delegationEntry.js"
     },
     "./delegationTypes": {
-      "types": "./dist/delegationTypes.d.ts",
-      "default": "./dist/delegationTypes.js"
+      "types": "./dist/adapters/temporal-workflow/delegationTypesEntry.d.ts",
+      "default": "./dist/adapters/temporal-workflow/delegationTypesEntry.js"
     },
     "./userQuota": {
-      "types": "./dist/userQuota.d.ts",
-      "default": "./dist/userQuota.js"
+      "types": "./dist/adapters/temporal-workflow/userQuotaEntry.d.ts",
+      "default": "./dist/adapters/temporal-workflow/userQuotaEntry.js"
     },
     "./contractValidator": {
-      "types": "./dist/contractValidator.d.ts",
-      "default": "./dist/contractValidator.js"
+      "types": "./dist/domain/contracts/contractValidator.d.ts",
+      "default": "./dist/domain/contracts/contractValidator.js"
     },
     "./delegationActivities": {
-      "types": "./dist/orchestrator/delegationActivities.d.ts",
-      "default": "./dist/orchestrator/delegationActivities.js"
+      "types": "./dist/adapters/temporal-activities/delegation.d.ts",
+      "default": "./dist/adapters/temporal-activities/delegation.js"
     },
     "./main": {
-      "types": "./dist/main.d.ts",
-      "default": "./dist/main.js"
+      "types": "./dist/infra/startOrchestrator.d.ts",
+      "default": "./dist/infra/startOrchestrator.js"
     }
   },
   "typesVersions": {
     "*": {
-      "config": ["dist/config.d.ts"],
-      "truncate": ["dist/truncate.d.ts"],
-      "provider": ["dist/sandbox/provider.d.ts"],
-      "agentRunner": ["dist/sandbox/agentRunner.d.ts"],
-      "codeAgent": ["dist/codeAgent.d.ts"],
-      "workflows": ["dist/workflows.d.ts"],
-      "grant": ["dist/orchestrator/grant.d.ts"],
-      "activities": ["dist/orchestrator/activities.d.ts"],
-      "tokenExchange": ["dist/orchestrator/mcp/tokenExchange.d.ts"],
-      "ticket": ["dist/orchestrator/mcp/ticket.d.ts"],
-      "workspaceTypes": ["dist/workspaceTypes.d.ts"],
-      "workspace": ["dist/orchestrator/workspace.d.ts"],
-      "delegation": ["dist/delegation.d.ts"],
-      "delegationTypes": ["dist/delegationTypes.d.ts"],
-      "userQuota": ["dist/userQuota.d.ts"],
-      "contractValidator": ["dist/contractValidator.d.ts"],
-      "delegationActivities": ["dist/orchestrator/delegationActivities.d.ts"],
-      "main": ["dist/main.d.ts"]
+      "config": ["dist/adapters/env-config/configEntry.d.ts"],
+      "truncate": ["dist/domain/shared/truncate.d.ts"],
+      "provider": ["dist/usecases/ports/sandboxProvider.d.ts"],
+      "agentRunner": ["dist/usecases/ports/agentRunner.d.ts"],
+      "codeAgent": ["dist/adapters/temporal-workflow/codeAgentEntry.d.ts"],
+      "workflows": ["dist/adapters/temporal-workflow/workflowBindings.d.ts"],
+      "grant": ["dist/adapters/grant/grantEnv.d.ts"],
+      "activities": ["dist/adapters/temporal-activities/index.d.ts"],
+      "tokenExchange": ["dist/adapters/token-exchange/tokenExchangeService.d.ts"],
+      "ticket": ["dist/adapters/token-exchange/ticket.d.ts"],
+      "workspaceTypes": ["dist/domain/workspace/types.d.ts"],
+      "workspace": ["dist/adapters/env-config/workspaceEntry.d.ts"],
+      "delegation": ["dist/adapters/temporal-workflow/delegationEntry.d.ts"],
+      "delegationTypes": ["dist/adapters/temporal-workflow/delegationTypesEntry.d.ts"],
+      "userQuota": ["dist/adapters/temporal-workflow/userQuotaEntry.d.ts"],
+      "contractValidator": ["dist/domain/contracts/contractValidator.d.ts"],
+      "delegationActivities": ["dist/adapters/temporal-activities/delegation.d.ts"],
+      "main": ["dist/infra/startOrchestrator.d.ts"]
     }
   },
   "scripts": {
     "build": "tsc -b",
     "typecheck": "tsc --noEmit",
     "test": "node --test --test-timeout=120000 \"dist/**/*.test.js\" && node --test --test-timeout=120000 \"test/**/*.contract.test.mjs\"",
-    "start": "node dist/main.js"
+    "start": "node dist/infra/startOrchestrator.js"
   },
   "dependencies": {
     "@temporalio/activity": "~1.24.0",

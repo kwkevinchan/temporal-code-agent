@@ -117,6 +117,21 @@ npm test
 npm run check:boundaries
 ```
 
+### Where New Code Goes
+
+Source files in `packages/core/src` belong to one of four layers. A layer only imports from the layers after it: `infra → adapters → usecases → domain`.
+
+| You add | Put it in |
+|---|---|
+| A rule without I/O (validation, limits, state changes) | `domain/<topic>/` |
+| A flow that calls activities, stores, or other systems | `usecases/<flow>/`, with its external calls behind a type in `usecases/ports/` |
+| Code that calls Git, an HTTP API, a database, or Temporal | the matching `adapters/<system>/` |
+| An environment variable | `adapters/env-config/`, and `docs/configuration.md` |
+| A Temporal message | `adapters/temporal-workflow/messages.ts` |
+| Startup wiring | `infra/startOrchestrator.ts` |
+
+`domain` and `usecases` do not import `node:*` or `@temporalio/*`, because they also run inside the Temporal workflow sandbox. Each module folder has a `README.md` with its files and allowed imports. See [Architecture](./docs/architecture.md).
+
 ## License
 
 [Apache-2.0](./LICENSE)

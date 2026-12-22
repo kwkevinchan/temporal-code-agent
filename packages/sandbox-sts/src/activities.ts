@@ -21,26 +21,18 @@ import {
 } from '@temporal-code-agent/core/config';
 import { truncateHeadTail } from '@temporal-code-agent/core/truncate';
 import { isWorkspaceError } from '@temporal-code-agent/core/workspaceTypes';
-import type { AgentRunner } from '@temporal-code-agent/core/agentRunner';
+import type { AgentRunResult, AgentRunner } from '@temporal-code-agent/core/agentRunner';
+import { withLock } from './fileLock';
+import { MEMORY_PATH, QUESTION_PATH, isGitDirectory } from './git';
 import { createAgentRunner } from './openCodeRunner';
+import { startLeaseHeartbeat, uploadPatchFile, uploadSnapshotArchive } from './orchestratorHttp';
+import { lockFile } from './paths';
+import { syncReferenceRepos } from './refRepos';
 import { packWorkspaceSnapshot } from './snapshot';
 import { runVerify } from './verify';
-import {
-  changedFiles,
-  cleanupWorktree,
-  isGitDirectory,
-  lockFile,
-  prepare,
-  syncReferenceRepos,
-  touch,
-  withLock,
-  writePatchFile,
-  type WrittenPatch,
-} from './workspace';
+import { changedFiles, cleanupWorktree, prepare, touch, writePatchFile } from './workspace';
 
 const DEFAULT_HEARTBEAT_MS = Number(process.env.HEARTBEAT_MS ?? 30_000);
-const QUESTION_REL = '.code-agent/question.md';
-const MEMORY_REL = '.code-agent/memory.md';
 
 async function readAndDeleteSidecar(workdir: string, rel: string, maxChars: number): Promise<string | undefined> {
   const file = join(workdir, rel);
@@ -55,14 +47,6 @@ async function readAndDeleteSidecar(workdir: string, rel: string, maxChars: numb
   const trimmed = text.trim();
   if (!trimmed) return undefined;
   return truncateHeadTail(trimmed, maxChars);
-}
-
-async function readAndDeleteQuestion(workdir: string): Promise<string | undefined> {
-  return readAndDeleteSidecar(workdir, QUESTION_REL, MAX_QUESTION_CHARS);
-}
-
-async function readAndDeleteMemory(workdir: string): Promise<string | undefined> {
-  return readAndDeleteSidecar(workdir, MEMORY_REL, MAX_MEMORY_CANDIDATE_CHARS);
 }
 
 async function ensureWorktreeExists(workdir: string): Promise<void> {
@@ -91,65 +75,6 @@ export type SandboxActivitiesDeps = {
   exportSession?: (sessionId: string) => Promise<string>;
 };
 
-async function uploadPatchFile(input: RunAgentInput, patch: WrittenPatch): Promise<PatchRef> {
-  const response = await fetch(`${input.llmBaseUrl.replace(/\/v1\/?$/, '')}/patches`, {
-    method: 'POST',
-    headers: {
-      'content-type': 'application/octet-stream',
-      authorization: `Bearer ${input.runKey}`,
-    },
-    body: await readFile(patch.filePath),
-  });
-  if (!response.ok) {
-    throw new Error(
-      `patch upload failed: ${response.status} ${truncateHeadTail((await response.text()).trim(), 300)}`,
-    );
-  }
-  const ref = (await response.json()) as PatchRef;
-  if (ref.bytes !== patch.bytes || ref.sha256 !== patch.sha256) {
-    throw new Error('uploaded patch metadata mismatch');
-  }
-  return ref;
-}
-
-async function uploadSnapshotArchive(
-  input: SnapshotWorkspaceInput,
-  archive: Buffer,
-): Promise<PatchRef> {
-  const response = await fetch(input.snapshotUploadUrl, {
-    method: 'POST',
-    headers: {
-      'content-type': 'application/gzip',
-      authorization: `Bearer ${input.runKey}`,
-      'x-workspace-lease-id': input.leaseId,
-    },
-    body: new Uint8Array(archive),
-  });
-  if (!response.ok) {
-    const rawText = (await response.text()).trim();
-    let code: string | undefined;
-    let message = rawText;
-    try {
-      const parsed = JSON.parse(rawText) as { error?: { code?: unknown; message?: unknown } };
-      if (typeof parsed?.error?.code === 'string') code = parsed.error.code;
-      if (typeof parsed?.error?.message === 'string') message = parsed.error.message;
-    } catch {
-      // keep raw text
-    }
-    if (response.status === 413 || code === 'snapshot_too_large') {
-      throw ApplicationFailure.nonRetryable(
-        truncateHeadTail(message || 'workspace snapshot exceeds size limit', 300),
-        'snapshot_too_large',
-      );
-    }
-    if (code && code.startsWith('workspace_')) {
-      throw ApplicationFailure.nonRetryable(truncateHeadTail(message, 300), code);
-    }
-    throw new Error(`workspace snapshot upload failed: ${response.status} ${truncateHeadTail(message, 300)}`);
-  }
-  return (await response.json()) as PatchRef;
-}
-
 /**
  * Starts the periodic Temporal activity heartbeat, the immediate `queued` beat,
  * and (when a workspace lease is attached) a periodic HTTP lease heartbeat to
@@ -161,42 +86,59 @@ function startHeartbeat(
   phase: string,
   everyMs: number,
   workspaceLease?: WorkspaceActivityLease,
-) {
-  let timer: ReturnType<typeof setInterval> | undefined;
-  if (context) {
-    timer = setInterval(() => context.heartbeat(phase), everyMs);
-    if (typeof timer.unref === 'function') timer.unref();
-    context.heartbeat('queued');
-  }
-
-  let leaseTimer: ReturnType<typeof setInterval> | undefined;
-  let leaseController: AbortController | undefined;
-  if (workspaceLease?.heartbeatUrl && workspaceLease.leaseId && workspaceLease.runKey) {
-    leaseController = new AbortController();
-    const leaseEveryMs = Math.max(50, workspaceLease.intervalMs || everyMs);
-    const sendLeaseBeat = () => {
-      void fetch(workspaceLease.heartbeatUrl, {
-        method: 'POST',
-        headers: {
-          authorization: `Bearer ${workspaceLease.runKey}`,
-          'x-workspace-lease-id': workspaceLease.leaseId,
-        },
-        signal: leaseController?.signal,
-      }).catch(() => {});
-    };
-    leaseTimer = setInterval(sendLeaseBeat, leaseEveryMs);
-    if (typeof leaseTimer.unref === 'function') leaseTimer.unref();
-  }
-
+): () => void {
+  const timer = context && setInterval(() => context.heartbeat(phase), everyMs);
+  timer?.unref();
+  context?.heartbeat('queued');
+  const stopLeaseHeartbeat = startLeaseHeartbeat(workspaceLease, everyMs);
   return () => {
-    if (timer) clearInterval(timer);
-    if (leaseTimer) clearInterval(leaseTimer);
-    leaseController?.abort();
+    clearInterval(timer);
+    stopLeaseHeartbeat();
   };
+}
+
+/** Reports a `WorkspaceError` to Temporal as a non-retryable failure typed by its code. */
+async function withWorkspaceErrors<T>(run: () => Promise<T>): Promise<T> {
+  try {
+    return await run();
+  } catch (error) {
+    if (isWorkspaceError(error)) throw ApplicationFailure.nonRetryable(error.message, error.code);
+    throw error;
+  }
 }
 
 function spawnQuiet(cmd: string, args: string[]) {
   return new Promise<void>(resolve => spawn(cmd, args, { stdio: 'ignore' }).on('close', () => resolve()));
+}
+
+/** Collects what a coder run leaves behind: shell log, sidecar files, and the uploaded patch. */
+async function collectCoderResult(input: RunAgentInput, run: AgentRunResult, gitRepo: boolean) {
+  const question = await readAndDeleteSidecar(input.path, QUESTION_PATH, MAX_QUESTION_CHARS);
+  const memoryCandidates = repoMemoryEnabled()
+    ? await readAndDeleteSidecar(input.path, MEMORY_PATH, MAX_MEMORY_CANDIDATE_CHARS)
+    : undefined;
+  return {
+    artifacts: run.bashLog.map(line => ({ name: 'bash', description: line })),
+    ...(gitRepo ? await uploadChanges(input) : {}),
+    ...(question ? { question } : {}),
+    ...(memoryCandidates ? { memoryCandidates } : {}),
+  };
+}
+
+async function uploadChanges(input: RunAgentInput): Promise<{ patchRef?: PatchRef }> {
+  const maxPatchBytes = parseMaxPatchBytes(process.env.MAX_PATCH_BYTES);
+  const patch = await writePatchFile(input.path, `${input.path}.patch`, maxPatchBytes);
+  if (!patch) return {};
+  try {
+    return { patchRef: await uploadPatchFile(input, patch) };
+  } finally {
+    await rm(patch.filePath, { force: true }).catch(() => {});
+  }
+}
+
+async function assertUnchanged(workdir: string): Promise<void> {
+  const changed = await changedFiles(workdir);
+  if (changed.length > 0) throw new Error(`a read-only run changed files: ${changed.slice(0, 5).join(', ')}`);
 }
 
 /**
@@ -210,6 +152,27 @@ export function createSandboxActivities(deps: SandboxActivitiesDeps = {}) {
   const getContext = deps.getContext ?? (() => Context.current());
   const resolveLockFile = deps.lockFilePath ?? lockFile;
 
+  /**
+   * Runs one step in an existing worktree with heartbeats. The step gets a
+   * `locked` helper: tasks with the same workspaceKey queue on that flock.
+   */
+  async function inWorktree<T>(
+    input: { path: string; workspaceKey: string; workspaceLease?: WorkspaceActivityLease },
+    phase: string,
+    step: (locked: <R>(fn: () => Promise<R>) => Promise<R>, signal: AbortSignal) => Promise<T>,
+  ): Promise<T> {
+    const context = getContext();
+    const signal = context.cancellationSignal;
+    const stopHeartbeat = startHeartbeat(context, phase, heartbeatMs, input.workspaceLease);
+    try {
+      await ensureWorktreeExists(input.path);
+      return await step(fn => withLock(resolveLockFile(input.workspaceKey), fn, signal), signal);
+    } finally {
+      stopHeartbeat();
+      await touch(input.path).catch(() => {});
+    }
+  }
+
   return {
     async prepareWorkspace(input: PrepareInput): Promise<Prepared> {
       let context: ActivityContextLike | undefined;
@@ -220,12 +183,7 @@ export function createSandboxActivities(deps: SandboxActivitiesDeps = {}) {
       }
       const stopHeartbeat = startHeartbeat(context, 'preparing', heartbeatMs, input.workspaceLease);
       try {
-        return await prepare(input);
-      } catch (error) {
-        if (isWorkspaceError(error)) {
-          throw ApplicationFailure.nonRetryable(error.message, error.code);
-        }
-        throw error;
+        return await withWorkspaceErrors(() => prepare(input));
       } finally {
         stopHeartbeat();
       }
@@ -236,13 +194,9 @@ export function createSandboxActivities(deps: SandboxActivitiesDeps = {}) {
     },
 
     async snapshotWorkspace(input: SnapshotWorkspaceInput): Promise<SnapshotWorkspaceResult> {
-      const context = getContext();
-      const stopHeartbeat = startHeartbeat(context, 'snapshotting', heartbeatMs, input.workspaceLease);
-      try {
-        await ensureWorktreeExists(input.path);
-        const packed = await withLock(
-          resolveLockFile(input.workspaceKey),
-          () =>
+      return inWorktree(input, 'snapshotting', async locked => {
+        const { archive, envelope } = await withWorkspaceErrors(() =>
+          locked(() =>
             packWorkspaceSnapshot({
               workdir: input.path,
               sessionId: input.sessionId,
@@ -251,72 +205,44 @@ export function createSandboxActivities(deps: SandboxActivitiesDeps = {}) {
               maxBytes: input.maxBytes ?? parseSnapshotMaxBytes(process.env),
               ...(deps.exportSession ? { exportSession: deps.exportSession } : {}),
             }),
-          context.cancellationSignal,
+          ),
         );
-        const patchRef = await uploadSnapshotArchive(input, packed.archive);
+        const patchRef = await uploadSnapshotArchive(input, archive);
+        const opencodeSessionId = envelope.opencodeSession?.sessionId;
         return {
           patchRef,
-          kind: packed.envelope.kind,
-          ...(packed.envelope.repo ? { repo: packed.envelope.repo } : {}),
-          ...(packed.envelope.baseBranch ? { baseBranch: packed.envelope.baseBranch } : {}),
-          ...(packed.envelope.baseCommit ? { baseCommit: packed.envelope.baseCommit } : {}),
-          ...(packed.envelope.opencodeSession?.sessionId
-            ? { opencodeSessionId: packed.envelope.opencodeSession.sessionId }
-            : {}),
+          kind: envelope.kind,
+          ...(envelope.repo ? { repo: envelope.repo } : {}),
+          ...(envelope.baseBranch ? { baseBranch: envelope.baseBranch } : {}),
+          ...(envelope.baseCommit ? { baseCommit: envelope.baseCommit } : {}),
+          ...(opencodeSessionId ? { opencodeSessionId } : {}),
           compression: 'gzip',
-          createdAt: packed.envelope.createdAt,
+          createdAt: envelope.createdAt,
         };
-      } catch (error) {
-        if (isWorkspaceError(error)) {
-          throw ApplicationFailure.nonRetryable(error.message, error.code);
-        }
-        throw error;
-      } finally {
-        stopHeartbeat();
-        await touch(input.path).catch(() => {});
-      }
+      });
     },
 
     async verifyWorkspace(input: VerifyInput): Promise<VerifyResult> {
-      const context = getContext();
-      const stopHeartbeat = startHeartbeat(context, 'verifying', heartbeatMs, input.workspaceLease);
-      try {
-        await ensureWorktreeExists(input.path);
-        const result = await withLock(
-          resolveLockFile(input.workspaceKey),
-          () => runVerify(input, { signal: context.cancellationSignal }),
-          context.cancellationSignal,
-        );
-        if (context.cancellationSignal.aborted) {
+      return inWorktree(input, 'verifying', async (locked, signal) => {
+        const result = await locked(() => runVerify(input, { signal }));
+        if (signal.aborted) {
           throw ApplicationFailure.retryable('sandbox worker shutting down', 'SandboxShutdown');
         }
         return result;
-      } finally {
-        stopHeartbeat();
-        await touch(input.path).catch(() => {});
-      }
+      });
     },
 
     async runAgent(input: RunAgentInput): Promise<AgentResult> {
       const writes = input.role === 'coder';
-      const context = getContext();
-      const stopHeartbeat = startHeartbeat(context, 'running', heartbeatMs, input.workspaceLease);
-      let chmodApplied = false;
-
-      try {
-        await ensureWorktreeExists(input.path);
-
+      return inWorktree(input, 'running', async (locked, signal) => {
         // Belt and braces for a read-only run: take write permission away from the files too.
         if (!writes) {
           await chmod(input.path, 0o555);
           await spawnQuiet('chmod', ['-R', 'a-w', input.path]);
-          chmodApplied = true;
         }
-        const runner = getRunner();
-        // Same workspaceKey queues here: whoever holds the flock runs.
-        const runResult = await withLock(
-          resolveLockFile(input.workspaceKey),
-          async () => {
+        try {
+          const runner = getRunner();
+          const run = await locked(async () => {
             const refs = await syncReferenceRepos({
               workspaceKey: input.workspaceKey,
               taskId: basename(input.path),
@@ -330,54 +256,23 @@ export function createSandboxActivities(deps: SandboxActivitiesDeps = {}) {
               llmBaseUrl: input.llmBaseUrl,
               runKey: input.runKey,
               ...(input.mcpUrl ? { mcpUrl: input.mcpUrl } : {}),
-              ...(refs.enabled && refs.dir ? { refsDir: refs.dir } : {}),
+              ...(refs.dir ? { refsDir: refs.dir } : {}),
               ...(input.sessionId ? { sessionId: input.sessionId } : {}),
               maxSeconds: input.maxSeconds,
-              signal: context.cancellationSignal,
+              signal,
             });
-          },
-          context.cancellationSignal,
-        );
-        const summary = truncateHeadTail(runResult.summary, 2000);
-        const sessionMeta = runResult.sessionId ? { sessionId: runResult.sessionId } : {};
-        const gitRepo = await isGitDirectory(input.path);
-        if (writes) {
-          const artifacts = runResult.bashLog.map(line => ({ name: 'bash', description: line }));
-          const question = await readAndDeleteQuestion(input.path);
-          const memoryCandidates = repoMemoryEnabled() ? await readAndDeleteMemory(input.path) : undefined;
-          const extra = {
-            ...(question ? { question } : {}),
-            ...(memoryCandidates ? { memoryCandidates } : {}),
-            ...sessionMeta,
+          });
+          const gitRepo = await isGitDirectory(input.path);
+          if (!writes && gitRepo) await assertUnchanged(input.path);
+          return {
+            summary: truncateHeadTail(run.summary, 2000),
+            ...(writes ? await collectCoderResult(input, run, gitRepo) : { artifacts: [] }),
+            ...(run.sessionId ? { sessionId: run.sessionId } : {}),
           };
-          if (!gitRepo) {
-            return { summary, artifacts, ...extra };
-          }
-          const maxPatchBytes = parseMaxPatchBytes(process.env.MAX_PATCH_BYTES);
-          const patchPath = `${input.path}.patch`;
-          const written = await writePatchFile(input.path, patchPath, maxPatchBytes);
-          if (!written) {
-            return { summary, artifacts, ...extra };
-          }
-          try {
-            const patchRef = await uploadPatchFile(input, written);
-            return { summary, artifacts, patchRef, ...extra };
-          } finally {
-            await rm(written.filePath, { force: true }).catch(() => {});
-          }
-        }
-        if (gitRepo) {
-          const changed = await changedFiles(input.path);
-          if (changed.length > 0) throw new Error(`a read-only run changed files: ${changed.slice(0, 5).join(', ')}`);
-        }
-        return { summary, artifacts: [], ...sessionMeta };
-      } finally {
-        stopHeartbeat();
-        if (chmodApplied || writes) {
+        } finally {
           await spawnQuiet('chmod', ['-R', 'u+w', input.path]);
         }
-        await touch(input.path).catch(() => {});
-      }
+      });
     },
   };
 }

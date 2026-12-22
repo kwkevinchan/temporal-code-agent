@@ -1,0 +1,67 @@
+/** Defaults from the gateway contract. Overridable globally and per upstream. */
+export const DEFAULT_MCP_LIMITS = {
+  maxCallsPerRun: 30,
+  maxResponseBytes: 16 * 1024,
+  maxRunBytes: 256 * 1024,
+  timeoutMs: 10_000,
+} as const;
+
+export type McpLimits = {
+  maxCallsPerRun: number;
+  maxResponseBytes: number;
+  maxRunBytes: number;
+  timeoutMs: number;
+};
+
+/**
+ * Upstream names are a single path segment. `__` is the tool-name separator,
+ * so it cannot appear in a name.
+ */
+export const UPSTREAM_NAME_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
+
+export const TOOL_PREFIX_SEPARATOR = '__';
+
+/** Hard ceilings so a config file cannot ask the process to buffer unbounded bodies. */
+export const MCP_LIMIT_CEILINGS: McpLimits = {
+  maxCallsPerRun: 10_000,
+  maxResponseBytes: 8 * 1024 * 1024,
+  maxRunBytes: 32 * 1024 * 1024,
+  timeoutMs: 120_000,
+};
+
+export const DEFAULT_MAX_MCP_REQUEST_BYTES = 1024 * 1024;
+
+export const MCP_PROTOCOL_VERSION = '2025-06-18';
+
+export type ToolAnnotations = {
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+};
+
+/**
+ * A tool is a write when its name is in `writeTools`, or when the upstream
+ * annotations explicitly set `readOnlyHint: false` or `destructiveHint: true`.
+ * Missing annotations are not treated as a write: many servers omit them.
+ */
+export function isWriteTool(
+  toolName: string,
+  annotations: ToolAnnotations | undefined,
+  writeTools: readonly string[],
+): boolean {
+  const annotatedAsWrite = annotations?.readOnlyHint === false || annotations?.destructiveHint === true;
+  return annotatedAsWrite || writeTools.includes(toolName);
+}
+
+export function prefixToolName(upstream: string, tool: string): string {
+  return `${upstream}${TOOL_PREFIX_SEPARATOR}${tool}`;
+}
+
+/** Split `<upstream>__<tool>` on the first separator. */
+export function splitPrefixedToolName(name: string): { upstream: string; tool: string } | undefined {
+  const index = name.indexOf(TOOL_PREFIX_SEPARATOR);
+  if (index <= 0) return undefined;
+  const upstream = name.slice(0, index);
+  const tool = name.slice(index + TOOL_PREFIX_SEPARATOR.length);
+  if (!UPSTREAM_NAME_RE.test(upstream) || tool.length === 0) return undefined;
+  return { upstream, tool };
+}
