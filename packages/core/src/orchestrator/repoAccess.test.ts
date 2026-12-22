@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { orchestratorActivities } from './activities';
-import { bundle, isAllowed, pushPatch } from './git';
+import { bundle, pushPatch } from './git';
 import type { GitHost } from './gitHost';
 import { emptyMcpGatewayConfig } from './mcp/config';
 import { McpGateway } from './mcp/gateway';
@@ -866,11 +866,6 @@ test('wildcard patterns work across GIT_ALLOWED_REPOS, GIT_WRITABLE_REPOS, and G
         GIT_HOST: undefined,
       },
       async () => {
-        // isAllowed checks GIT_ALLOWED_REPOS with wildcards and ignores bare '*'
-        assert.equal(isAllowed('my-org/app'), true);
-        assert.equal(isAllowed('my-org/sub/app'), false);
-        assert.equal(isAllowed('other/app'), false);
-
         // isWritable / isReadable precedence with wildcards
         assert.equal(isWritable('my-org/app'), true);
         assert.equal(isWritable('corp/platform/team-a/web'), true);

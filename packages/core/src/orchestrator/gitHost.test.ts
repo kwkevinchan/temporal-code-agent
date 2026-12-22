@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { ApplicationFailure } from '@temporalio/activity';
 import { AGENT_COMMITTER_EMAIL, AGENT_COMMITTER_NAME } from '../config';
-import { countAgentRevisions, isAllowed, pushPatch } from './git';
+import { countAgentRevisions, pushPatch } from './git';
 import {
   createGitHostFromEnv,
   findBlockedPaths,
@@ -996,27 +996,15 @@ test('countAgentRevisions does not count the repository-memory commit', async ()
   }
 });
 
-test('isAllowed supports owner/* and group/** while host.validateRepo enforces provider depth limits', async () => {
+test('host.validateRepo enforces provider depth limits even when GIT_ALLOWED_REPOS uses recursive wildcards', async () => {
   const prevAllowed = process.env.GIT_ALLOWED_REPOS;
   const prevWritable = process.env.GIT_WRITABLE_REPOS;
   const prevReadable = process.env.GIT_READABLE_REPOS;
-  process.env.GIT_ALLOWED_REPOS = 'octo/*,corp/platform/**,*,**,/*,/**';
+  process.env.GIT_ALLOWED_REPOS = 'octo/**';
   delete process.env.GIT_WRITABLE_REPOS;
   delete process.env.GIT_READABLE_REPOS;
   try {
-    assert.equal(isAllowed('octo/demo'), true);
-    assert.equal(isAllowed('octo/sub/demo'), false);
-    assert.equal(isAllowed('octo-other/demo'), false);
-    assert.equal(isAllowed('corp/platform/api'), true);
-    assert.equal(isAllowed('corp/platform/team-a/web'), true);
-    assert.equal(isAllowed('corp/platform'), false);
-    assert.equal(isAllowed('corp/platform-other/api'), false);
-    assert.equal(isAllowed('anyone/repo'), false);
-    assert.equal(isAllowed('octo/../escape'), false);
-
     // Even if GIT_ALLOWED_REPOS has a recursive wildcard, GitHub/SSH still enforce 2 segments
-    process.env.GIT_ALLOWED_REPOS = 'octo/**';
-    assert.equal(isAllowed('octo/sub/demo'), true);
     const ssh = new SshGitHost();
     assert.equal(ssh.validateRepo('octo/sub/demo'), false);
     const gitlab = new GitLabHost({ token: 'glpat-test' });
