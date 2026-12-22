@@ -8,7 +8,8 @@
  *    - @temporal-code-agent/grant-backstage must not import or depend on sandbox-sts.
  *    - All workspace packages must be private, Apache-2.0, and have no publishConfig.
  *    - Root LICENSE must match the verbatim Apache-2.0 official text (SHA-256).
- * 2. Public-repo hygiene:
+ * 2. Layers inside packages/core/src: see layer-rules.mjs.
+ * 3. Public-repo hygiene:
  *    - No vendor-specific LLM defaults (OpenRouter, haiku).
  *    - No internal prototype terminology, image tags, or workflow prefixes.
  *    - No local filesystem paths, secrets, private keys, or non-RFC1918 /32 IP allowlists.
@@ -17,7 +18,8 @@
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
-import { join, relative } from 'node:path';
+import { join, relative, sep } from 'node:path';
+import { layerViolations } from './layer-rules.mjs';
 
 const ROOT = process.cwd();
 const APACHE_2_0_SHA256 = 'cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30';
@@ -159,7 +161,17 @@ scanImports('packages/grant-backstage/src', [
   { label: 'ai-chat-common', re: /backstage-plugin-ai-chat-common/ },
 ]);
 
-// --- 2. Public-repo hygiene checks ---
+// --- 2. Layers inside packages/core/src ---
+const CORE_SRC = join(ROOT, 'packages/core/src');
+for (const file of walkFiles(CORE_SRC)) {
+  if (!file.endsWith('.ts') || file.endsWith('.test.ts')) continue;
+  const path = relative(CORE_SRC, file).split(sep).join('/');
+  for (const { line, message } of layerViolations(path, readFileSync(file, 'utf8'))) {
+    fail(`packages/core/src/${path}:${line}: ${message}`);
+  }
+}
+
+// --- 3. Public-repo hygiene checks ---
 const hygieneRules = [
   { label: 'OpenRouter reference', re: /openrouter/i },
   { label: 'vendor default model (haiku)', re: /claude-haiku/i },

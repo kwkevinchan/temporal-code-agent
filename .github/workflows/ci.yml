@@ -170,6 +170,7 @@ jobs:
         with:
           node-version: 24
       - run: node scripts/check-boundaries.mjs
+      - run: node --test scripts/layer-rules.test.mjs
       - run: node scripts/check-docs.mjs
       - name: Check for lingering TODO(refactor) markers
         run: |
