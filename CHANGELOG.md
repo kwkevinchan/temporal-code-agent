@@ -22,6 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Check the layer direction and the runtime isolation of `packages/core/src` in `scripts/check-boundaries.mjs`.
 - Internal refactor, no behavior change: move `packages/core/src` to four layers (`domain`, `usecases`, `adapters`, `infra`). Public subpaths and their exports are unchanged.
 - Switch sandbox `collectGarbage` to expire idle worktrees per `<taskId>` instead of by parent `<workspaceKey>` directory mtime.
 - Narrow OpenCode `bash` permissions on `sandbox-sts` coder runs to a default-deny soft guard allowlist plus explicit traversal/PVC/network deny rules (extendable via `SANDBOX_BASH_EXTRA_ALLOW`; documented as accident prevention, not hard isolation).
@@ -29,6 +30,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Bill a delegation agent step only once when a stop, a timeout or a failed tool-call count interrupts the billing. Usage totals were already correct, but `revokeRunKey` and `runToolCallCount` could run twice. Delegations that are already past that point keep the old order (`patched()` marker `delegation-bill-once`).
+- Wake the per-user quota workflow when a request arrives right after it finished granting slots, instead of waiting for the next message.
+- Allow only repository bundles to skip the readable allowlist. Push, revision count and repository memory always check it.
+- Read upstream MCP responses that have no body stream (custom `fetchImpl`) instead of treating them as empty.
+- Treat an unknown `decision` in `orchestrator_repo_grants` as `rejected`.
 - Reject non-JWT or `sub`-less exchanged Backstage tokens in `deliverDelegationResult` with non-retryable `DelegationOwnerMismatch`.
 - Truncate `>200`-character multi-segment reference repository paths in `codeAgentWorkflow` prompt notes (`180` chars + `-<sha256[0..16]>`) using workflow-safe pure-TypeScript SHA-256 to match sandbox reference checkout directories.
 - Support multi-segment GitLab subgroup repository paths (`group/subgroup/.../project`) in `.gitlab/code-agent/revise.mjs`.

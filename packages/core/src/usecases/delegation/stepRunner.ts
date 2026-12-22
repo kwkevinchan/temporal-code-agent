@@ -1,9 +1,14 @@
 import type { DelegationAgentStep, DelegationStep, DelegationStepOutcome, DelegationWorkflowStep } from '../../domain/delegation/types';
+import type { AgentResult } from '../../domain/shared/constants';
 import { isRecord } from '../../domain/shared/record';
+import type { CancelScope } from '../ports/workflowRuntime';
 import { RUN_KEY_TTL_SECONDS, stepOutcome, type DelegationRun } from './delegationRun';
 import { agentStepSpec } from './stepSpec';
 
 const AGENT_STEP_MAX_SECONDS = 1800;
+
+/** Replay marker. A step that was already billed without it keeps the order of `billAgentStep`. */
+export const BILL_ONCE_PATCH = 'delegation-bill-once';
 
 export type StepAttempt = { outcome: DelegationStepOutcome } | { error: unknown; timedOut: boolean; durationMs: number };
 
@@ -28,7 +33,9 @@ export async function runStep(run: DelegationRun, step: DelegationStep, index: n
   let attempt: { outcome: DelegationStepOutcome } | { error: unknown };
   try {
     const outcome = await stepScope.run(async () => {
-      const done = await (step.kind === 'agent' ? runAgentStep(run, step, index) : runWorkflowStep(run, step, index));
+      const done = await (step.kind === 'agent'
+        ? runAgentStep(run, step, index, stepScope)
+        : runWorkflowStep(run, step, index));
       return stepOutcome(step, { status: 'completed', ...done, durationMs: elapsedMs() });
     });
     attempt = { outcome };
@@ -44,7 +51,12 @@ export async function runStep(run: DelegationRun, step: DelegationStep, index: n
 
 type StepOutput = Pick<DelegationStepOutcome, 'output' | 'summary' | 'usedTokens' | 'toolCalls'>;
 
-async function runAgentStep(run: DelegationRun, step: DelegationAgentStep, index: number): Promise<StepOutput> {
+async function runAgentStep(
+  run: DelegationRun,
+  step: DelegationAgentStep,
+  index: number,
+  stepScope: CancelScope,
+): Promise<StepOutput> {
   const { plan, runId, usage } = run;
   const { repo, baseBranch } = step;
   const runKey = await run.deps.orchestrator.issueRunKey({
@@ -58,13 +70,17 @@ async function runAgentStep(run: DelegationRun, step: DelegationAgentStep, index
     ...(repo ? { repo } : {}),
     ...(baseBranch ? { branch: baseBranch } : {}),
   });
+  let result: AgentResult;
   try {
-    const result = await runAgentAndVerify(run, step, index, runKey);
-    return { summary: result.summary, output: result, ...(await billAgentStep(run)) };
+    result = await runAgentAndVerify(run, step, index, runKey);
+    if (!run.runtime.patched(BILL_ONCE_PATCH)) {
+      return { summary: result.summary, output: result, ...(await billAgentStep(run)) };
+    }
   } catch (error) {
     await billAgentStep(run, { afterFailure: true });
     throw error;
   }
+  return { summary: result.summary, output: result, ...(await billAgentStepOnce(run, stepScope)) };
 }
 
 async function runAgentAndVerify(
@@ -72,7 +88,7 @@ async function runAgentAndVerify(
   step: DelegationAgentStep,
   index: number,
   { baseUrl, key: runKey, mcpUrl }: { baseUrl: string; key: string; mcpUrl?: string },
-) {
+): Promise<AgentResult> {
   const { plan, workspace } = run;
   const { workspaceKey } = plan;
   const { sandboxProvider } = run.deps;
@@ -124,6 +140,38 @@ async function billAgentStep(
   const counted = await read<{ calls: number }>(() => orchestrator.runToolCallCount({ runId }), usage.lastAgentRun);
   const toolCalls = usage.addAgentRunToolCalls(counted.calls);
   return { usedTokens, toolCalls };
+}
+
+/**
+ * Bills a step whose agent and checks succeeded. A stop or a timeout does not
+ * interrupt the billing, so each activity succeeds only once. The step still
+ * fails afterwards with the first thing that went wrong: the cancellation, or
+ * an activity that used up its retries. That activity gets one more try.
+ */
+async function billAgentStepOnce(
+  { deps, runId, runtime, usage }: DelegationRun,
+  stepScope: CancelScope,
+): Promise<{ usedTokens: number; toolCalls: number }> {
+  const { orchestrator } = deps;
+  let failure: { error: unknown } | undefined;
+  const read = async <T>(call: () => Promise<T>, fallback: T): Promise<T> => {
+    try {
+      return await call();
+    } catch (error) {
+      if (failure) return fallback;
+      failure = { error: stepScope.cancelledBy ?? error };
+      return call().catch(() => fallback);
+    }
+  };
+  const used = await runtime.nonCancellable(async () => {
+    const revoked = await read<{ usedTokens: number }>(() => orchestrator.revokeRunKey({ runId }), usage.lastAgentRun);
+    const usedTokens = usage.addAgentRunTokens(revoked.usedTokens);
+    const counted = await read<{ calls: number }>(() => orchestrator.runToolCallCount({ runId }), usage.lastAgentRun);
+    return { usedTokens, toolCalls: usage.addAgentRunToolCalls(counted.calls) };
+  });
+  if (failure) throw failure.error;
+  if (stepScope.cancelledBy) throw stepScope.cancelledBy;
+  return used;
 }
 
 async function runWorkflowStep(run: DelegationRun, step: DelegationWorkflowStep, index: number): Promise<StepOutput> {

@@ -1,5 +1,6 @@
 import {
   ApplicationFailure,
+  CancellationScope,
   condition,
   log,
   patched,
@@ -8,7 +9,7 @@ import {
   upsertSearchAttributes,
 } from '@temporalio/workflow';
 import { WorkflowFailure } from '../../domain/shared/workflowFailure';
-import type { DelegationRuntime, WaitRuntime } from '../../usecases/ports/workflowRuntime';
+import type { CancelScope, DelegationRuntime, WaitRuntime } from '../../usecases/ports/workflowRuntime';
 
 /** Temporal only ends a workflow, or refuses an update, on its own failure types. */
 export function toTemporalFailure(error: unknown): unknown {
@@ -39,6 +40,18 @@ export function bindSetHandler(register: typeof setHandler = setHandler): Delega
 }
 
 export const setMessageHandler = bindSetHandler();
+
+/** A cancellation scope that remembers why it was cancelled. */
+export class StepScope extends CancellationScope implements CancelScope {
+  cancelledBy?: unknown;
+
+  constructor() {
+    super();
+    this.cancelRequested.catch(error => {
+      this.cancelledBy = error;
+    });
+  }
+}
 
 /** Like Temporal's `condition`, but also returns true for a wait without a timeout. */
 export async function conditionMet(fn: () => boolean, timeoutMs?: number): Promise<boolean> {

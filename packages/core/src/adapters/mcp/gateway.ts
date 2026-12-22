@@ -65,7 +65,7 @@ export const DELEGATION_ADD_STEP_TOOL = {
 
 export type McpGatewayOptions = {
   config: McpGatewayConfig;
-  /** Run-level context. Interim backing store; see {@link RunContextSource}. */
+  /** Looks up the initiator, trigger and upstreams of a run. */
   runs: RunContextSource;
   calls: McpCallLogStore;
   env?: NodeJS.ProcessEnv;

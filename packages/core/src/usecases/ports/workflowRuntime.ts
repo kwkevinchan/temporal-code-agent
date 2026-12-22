@@ -44,10 +44,13 @@ type SetMessageHandler = <Args extends unknown[]>(
 export type CancelScope = {
   run<T>(fn: () => Promise<T>): Promise<T>;
   cancel(): void;
+  /** The cancellation error, once this scope or a scope around it was cancelled. */
+  readonly cancelledBy?: unknown;
 };
 
 /** Temporal primitives the delegation workflow needs. */
 export type DelegationRuntime = {
+  patched: (id: string) => boolean;
   setHandler: SetMessageHandler;
   condition: (fn: () => boolean, timeoutMs?: number) => Promise<boolean>;
   sleep: (ms: number) => Promise<void>;

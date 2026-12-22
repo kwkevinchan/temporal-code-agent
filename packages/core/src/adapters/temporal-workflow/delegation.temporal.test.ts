@@ -116,6 +116,7 @@ async function withWorker<T>(
       env: TestWorkflowEnvironment;
     }) => Promise<void> | void;
     onRevoke?: (runId: string) => void;
+    onRevokeRunKey?: (env: TestWorkflowEnvironment) => Promise<void>;
     revokeTokensPerCall?: number;
     revokeTokensSequence?: number[];
     toolCallsPerRun?: () => number;
@@ -341,6 +342,7 @@ async function withWorker<T>(
             return { key: `rk-test-${issuedSeq}`, baseUrl: 'http://orchestrator:8080/v1' };
           },
           async revokeRunKey() {
+            await options.onRevokeRunKey?.(env);
             const delta =
               options.revokeTokensSequence && revokeIdx < options.revokeTokensSequence.length
                 ? options.revokeTokensSequence[revokeIdx++]
@@ -1846,6 +1848,53 @@ test('Temporal time-skipping: without ticket (authAccepted=false), runStore expi
       assert.equal(result.steps[0].usedTokens, 60_000);
       assert.equal(result.steps[1].usedTokens, 50_000);
       assert.equal(result.usedTokens, 110_000);
+    },
+  );
+});
+
+test('Temporal: a stop during billing does not run the billing twice, and the history replays', async () => {
+  const workflowId = 'wf-stop-during-billing';
+  let stopped = false;
+  await withWorker(
+    {
+      onRevokeRunKey: async env => {
+        if (stopped) return;
+        stopped = true;
+        await env.client.workflow.getHandle(workflowId).executeUpdate(stopDelegation, { args: [{ reason: 'enough' }] });
+      },
+    },
+    async ctx => {
+      const handle = await ctx.env.client.workflow.start('delegationWorkflow', {
+        taskQueue: ctx.taskQueue,
+        workflowId,
+        args: [
+          {
+            owner: 'user:default/alice',
+            workspaceKey: 'alice',
+            brief: { instructions: 'stop while the step is billed' },
+            quota: { exempt: true },
+            steps: [{ id: 'only', title: 'Only step', kind: 'agent', instructions: 'work' }],
+          } satisfies DelegationWorkflowInput,
+        ],
+      });
+      const result = (await handle.result()) as DelegationFinalResult;
+      assert.equal(result.status, 'stopped');
+      assert.equal(result.reason, 'enough');
+      assert.equal(result.usedTokens, 100);
+      assert.equal(result.toolCalls, 1);
+
+      const history = await handle.fetchHistory();
+      const events = history.events ?? [];
+      const scheduled = events.map(event => event.activityTaskScheduledEventAttributes?.activityType?.name);
+      const agentRan = scheduled.indexOf('testSandboxExec');
+      // The later revokeRunKey belongs to the key of the final snapshot.
+      assert.deepEqual(
+        scheduled.slice(agentRan + 1).filter(name => name).slice(0, 3),
+        ['revokeRunKey', 'runToolCallCount', 'issueRunKey'],
+      );
+      assert.equal(events.filter(event => event.activityTaskCancelRequestedEventAttributes).length, 0);
+      assert.equal(events.filter(event => event.markerRecordedEventAttributes).length, 1);
+      await Worker.runReplayHistory({ workflowBundle }, history, workflowId);
     },
   );
 });
