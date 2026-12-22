@@ -1,4 +1,7 @@
 import { spawn } from 'node:child_process';
+import { mkdtempSync, openSync, closeSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 export type ProcResult = {
   code: number | null;
@@ -22,6 +25,12 @@ export type ProcOptions = {
   maxStderr?: number;
   /** Fold stderr into the stdout buffer, in arrival order, under `maxStdout`. */
   mergeStderr?: boolean;
+  /**
+   * Collect stdout in a temporary file instead of a pipe. Use this for a command
+   * that exits before a full pipe is drained, because its last output is lost.
+   * `maxStdout` and `mergeStderr` do not apply to the file.
+   */
+  stdoutViaFile?: boolean;
 };
 
 /** Keeps the start and end of a stream once it grows past `max`. */
@@ -48,6 +57,21 @@ function headTail(max = Infinity) {
   };
 }
 
+/** A temporary file that a child process writes its stdout to. */
+function openStdoutFile() {
+  const dir = mkdtempSync(join(tmpdir(), 'proc-stdout-'));
+  const path = join(dir, 'stdout');
+  const fd = openSync(path, 'w', 0o600);
+  return {
+    fd,
+    read: () => readFileSync(path, 'utf8'),
+    remove: () => {
+      closeSync(fd);
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
 /**
  * Spawn `command` as its own process-group leader. A timeout or abort sends
  * SIGKILL to the group, so grandchildren die with the child. Stdout and stderr
@@ -56,11 +80,12 @@ function headTail(max = Infinity) {
 export function runProc(options: ProcOptions): Promise<ProcResult> {
   const stdout = headTail(options.maxStdout);
   const stderr = headTail(options.maxStderr);
-  return new Promise((resolve, reject) => {
+  const file = options.stdoutViaFile ? openStdoutFile() : undefined;
+  const finished = new Promise<ProcResult>((resolve, reject) => {
     const child = spawn(options.command, options.args, {
       cwd: options.cwd,
       env: options.env,
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: ['ignore', file ? file.fd : 'pipe', 'pipe'],
       detached: true,
     });
     child.stdout?.on('data', chunk => stdout.add(chunk));
@@ -100,4 +125,6 @@ export function runProc(options: ProcOptions): Promise<ProcResult> {
       });
     });
   });
+  if (!file) return finished;
+  return finished.then(result => ({ ...result, stdout: file.read() })).finally(file.remove);
 }

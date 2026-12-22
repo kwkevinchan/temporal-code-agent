@@ -81,6 +81,13 @@ jobs:
               --security-opt no-new-privileges --user 1000 -e HOME=/tmp "$@"
           }
           hardened temporal-code-agent-sandbox:smoke opencode --version
+          # Two containers, so that only the snapshot moves from one sandbox to the other.
+          SNAPSHOT_DIR=$(mktemp -d) && chmod 777 "$SNAPSHOT_DIR"
+          for step in save restore; do
+            hardened -v "$SNAPSHOT_DIR:/snapshot" -v "$PWD/packages/sandbox-sts/scripts:/check:ro" \
+              temporal-code-agent-sandbox:smoke \
+              node /check/check-session-restore.mjs "$step" /snapshot/workspace.gz
+          done
           hardened temporal-code-agent-orchestrator:smoke ssh -V
           set +e
           ORCH_OUT=$(hardened temporal-code-agent-orchestrator:smoke 2>&1)
