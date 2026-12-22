@@ -30,16 +30,19 @@ export type GitOperationOptions = {
   /** Test seam: runs after the local commit is created and before the push. */
   beforePush?: () => Promise<void>;
   /**
-   * Fetch a repository the proxy already granted to a run, including one that
-   * is not on the readable allowlist. Push never sets this.
-   */
-  skipReadableCheck?: boolean;
-  /**
    * Optional 40-hex commit SHA required for restoring a workspace snapshot.
    * When set, `bundle()` ensures this commit is fetched and included in the
    * bundle under `refs/code-agent-base/<sha>` even if the branch tip moved on.
    */
   baseCommit?: string;
+};
+
+export type BundleOptions = GitOperationOptions & {
+  /**
+   * Bundle a repository the proxy already granted to a run, including one that
+   * is not on the readable allowlist. No other operation can skip that check.
+   */
+  skipReadableCheck?: boolean;
 };
 
 let defaultHost: GitHost | undefined;
@@ -127,14 +130,19 @@ class GitDir {
 }
 
 function assertReadable(repo: string, branch: string, options: GitOperationOptions): void {
-  // skipReadableCheck is only for a bundle the proxy already authorized for a run.
-  // Push and every other caller still require the readable allowlist.
-  if (!hostFor(options).validateRepo(repo) || (!options.skipReadableCheck && !isReadable(repo))) {
-    throw new Error(`repo not allowed: ${repo}`);
-  }
+  if (!isReadable(repo)) throw repoNotAllowed(repo);
+  assertValidSource(repo, branch, options);
+}
+
+function assertValidSource(repo: string, branch: string, options: GitOperationOptions): void {
+  if (!hostFor(options).validateRepo(repo)) throw repoNotAllowed(repo);
   if (!isValidBranch(branch)) {
     throw new Error('bad branch');
   }
+}
+
+function repoNotAllowed(repo: string): Error {
+  return new Error(`repo not allowed: ${repo}`);
 }
 
 function assertPushTarget(repo: string, branch: string): void {
@@ -150,9 +158,14 @@ function assertAgentBranch(branch: string): void {
   if (!isAgentBranch(branch)) throw new Error('bad target branch name');
 }
 
-/** Clones or updates the local mirror of `repo`. */
+/** Opens the local mirror of a repository on the readable allowlist. */
 async function openMirror(repo: string, branch: string, options: GitOperationOptions): Promise<GitDir> {
   assertReadable(repo, branch, options);
+  return updateMirror(repo, options);
+}
+
+/** Clones or updates the local mirror of `repo`. The caller checks access first. */
+async function updateMirror(repo: string, options: GitOperationOptions): Promise<GitDir> {
   const cred = await hostFor(options).getRemoteCredential(repo);
   const mirrors = join(options.dir ?? DEFAULT_DIR, 'mirrors');
   const mirror = new GitDir(join(mirrors, `${repo.replace(/[^A-Za-z0-9_.-]/g, '__')}.git`), cred);
@@ -209,8 +222,10 @@ async function pinCommit(mirror: GitDir, sha: string): Promise<string | undefine
 }
 
 /** A bundle with one branch (and optional snapshot `baseCommit`), for a sandbox that has no credential of its own. */
-export async function bundle(repo: string, branch: string, options: GitOperationOptions = {}): Promise<Buffer> {
-  const mirror = await openMirror(repo, branch, options);
+export async function bundle(repo: string, branch: string, options: BundleOptions = {}): Promise<Buffer> {
+  if (options.skipReadableCheck) assertValidSource(repo, branch, options);
+  else assertReadable(repo, branch, options);
+  const mirror = await updateMirror(repo, options);
   if (options.baseCommit && !COMMIT_SHA_RE.test(options.baseCommit)) {
     throw new Error('bad baseCommit');
   }

@@ -45,6 +45,8 @@ The Temporal workflow bundle runs inside a deterministic V8 isolate without Node
 - **`adapters/temporal-client/` and `infra/`**: may import `@temporalio/client` (and `infra/` may import `@temporalio/worker`).
 - **`adapters/env-config/`**: centralizes `process.env` parsing and validation into typed configuration objects.
 
+`scripts/check-boundaries.mjs` checks the layer direction, the first two rules above, and that `domain/shared` does not import other `domain/*` modules. The rules are in `scripts/layer-rules.mjs`. Test files are not checked.
+
 ### Documented Layering Exception
 
 - **`isSandboxUnavailableError` in `usecases/ports/sandboxProvider.ts`**: intentionally remains in the `usecases/ports` layer rather than being moved into a Temporal adapter. It is part of the public `@temporal-code-agent/core/provider` subpath contract, encodes `SandboxProvider` port error semantics (whether failover to another sandbox shard is safe), and has zero `@temporalio/*` imports.

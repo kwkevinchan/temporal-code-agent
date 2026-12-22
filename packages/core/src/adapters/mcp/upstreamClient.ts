@@ -211,7 +211,7 @@ type CappedBody = { text: string; bytes: number; overflow: boolean };
 /** Stops reading one byte past `maxBytes`. An over-limit body is reported without its text. */
 async function readCapped(response: Response, maxBytes: number, signal: AbortSignal): Promise<CappedBody> {
   const reader = response.body?.getReader();
-  if (!reader) return { text: '', bytes: 0, overflow: false };
+  if (!reader) return readUnstreamed(response, maxBytes, signal);
   const chunks: Uint8Array[] = [];
   let total = 0;
   try {
@@ -228,6 +228,14 @@ async function readCapped(response: Response, maxBytes: number, signal: AbortSig
   }
   await reader.cancel().catch(() => undefined);
   return { text: '', bytes: maxBytes + 1, overflow: true };
+}
+
+/** For an empty response, or one from a custom `fetchImpl` that has no stream. */
+async function readUnstreamed(response: Response, maxBytes: number, signal: AbortSignal): Promise<CappedBody> {
+  signal.throwIfAborted();
+  const body = Buffer.from(await response.arrayBuffer());
+  if (body.length > maxBytes) return { text: '', bytes: maxBytes + 1, overflow: true };
+  return { text: body.toString('utf8'), bytes: body.length, overflow: false };
 }
 
 function isTimeout(error: unknown, signal: AbortSignal): boolean {
