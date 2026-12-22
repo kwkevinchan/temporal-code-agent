@@ -159,7 +159,7 @@ jobs:
         env:
           DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/code_agent_test
           REQUIRE_POSTGRES_TESTS: 'true'
-        run: node --test packages/core/dist/orchestrator/store/store.test.js
+        run: node --test packages/core/dist/orchestrator/store/store.test.js packages/core/test/postgres-schema.contract.test.mjs
 
   boundaries:
     runs-on: ubuntu-24.04
@@ -171,3 +171,9 @@ jobs:
           node-version: 24
       - run: node scripts/check-boundaries.mjs
       - run: node scripts/check-docs.mjs
+      - name: Check for lingering TODO(refactor) markers
+        run: |
+          if grep -rnE 'TODO\(refactor\)' entrypoint.mjs packages scripts; then
+            echo "Found lingering TODO(refactor) marker(s)"
+            exit 1
+          fi

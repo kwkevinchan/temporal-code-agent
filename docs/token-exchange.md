@@ -13,7 +13,8 @@ Token exchange is controlled by `TOKEN_EXCHANGE_ENABLED` (default `false`; Helm:
   - Every required `TOKEN_EXCHANGE_*` setting below is validated before the orchestrator opens network connections; missing or malformed values fail startup immediately.
   - Backstage AI Chat passes an encrypted JWE user ticket (`delegation.ticket`) in the trusted envelope argument inside `delegation` alongside `requestedBy`, `approvedBy`, and `grant`. The orchestrator accepts the ticket only when the grant was verified, the protected header's `workflowId` and `requestedBy` match the run, a refresh token is present, and the protected header's `exp` intake deadline has not passed.
   - `exp` on the JWE header is an **intake deadline only** (checked once on workflow start or `reauth` update receipt). Once accepted, only the JWE ciphertext is stored on `orchestrator_runs.extra.ticket` (never plaintext access or refresh tokens), and the orchestrator renews the access token with the refresh token across the lifetime of the run.
-  - Before each `token-exchange` tool call, the orchestrator refreshes the user access token when it expires within 60 seconds (serialized per run via a PostgreSQL `FOR UPDATE` row lock or in-memory mutex), exchanges it for the upstream `audience` (and optional `scope`), caches the exchanged token in memory per `(runId, upstream)` until 60 seconds before expiry, and sends `Authorization: Bearer <token>`.
+  - Before each `token-exchange` tool call, the orchestrator refreshes the user access token when it expires within 60 seconds (serialized per run via a PostgreSQL `FOR UPDATE` row lock or in-memory mutex), exchanges it for the upstream `audience` (and optional `scope`), caches the exchanged token in memory per `(runId, upstream)` until 60 seconds before expiry (except in offline delegation mode with `offlineDelegation: true`, which forces a fresh exchange on every call without cross-call caching), and sends `Authorization: Bearer <token>`.
+  - In single-stage RFC 8693 exchange, if the token endpoint returns `invalid_grant`, `invalid_token`, or `invalid_request`, the orchestrator first forces one token refresh retry and re-attempts the exchange; it marks `reauthRequired` only if the IdP still rejects the retry with `invalid_grant` or `invalid_token`.
 
 ## Required settings
 
@@ -43,6 +44,7 @@ Token exchange is controlled by `TOKEN_EXCHANGE_ENABLED` (default `false`; Helm:
 4. **Configure Backstage `keycloak-bearer` (for Backstage upstreams only)**:
    - Install `@kwkevinchan/backstage-plugin-auth-backend-module-keycloak-bearer-provider` and configure `audience` and required `authorizedParties` (see [Two-stage Backstage token exchange](#two-stage-backstage-token-exchange) below).
 5. **Enable the switches and upstreams**:
+   - Install `@temporal-code-agent/auth-keycloak` on the orchestrator (included in the container image and loaded automatically at runtime when `TOKEN_EXCHANGE_ENABLED=true`).
    - Set `tokenExchange.enabled: true` (`TOKEN_EXCHANGE_ENABLED=true`) together with `clientId`, `existingSecret`, `keySecret`, and `tokenUrl` (or `baseUrl` + `realm`), enable `aiChat.tokenExchange.enabled: true` in Backstage AI Chat, and configure each upstream's `auth: { type: token-exchange, audience: ... }`.
 
 ## Two-stage Backstage token exchange

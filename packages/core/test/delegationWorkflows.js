@@ -1,6 +1,6 @@
 'use strict';
 
-const { ApplicationFailure, proxyActivities, sleep } = require('@temporalio/workflow');
+const { ApplicationFailure, CancellationScope, CancelledFailure, proxyActivities, sleep } = require('@temporalio/workflow');
 const { createCodeAgentWorkflow, createDelegationWorkflow, userQuotaWorkflow } = require('../dist/workflows');
 
 const testSandbox = proxyActivities({
@@ -22,9 +22,16 @@ const delegationWorkflow = createDelegationWorkflow(() => createTestSandboxProvi
 const codeAgentWorkflow = createCodeAgentWorkflow(() => createTestSandboxProvider());
 
 async function echoChildWorkflow(input) {
+  if (input.waitForCancel === true) {
+    await CancellationScope.current().cancelRequested;
+    throw new CancelledFailure('echoChildWorkflow cancelled');
+  }
   const sleepMs = typeof input.sleepMs === 'number' ? input.sleepMs : 0;
   if (sleepMs > 0) {
     await sleep(sleepMs);
+    if (CancellationScope.current().consideredCancelled) {
+      throw new CancelledFailure('echoChildWorkflow cancelled');
+    }
   }
   if (input.shouldFail === true) {
     throw ApplicationFailure.nonRetryable(String(input.errorMessage ?? 'child step failed'), 'ChildStepFailed');

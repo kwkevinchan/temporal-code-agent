@@ -9,8 +9,19 @@ The `/mcp` endpoint is disabled unless at least one of the following is configur
 - `MCP_UPSTREAMS_FILE` — path to a JSON config file (mounted automatically at `/etc/mcp/upstreams.json` when `mcp.enabled: true` in the Helm chart).
 - `MCP_UPSTREAMS` — inline JSON config string (for Docker Compose or local runs only; setting both `MCP_UPSTREAMS_FILE` and `MCP_UPSTREAMS` fails startup).
 - `REPO_ACCESS_ENABLED` — when on without upstream config, `/mcp` is still served and exposes only the built-in `request_repo_access` tool (see [Read-only repository access](./repository-access.md)).
+- Delegation runs — when a run belongs to a delegation execution, `/mcp` is also served and automatically exposes the built-in `delegation_add_step` tool (calls are logged to `orchestrator_mcp_calls` with `upstream: null`; see [Delegation](./delegation.md#temporal-updates-and-queries)).
 
 When none of those is active, `issueRunKey` omits `mcpUrl` and `POST /mcp` returns `404 mcp gateway is disabled` without checking the key.
+
+HTTP behavior for `/mcp` (also accepts `/mcp/`, ignoring query strings):
+
+- `202` — `notifications/initialized` notification accepted (empty body).
+- `400` — JSON parse failure (`-32700`), batch request, or invalid JSON-RPC request (`-32600`).
+- `401` — missing, invalid, or expired run key (`{ error: { message } }`).
+- `404` — MCP gateway is disabled.
+- `405` — HTTP method other than `POST` (includes `Allow: POST`).
+- `413` — request body exceeds 1 MiB.
+- Unknown JSON-RPC method returns HTTP `200` with JSON-RPC error `-32601`.
 
 `MCP_PUBLIC_URL` (Helm: `mcp.publicUrl`) sets the URL handed to sandboxes. When unset, the orchestrator derives it by replacing a trailing `/v1` on `LLM_PUBLIC_URL` with `/mcp` (startup fails if `MCP_PUBLIC_URL` is unset and `LLM_PUBLIC_URL` does not end with `/v1`).
 
@@ -171,6 +182,7 @@ Run-level MCP context (`trigger`, `initiator`, `verified`, `upstreams`, `extra.t
 | `timeoutMs` | `10000` (10 s) | `120000` (120 s) | Per-call upstream HTTP timeout. |
 
 - Call and byte usage are summed from `orchestrator_mcp_calls`, so revoking and reissuing a run key does not reset quotas.
+- If a run has a positive integer cap set in `orchestrator_runs.extra.runMaxCalls` (for example, the remaining budget of a delegation chain), the effective per-run call cap is `Math.min(maxCallsPerRun, runMaxCalls)`.
 - Forwarded calls (`success`, `error`, `timeout`, in-flight `pending`, and `over_limit` where an upstream response exceeded `maxResponseBytes`) count toward `maxCallsPerRun` and `maxRunBytes`. Pre-flight rejections (`blocked`, `denied`, and `over_limit` with `bytes = 0`) are logged without consuming quota. `tools/list` does not consume quota, and a failing upstream during `tools/list` is logged and skipped so remaining tools still load.
 - On PostgreSQL, `pg_advisory_xact_lock(hashtextextended(run_id, 0))` serializes `pending` row insertion across orchestrator replicas so concurrent calls cannot exceed `maxCallsPerRun` (two simultaneous in-flight responses can together cross `maxRunBytes`, and both are recorded). Exceeding a limit returns a normal MCP tool error (`isError: true`) without crashing the run.
 

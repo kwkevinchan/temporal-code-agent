@@ -3,22 +3,22 @@
 The orchestrator runs two Temporal workflows alongside `codeAgentWorkflow`:
 
 - **`delegationWorkflow`**: executes a multi-step delegation plan composed of sandbox agent steps (`kind: "agent"`) and child workflow invocations (`kind: "workflow"`), enforcing frozen budgets, timers, validated Updates, workspace handoff, encrypted offline-token exchange, and owner-verified result delivery.
-- **`userQuotaWorkflow`**: enforces per-user concurrency limits (default `2` active chains per user, configurable via `DELEGATION_MAX_CONCURRENT_PER_USER`) with strict FIFO queueing via Temporal `signalWithStart`, cancellation while queued, dead-waiter skipping, periodic active-slot liveness sweeps (`isWorkflowRunning`) to evict force-terminated or closed workflows, and automatic `continueAsNew`.
+- **`userQuotaWorkflow`**: enforces per-user concurrency limits (default `2` active chains per user, configurable via `DELEGATION_MAX_CONCURRENT_PER_USER` in range `1..20`) with strict FIFO queueing via Temporal `signalWithStart`, cancellation while queued, dead-waiter skipping, periodic active-slot liveness sweeps (`isWorkflowRunning`, every 5 minutes by default) to evict force-terminated or closed workflows, notifying queued `delegationWorkflow` runs via the internal `quotaSlotGranted` Signal, exiting automatically after 10 minutes idle, and calling `continueAsNew` after processing 500 events.
 
 ## Plan Execution and `invokeTarget`
 
 Each step in a delegation plan is either:
 
 1. **Agent step (`kind: "agent"`)**: runs in the chain's single shared workspace (`SandboxProvider.create` / `exec` / `verify`), carrying the same OpenCode `sessionId` across steps and capturing a chain-end snapshot on exit.
-2. **Child workflow step (`kind: "workflow"`)**: invoked strictly through `invokeTarget(target, input)`. The current implementation executes a Temporal child workflow in the same namespace with `WAIT_CANCELLATION_COMPLETED` and validates inputs and outputs at runtime against the target entity's versioned JSON Schema contract (`contracts/delegation.contract.json`, `contracts/code-agent.contract.json`). Moving to Temporal Nexus later only requires replacing `invokeTarget`.
+2. **Child workflow step (`kind: "workflow"`)**: invoked strictly through `invokeTarget(target, input)`. The current implementation executes a Temporal child workflow in the same namespace with child workflow ID `<delegationWorkflowId>/step-<1-based-index>-<stepId>` and `WAIT_CANCELLATION_COMPLETED`, validating inputs and outputs at runtime against the target entity's versioned JSON Schema contract (`contracts/delegation.contract.json`, `contracts/code-agent.contract.json`). Moving to Temporal Nexus later only requires replacing `invokeTarget`.
 
 When a child workflow step sets `target.passWorkspaceLease: true`, `delegationWorkflow` passes the chain's `workspaceId`, `leaseId`, `existingHandle`, and `sessionId` into the child input so the child validates the parent's lease via `verifyWorkspaceLease` instead of colliding on `workspace_busy`. For child identity handoff, the orchestrator's `prepareChildDelegation` activity mints a fresh single-use child-bound internal grant and (when the parent run holds an encrypted ticket) re-encrypts a child-bound JWE ticket rather than replaying the parent's grant or ticket.
 
 ## Governance Rules and Timers
 
-All limits and `denyEntities` are frozen into the plan at confirmation time and re-checked on dynamically added steps:
+All limits and `denyEntities` are frozen into the plan at confirmation time and re-checked on dynamically added steps. The default values for steps (`10`), tool calls (`40`), tokens (`100,000`), execution time (`2` hours), approval wait (`24` hours), and consecutive failures (`3`) are also the **hard ceilings** enforced (clamped) by `normalizeDelegationLimits`:
 
-| Rule | Default | Behavior |
+| Rule | Default / Ceiling | Behavior |
 |---|---|---|
 | Circuit breaker | `3` consecutive failures | Resets on any step success; tripping halts the chain (`reason: "circuit_breaker"`) and exposes `circuitBreakerTrippedAt` via `delegationStatus`. |
 | Step cap & DoD | `10` steps | Initial plan and `addStep` Updates cannot exceed `maxSteps`. Self-added steps require non-empty `dod` and `entityRef` and are re-checked against `limits.denyEntities`. |
@@ -27,14 +27,14 @@ All limits and `denyEntities` are frozen into the plan at confirmation time and 
 | Execution wall clock | `2` hours | Measures active step execution only; **pauses** during approval waits and quota queueing. Firing mid-step cancels the active step and exits with `execution_timeout`. |
 | Approval wait timeout | `24` hours | Independent timer per approval wait. Expiring stops the entire chain (`approval_timeout`). Workspace leases renew on a coarse 10-minute interval with a 25-minute wait TTL while paused, and the run record expiry is extended so encrypted auth state outlives long queue + approval waits. |
 | Plan TTL | `8` hours | Clamped to at most 8 hours from plan creation. Applies **while queued** in `userQuotaWorkflow`; expiring while queued cancels the quota request and exits with `plan_expired`. |
-| Concurrency quota | `2` active / user | Per-user `userQuotaWorkflow` (`delegation-quota:<owner>`) queues excess chains in strict FIFO order. Queued chains may be stopped/cancelled at any time, and periodic liveness sweeps evict force-terminated active workflows so queued waiters are never starved. Proactive report chains set `quota.exempt: true` to bypass quota slots. |
+| Concurrency quota | `2` active / user (`1..20`) | Per-user `userQuotaWorkflow` (`quotaWorkflowIdFor(owner)` normalizes to `delegation-quota:<owner.trim().toLowerCase()>`) queues excess chains in strict FIFO order and notifies queued `delegationWorkflow` runs via the internal `quotaSlotGranted` Signal. Queued chains may be stopped/cancelled at any time; periodic liveness sweeps (default 5 min via `isWorkflowRunning`) evict force-terminated active workflows, the quota workflow exits after 10 min idle, and calls `continueAsNew` after 500 processed events. Proactive report chains set `quota.exempt: true` to bypass quota slots. |
 
 ## Temporal Updates and Queries
 
 `delegationWorkflow` uses validated Temporal Updates (not signals) for human and upstream interactions:
 
 - **`approveStep`**: approves or rejects the currently pending step (`stepId` must match; duplicate decisions are rejected by the validator so an approved step executes at most once).
-- **`addStep`**: dynamically appends a step after validating `maxSteps`, non-empty `dod`, non-empty `entityRef`, uniqueness, and `limits.denyEntities`. Sandboxed agents running inside a delegation step can invoke `addStep` via either the built-in MCP tool `delegation_add_step` or `POST /delegation/steps` on the orchestrator proxy, authenticated with their live `runKey`; for `kind: "workflow"` steps, the orchestrator resolves `target` strictly from the confirmed plan for that `entityRef`, rejects unknown or spoofed targets, and forbids targeting `delegationWorkflow`. Workflow-level validation rules remain enforced by the Update validator.
+- **`addStep`**: dynamically appends a step after validating `maxSteps`, non-empty `dod`, non-empty `entityRef`, uniqueness, and `limits.denyEntities`. Sandboxed agents running inside a delegation step can invoke `addStep` via either the built-in MCP tool `delegation_add_step` or `POST /delegation/steps` on the orchestrator proxy, authenticated with their live `runKey`; for `kind: "workflow"` steps, the orchestrator strictly resolves `target` from the confirmed plan for that `entityRef` by default (embedders may allow additional resolution only by explicitly injecting the optional `resolveTarget` resolver), rejecting invalid calls with `UnapprovedWorkflowTarget`, `NestedDelegationForbidden`, `TargetSpoofingForbidden`, `NotADelegationRun`, or `AddStepNotConfigured`. Workflow-level validation rules remain enforced by the Update validator.
 - **`appendMessage`**: attaches a verbatim user message for subsequent agent steps without creating a separate sub-session.
 - **`stopDelegation`**: cancels the active step scope (if any) and gracefully finalizes the chain (snapshot, result delivery, token revocation, quota release).
 - **`delegationStatus`** (Query): returns live progress, `waitingForApproval`, `circuitBreakerTrippedAt`, `resultFinalized`, and `finalResult`.

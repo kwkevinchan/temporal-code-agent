@@ -1,4 +1,6 @@
 import { strict as assert } from 'node:assert';
+import { readdirSync, readFileSync } from 'node:fs';
+import * as path from 'node:path';
 import { test } from 'node:test';
 import { temporal } from '@temporalio/proto';
 import { bundleWorkflowCode, ReplayError, Worker } from '@temporalio/worker';
@@ -171,4 +173,191 @@ test('Worker.runReplayHistory replays recorded discoverSandboxes history and det
     ),
     ReplayError,
   );
+});
+
+const REQUIRED_ACTIVITIES_BY_FIXTURE: Record<string, string[]> = {
+  'code-agent-coder-success.json': [
+    'verifyGrant',
+    'issueRunKey',
+    'sourceFor',
+    'discoverSandboxes',
+    'prepareWorkspace',
+    'runAgent',
+    'verifyWorkspace',
+    'revokeRunKey',
+    'pushAndOpenPR',
+    'proposeRepoMemory',
+    'cleanupWorkspace',
+  ],
+  'code-agent-question-answered.json': [
+    'verifyGrant',
+    'createWorkspace',
+    'issueRunKey',
+    'sourceFor',
+    'discoverSandboxes',
+    'prepareWorkspace',
+    'runAgent',
+    'heartbeatWorkspaceLease',
+    'snapshotWorkspace',
+    'commitWorkspaceSnapshot',
+    'verifyWorkspace',
+    'revokeRunKey',
+    'releaseWorkspaceLease',
+  ],
+  'code-agent-verify-failed-answered.json': [
+    'verifyGrant',
+    'issueRunKey',
+    'sourceFor',
+    'discoverSandboxes',
+    'prepareWorkspace',
+    'runAgent',
+    'verifyWorkspace',
+    'revokeRunKey',
+    'cleanupWorkspace',
+  ],
+  'code-agent-reauth.json': [
+    'verifyGrant',
+    'acceptTicket',
+    'issueRunKey',
+    'sourceFor',
+    'discoverSandboxes',
+    'prepareWorkspace',
+    'runAgent',
+    'reauthStatus',
+    'acceptReauthTicket',
+    'revokeRunKey',
+    'cleanupWorkspace',
+  ],
+  'code-agent-write-and-repo-approval.json': [
+    'verifyGrant',
+    'createWorkspace',
+    'issueRunKey',
+    'sourceFor',
+    'discoverSandboxes',
+    'prepareWorkspace',
+    'runAgent',
+    'pendingWriteApprovals',
+    'heartbeatWorkspaceLease',
+    'decideWriteApprovals',
+    'verifyWorkspace',
+    'snapshotWorkspace',
+    'commitWorkspaceSnapshot',
+    'revokeRunKey',
+    'releaseWorkspaceLease',
+  ],
+  'code-agent-stopped.json': [
+    'verifyGrant',
+    'issueRunKey',
+    'sourceFor',
+    'discoverSandboxes',
+    'prepareWorkspace',
+    'runAgent',
+    'revokeRunKey',
+    'cleanupWorkspace',
+  ],
+  'code-agent-cancelled.json': [
+    'verifyGrant',
+    'createWorkspace',
+    'issueRunKey',
+    'sourceFor',
+    'discoverSandboxes',
+    'prepareWorkspace',
+    'runAgent',
+    'heartbeatWorkspaceLease',
+    'snapshotWorkspace',
+    'commitWorkspaceSnapshot',
+    'revokeRunKey',
+    'releaseWorkspaceLease',
+  ],
+  'code-agent-timeout.json': [
+    'verifyGrant',
+    'issueRunKey',
+    'sourceFor',
+    'discoverSandboxes',
+    'prepareWorkspace',
+    'runAgent',
+    'revokeRunKey',
+    'cleanupWorkspace',
+  ],
+  'code-agent-workspace-resume-failover.json': [
+    'verifyGrant',
+    'claimWorkspaceLease',
+    'issueRunKey',
+    'sourceFor',
+    'discoverSandboxes',
+    'prepareWorkspace',
+    'runAgent',
+    'snapshotWorkspace',
+    'commitWorkspaceSnapshot',
+    'revokeRunKey',
+    'releaseWorkspaceLease',
+  ],
+  'delegation-multistep-full.json': [
+    'verifyGrant',
+    'acceptDelegationAuth',
+    'requestQuotaSlot',
+    'createWorkspace',
+    'extendDelegationRunExpiry',
+    'heartbeatWorkspaceLease',
+    'prepareChildDelegation',
+    'snapshotWorkspace',
+    'commitWorkspaceSnapshot',
+    'cleanupWorkspace',
+    'releaseWorkspaceLease',
+    'deliverDelegationResult',
+    'revokeDelegationAuth',
+    'releaseQuotaSlot',
+  ],
+  'delegation-circuit-breaker-and-stop.json': [
+    'verifyGrant',
+    'requestQuotaSlot',
+    'runAgent',
+    'releaseQuotaSlot',
+  ],
+  'user-quota-fifo-queue.json': [
+    'isWorkflowRunning',
+  ],
+};
+
+const EXPECTED_REPLAY_FIXTURES = Object.keys(REQUIRED_ACTIVITIES_BY_FIXTURE).sort();
+
+test('Worker.runReplayHistory replays all 12 recorded scenario fixtures', async () => {
+  const fixturesDir = path.resolve(__dirname, '../src/__fixtures__/replay');
+  const files = readdirSync(fixturesDir)
+    .filter(name => name.endsWith('.json'))
+    .sort();
+  assert.deepEqual(files, EXPECTED_REPLAY_FIXTURES);
+
+  const workflowBundle = await bundleWorkflowCode({
+    workflowsPath: require.resolve('@temporal-code-agent/sandbox-sts/workflows'),
+  });
+
+  const workflowIds: Record<string, string> = {
+    'delegation-multistep-full.json': 'wf-rec-10-delegation-full',
+  };
+  for (const file of files) {
+    const raw = readFileSync(path.join(fixturesDir, file), 'utf8');
+    const parsed = JSON.parse(raw) as {
+      events?: Array<{
+        eventType?: string;
+        activityTaskScheduledEventAttributes?: { activityType?: { name?: string } };
+      }>;
+    };
+    const scheduled = new Set<string>();
+    for (const event of parsed.events ?? []) {
+      if (event.eventType === 'EVENT_TYPE_ACTIVITY_TASK_SCHEDULED') {
+        const name = event.activityTaskScheduledEventAttributes?.activityType?.name;
+        if (name) scheduled.add(name);
+      }
+    }
+    const missing = REQUIRED_ACTIVITIES_BY_FIXTURE[file].filter(name => !scheduled.has(name));
+    assert.deepEqual(
+      missing,
+      [],
+      `Fixture ${file} is missing required scheduled activities: ${missing.join(', ')}`,
+    );
+
+    const history = temporal.api.history.v1.History.fromObject(parsed);
+    await Worker.runReplayHistory({ workflowBundle }, history, workflowIds[file] ?? file);
+  }
 });
