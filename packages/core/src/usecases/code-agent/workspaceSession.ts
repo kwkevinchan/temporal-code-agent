@@ -140,7 +140,9 @@ export class WorkspaceSession {
     update: { leaseTtlMs?: number; sandboxQueue?: string; worktreePath?: string } = {},
   ): Promise<void> {
     const held = this.heldLease();
-    if (held) await this.activities.heartbeatWorkspaceLease?.({ ...held, ...update });
+    if (!held) return;
+    const parentLease = this.delegated ? { keepLonger: true } : {};
+    await this.activities.heartbeatWorkspaceLease?.({ ...held, ...update, ...parentLease });
   }
 
   /**

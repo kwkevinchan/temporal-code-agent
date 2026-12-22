@@ -83,6 +83,8 @@ export type HeartbeatWorkspaceArgs = ReleaseWorkspaceArgs & {
    * workflow history). Clamped between `config.leaseTtlMs` and `config.maxLifetimeMs`.
    */
   leaseTtlMs?: number;
+  /** Set by a child that uses the lease of its parent: the parent may have set a longer TTL. */
+  keepLonger?: boolean;
 };
 
 export type SaveWorkspaceSnapshotBlobArgs = ReleaseWorkspaceArgs & {
@@ -196,6 +198,11 @@ export class WorkspaceService {
       leaseTtlMs = Math.min(Math.max(Math.floor(args.leaseTtlMs), leaseTtlMs), maxLifetimeMs);
     }
     return this.workspaces.heartbeatLease({ ...args, leaseTtlMs, idleTtlMs, tombstoneTtlMs });
+  }
+
+  /** Renewal by a sandbox activity. It does not know who owns the lease, so it never shortens it. */
+  async keepLeaseAlive(args: ReleaseWorkspaceArgs): Promise<WorkspaceLease> {
+    return this.heartbeatLease({ ...args, keepLonger: true });
   }
 
   /**

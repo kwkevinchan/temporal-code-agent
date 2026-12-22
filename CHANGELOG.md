@@ -35,6 +35,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Keep the longer lease of a delegation when a child workflow that shares its workspace, or a sandbox activity, renews it. The renewal shortened the lease to the normal TTL, so a child that needed more time for its last work could make the delegation lose the workspace and its final snapshot.
 - Fail a delegation's `workflow` step when its child ended with `human_answer_timeout`, `stopped` or `revision_limit`. The delegation reported `completed` before.
 - Return the signature that Gemini attaches to a tool call through its OpenAI-compatible endpoint. OpenCode dropped it, and Gemini rejects the next request of the same turn without it.
 - Save and restore the OpenCode session in workspace snapshots with `opencode export` and `opencode import`. The previous commands do not exist in OpenCode, so every snapshot of a workspace with an agent session failed and the previous snapshot was kept. Large sessions are no longer cut short.

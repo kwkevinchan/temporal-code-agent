@@ -44,6 +44,8 @@ export type HeartbeatLeaseInput = LeaseBinding & {
   leaseId: string;
   leaseTtlMs: number;
   idleTtlMs: number;
+  /** Never brings the expiry forward. For everyone but the run that owns the lease. */
+  keepLonger?: boolean;
 };
 
 export type SaveSnapshotInput = {
@@ -230,9 +232,11 @@ export function heartbeatLease(
   input: HeartbeatLeaseInput,
   nowMs: number,
 ): WorkspaceRecord {
+  const held = requireHeldLease(record, input.leaseId, nowMs);
+  const expiresAt = cappedExpiry(nowMs, input.leaseTtlMs, record.hardExpiresAt);
   const lease: WorkspaceLease = {
-    ...requireHeldLease(record, input.leaseId, nowMs),
-    expiresAt: cappedExpiry(nowMs, input.leaseTtlMs, record.hardExpiresAt),
+    ...held,
+    expiresAt: input.keepLonger ? Math.max(held.expiresAt, expiresAt) : expiresAt,
     heartbeatAt: nowMs,
     ...(input.sandboxQueue !== undefined ? { sandboxQueue: input.sandboxQueue } : {}),
     ...(input.worktreePath !== undefined ? { worktreePath: input.worktreePath } : {}),

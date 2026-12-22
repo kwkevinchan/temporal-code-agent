@@ -869,6 +869,48 @@ test('Temporal time-skipping: a 10h child leaves the workspace, the offline toke
   );
 });
 
+test('Temporal time-skipping: a child on the lease of the chain does not shorten it', async () => {
+  const workflowId = 'wf-shared-lease';
+  const owner = 'user:default/alice';
+  await withWorker({ syncTimeWithTemporal: true }, async ctx => {
+    const { env, taskQueue } = ctx;
+    const entityRef = 'temporalworkflow:default/code-agent';
+    const input: DelegationWorkflowInput = {
+      delegationId: workflowId,
+      owner,
+      workspaceKey: 'alice',
+      brief: { instructions: 'shared lease' },
+      quota: { exempt: true },
+      steps: [
+        { id: 'a1', title: 'agent', kind: 'agent', instructions: 'work' },
+        {
+          id: 'c1',
+          title: 'child',
+          kind: 'workflow',
+          entityRef,
+          target: { entityRef, workflowType: 'slowFinishCodeAgentWorkflow', taskQueue, passWorkspaceLease: true },
+          input: { role: 'researcher', workspaceKey: 'alice', spec: 'look' },
+        },
+        { id: 'a2', title: 'agent', kind: 'agent', requiresApproval: true, instructions: 'finish' },
+      ],
+    };
+    const handle = await env.client.workflow.start('delegationWorkflow', { taskQueue, workflowId, args: [input] });
+    const waiting = async () => (await handle.query(delegationStatus)).waitingForApproval?.stepId === 'a2';
+    while (!(await waiting())) {
+      const { status } = await handle.describe();
+      assert.equal(status.name, 'RUNNING');
+      await env.sleep('30 seconds');
+    }
+    await handle.executeUpdate(approveStep, { args: [{ stepId: 'a2', decision: 'approve', decidedBy: owner }] });
+    const result = (await handle.result()) as DelegationFinalResult;
+    assert.equal(result.status, 'completed', JSON.stringify(result.steps));
+    assert.deepEqual(result.steps.map(step => step.status), ['completed', 'completed', 'completed']);
+    assert.equal(ctx.snapshotsTaken, 1);
+    const { events = [] } = await handle.fetchHistory();
+    assert.equal(events?.filter(event => event.activityTaskFailedEventAttributes).length, 0);
+  });
+});
+
 test('Temporal time-skipping: a child that never ends is cancelled after 23h', async () => {
   await withWorker({}, async ({ env, taskQueue }) => {
     const workflowId = 'wf-endless-child';

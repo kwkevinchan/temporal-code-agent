@@ -26,6 +26,13 @@ function createTestSandboxProvider() {
 const delegationWorkflow = createDelegationWorkflow(() => createTestSandboxProvider());
 const codeAgentWorkflow = createCodeAgentWorkflow(() => createTestSandboxProvider());
 
+/** A code agent whose last work, such as a push, comes after its last lease renewal and takes longer than the TTL. */
+async function slowFinishCodeAgentWorkflow(input) {
+  const result = await codeAgentWorkflow(input);
+  await sleep(3 * 60_000);
+  return result;
+}
+
 async function echoChildWorkflow(input) {
   if (input.waitForCancel === true) {
     await CancellationScope.current().cancelRequested;
@@ -61,5 +68,6 @@ module.exports = {
   userQuotaWorkflow,
   delegationWorkflow,
   codeAgentWorkflow,
+  slowFinishCodeAgentWorkflow,
   echoChildWorkflow,
 };
