@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
-import { startOrchestrator } from './main';
+import { startOrchestrator } from './startOrchestrator';
 
 test('startOrchestrator fails fast when LLM_BASE_URL, LLM_API_KEY, or LLM_MODEL is missing', async () => {
   await assert.rejects(

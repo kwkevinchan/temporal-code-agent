@@ -1,7 +1,7 @@
 'use strict';
 
 const { ApplicationFailure, CancellationScope, CancelledFailure, proxyActivities, sleep } = require('@temporalio/workflow');
-const { createCodeAgentWorkflow, createDelegationWorkflow, userQuotaWorkflow } = require('../dist/workflows');
+const { createCodeAgentWorkflow, createDelegationWorkflow, userQuotaWorkflow } = require('../dist/adapters/temporal-workflow/workflowBindings');
 
 const testSandbox = proxyActivities({
   startToCloseTimeout: '30 seconds',

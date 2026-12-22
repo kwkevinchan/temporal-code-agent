@@ -68,7 +68,7 @@ When `store.type: postgres` (`ORCHESTRATOR_STORE=postgres`) is used:
   - `orchestrator_runs`
   - `orchestrator_repo_grants`
   - `orchestrator_bundle_downloads`
-- All 5 tables (and their indexes) are created automatically and idempotently on orchestrator startup via `CREATE TABLE IF NOT EXISTS` under a PostgreSQL advisory lock (`packages/core/src/orchestrator/store/postgres.ts`). No manual migration script is needed, provided the database role retains `CREATE` permission on the target schema (the same permission `v0.0.1` required on initial startup).
+- All 5 tables (and their indexes) are created automatically and idempotently on orchestrator startup via `CREATE TABLE IF NOT EXISTS` under a PostgreSQL advisory lock (`packages/core/src/adapters/store-postgres/schema.ts`). No manual migration script is needed, provided the database role retains `CREATE` permission on the target schema (the same permission `v0.0.1` required on initial startup).
 - **Existing `v0.0.1` tables are unchanged**: `orchestrator_run_keys`, `orchestrator_patches`, and `orchestrator_used_jtis` have identical schemas in `v0.0.1` and `v0.1.0`.
 
 ### 4. In-flight `v0.0.1` workflow runs

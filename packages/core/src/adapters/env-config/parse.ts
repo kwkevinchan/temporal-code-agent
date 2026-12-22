@@ -5,3 +5,8 @@ export function parsePositiveInt(raw: string, name: string): number {
   }
   return parsed;
 }
+
+/** The orchestrator serves its LLM proxy under `/v1` and every other route next to it. */
+export function orchestratorBaseUrl(llmPublicUrl: string): string {
+  return llmPublicUrl.replace(/\/v1\/?$/, '');
+}

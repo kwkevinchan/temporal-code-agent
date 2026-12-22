@@ -5,7 +5,7 @@ import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { orchestratorActivities } from '../../orchestrator/activities';
+import { orchestratorActivities } from '../temporal-activities';
 import { bundle, pushPatch } from '../git-cli/gitCli';
 import type { GitHost } from '../../usecases/ports/gitHost';
 import { emptyMcpGatewayConfig } from '../mcp/config';

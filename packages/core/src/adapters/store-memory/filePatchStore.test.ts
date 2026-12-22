@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { ApplicationFailure } from '@temporalio/activity';
-import { orchestratorActivities } from '../../orchestrator/activities';
+import { orchestratorActivities } from '../temporal-activities';
 import { PatchStore } from './filePatchStore';
 import { LlmProxy } from '../http/orchestratorHttpServer';
 

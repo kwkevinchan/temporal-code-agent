@@ -7,6 +7,7 @@ import { branchLinksFor, countAgentRevisions, pushPatch } from '../git-cli/gitCl
 import type { LlmAuthProvider } from '../llm-client/llmAuth';
 import { recordAllowedBundleBaseCommit } from '../repo-access/repoAccess';
 import { proposeRepoMemory } from '../repo-memory/repoMemory';
+import { orchestratorBaseUrl } from '../env-config/parse';
 
 type GitAndMemoryActivities = Pick<
   OrchestratorActivities,
@@ -54,7 +55,7 @@ export function createGitAndMemoryActivities({
         await recordAllowedBundleBaseCommit(runStore, runId, repo, branch, baseCommit);
       }
       const query = baseCommit ? `?baseCommit=${encodeURIComponent(baseCommit)}` : '';
-      const orchestratorUrl = publicUrl.replace(/\/v1\/?$/, '');
+      const orchestratorUrl = orchestratorBaseUrl(publicUrl);
       return { bundleUrl: `${orchestratorUrl}/bundle/${repo}/${encodeURIComponent(branch)}${query}` };
     },
     /** Fetches the patch from the orchestrator store, verifies its SHA-256, applies it, and pushes a new branch. */

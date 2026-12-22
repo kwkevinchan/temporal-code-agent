@@ -1,9 +1,9 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import { ActivityFailure, ApplicationFailure, TimeoutFailure, type SearchAttributes } from '@temporalio/workflow';
-import { MAX_SANDBOX_RETRIES, runCodeAgentWorkflow, type CodeAgentWorkflowDeps } from './adapters/temporal-workflow/codeAgentEntry';
-import type { PatchRef } from './domain/shared/constants';
-import { readInput } from './domain/contracts/input';
+import { MAX_SANDBOX_RETRIES, runCodeAgentWorkflow, type CodeAgentWorkflowDeps } from './codeAgentEntry';
+import type { PatchRef } from '../../domain/shared/constants';
+import { readInput } from '../../domain/contracts/input';
 import type {
   AcceptTicketArgs,
   AcceptTicketResult,
@@ -11,11 +11,11 @@ import type {
   IssueRunKeyArgs,
   PendingWriteApprovals,
   ReauthStatus,
-} from './orchestrator/activities';
-import type { VerifiedGrant, VerifyGrantInput } from './usecases/ports/grantVerifier';
-import { FakeSandboxProvider } from './adapters/sandbox-fake/fakeProvider';
-import type { PendingQuestion, PendingReauth } from './usecases/code-agent/waitLoop';
-import type { WaitRuntime } from './usecases/ports/workflowRuntime';
+} from '../temporal-activities';
+import type { VerifiedGrant, VerifyGrantInput } from '../../usecases/ports/grantVerifier';
+import { FakeSandboxProvider } from '../sandbox-fake/fakeProvider';
+import type { PendingQuestion, PendingReauth } from '../../usecases/code-agent/waitLoop';
+import type { WaitRuntime } from '../../usecases/ports/workflowRuntime';
 
 type WaitAction =
   | { type: 'timeout' }

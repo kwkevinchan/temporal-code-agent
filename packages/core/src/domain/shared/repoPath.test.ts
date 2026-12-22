@@ -2,7 +2,7 @@ import { strict as assert } from 'node:assert';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { runCodeAgentWorkflow, type CodeAgentWorkflowDeps } from '../../adapters/temporal-workflow/codeAgentEntry';
-import type { PendingWriteApprovals } from '../../orchestrator/activities';
+import type { PendingWriteApprovals } from '../../adapters/temporal-activities';
 import { referenceRepoDirName, sha256Hex } from './repoPath';
 import { FakeSandboxProvider } from '../../adapters/sandbox-fake/fakeProvider';
 import type { PendingQuestion } from '../../usecases/code-agent/waitLoop';

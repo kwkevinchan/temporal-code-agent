@@ -2,7 +2,7 @@ import { strict as assert } from 'node:assert';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { Socket } from 'node:net';
 import { test } from 'node:test';
-import { orchestratorActivities, type OrchestratorActivities } from '../../orchestrator/activities';
+import { orchestratorActivities, type OrchestratorActivities } from '../temporal-activities';
 import { LlmProxy } from '../http/orchestratorHttpServer';
 import { createMemoryOrchestratorStores } from '../store-memory/memoryStores';
 import { createPostgresOrchestratorStores } from '../store-postgres/postgresLedgerStores';

@@ -3,6 +3,7 @@ import { isWorkspaceError, type WorkspaceRecord } from '../../domain/workspace/t
 import type { OrchestratorActivities } from '../../usecases/ports/orchestratorActivities';
 import type { WorkspaceService } from '../../usecases/workspace/workspaceService';
 import { discoverLiveSandboxes, type SandboxDiscoveryOptions } from '../temporal-client/discovery';
+import { orchestratorBaseUrl } from '../env-config/parse';
 
 type WorkspaceActivities = Pick<
   OrchestratorActivities,
@@ -40,7 +41,7 @@ export function createWorkspaceActivities(
   /** Adds the URLs and limits a sandbox needs to renew the lease and move snapshots. */
   function withSandboxLinks<T extends { workspace: WorkspaceRecord }>(leased: T) {
     const { id, latestSnapshot } = leased.workspace;
-    const workspaceUrl = `${publicUrl.replace(/\/v1\/?$/, '')}/workspaces/${encodeURIComponent(id)}`;
+    const workspaceUrl = `${orchestratorBaseUrl(publicUrl)}/workspaces/${encodeURIComponent(id)}`;
     return {
       ...leased,
       snapshotUploadUrl: `${workspaceUrl}/snapshots`,

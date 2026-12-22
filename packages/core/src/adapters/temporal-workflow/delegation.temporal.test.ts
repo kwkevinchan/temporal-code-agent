@@ -17,7 +17,7 @@ import {
   type DelegationWorkflowInput,
   type WorkflowContract,
 } from './delegationTypesEntry';
-import { orchestratorActivities } from '../../orchestrator/activities';
+import { orchestratorActivities } from '../temporal-activities';
 import {
   createDelegationAddStepHandler,
   createTemporalQuotaClient,

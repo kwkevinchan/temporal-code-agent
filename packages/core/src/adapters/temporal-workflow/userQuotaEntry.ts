@@ -11,7 +11,7 @@ import type { OrchestratorActivities } from '../../usecases/ports/orchestratorAc
 import type { UserQuotaRuntime } from '../../usecases/ports/workflowRuntime';
 import { runUserQuota } from '../../usecases/quota/runUserQuota';
 import { quotaSlotGranted } from './messages';
-import { conditionMet, setMessageHandler } from './workflowBindings';
+import { conditionMet, setMessageHandler } from './temporalRuntime';
 
 export type { UserQuotaRuntime };
 

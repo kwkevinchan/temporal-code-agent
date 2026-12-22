@@ -47,7 +47,7 @@ When `revisionCount >= maxRevisions` (default `3`, max `10`):
 
 ### Spec truncation (`MAX_SPEC_CHARS`)
 
-`MAX_SPEC_CHARS` is a compile-time constant (`32000` Unicode code points in `packages/core/src/config.ts`), not an environment variable.
+`MAX_SPEC_CHARS` is a compile-time constant (`32000` Unicode code points in `packages/core/src/domain/shared/constants.ts`), not an environment variable.
 
 - Inside the workflow, `readInput` truncates `spec` to `32000` characters with `truncateHeadTail` (preserving both the beginning and the end of the text with an omitted-count marker in the middle). Later additions appended during the workflow—such as `## Human answer`, write-approval outcomes, or re-login notices—are also truncated back to `MAX_SPEC_CHARS`.
 - **Why trigger scripts truncate a second time before `temporal workflow start`**: Temporal records the raw workflow start payload in the workflow execution history *before* workflow code runs `readInput`. Review threads and failed CI logs can easily reach megabytes; truncating `spec` to `32000` characters inside the CI/trigger script before calling `temporal workflow start` keeps the initial `WorkflowExecutionStarted` history event small.

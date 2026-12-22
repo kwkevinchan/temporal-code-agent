@@ -25,7 +25,7 @@ Validate every workflow input and runtime configuration deterministically before
      - Public entrypoint `@temporal-code-agent/core/contractValidator` (`validateJsonSchema`, `resolveContractOperation`).
    - **Guardrail Tests**:
      - [packages/core/test/workflows-and-json-contracts.contract.test.mjs](../packages/core/test/workflows-and-json-contracts.contract.test.mjs) (`code-agent.contract.json v1.0.0 validates execute inputs and outputs`, `delegation.contract.json v1.0.0 validates execute inputs and outputs`, `readInput enforces required fields, scratch exemptions, branch rules, and numeric bounds`).
-     - `packages/core/src/input.test.ts`.
+     - `packages/core/src/domain/contracts/input.test.ts`.
 
 2. **Environment Configuration, Queue Routing, and Text Truncation**
    - **Behavior**:
@@ -41,7 +41,7 @@ Validate every workflow input and runtime configuration deterministically before
      - [scripts/check-docs.mjs](../scripts/check-docs.mjs) (bidirectional 71-variable check against [docs/configuration.md](./configuration.md)).
      - [packages/core/test/env-and-snapshot.contract.test.mjs](../packages/core/test/env-and-snapshot.contract.test.mjs) (`environment variable parser defaults match hardcoded literal contract` and `startOrchestrator applies runtime default env vars including LLM_PUBLIC_URL and MCP_PUBLIC_URL`).
      - [packages/core/test/workflows-and-json-contracts.contract.test.mjs](../packages/core/test/workflows-and-json-contracts.contract.test.mjs) (`frozen queue names, quota id normalization, replay patches, and workflow message definitions`).
-     - `packages/core/src/config.test.ts` and `packages/core/src/truncate.test.ts`.
+     - `packages/core/src/adapters/env-config/configEntry.test.ts` and `packages/core/src/domain/shared/truncate.test.ts`.
 
 3. **Signed Grant Verification and Keycloak Token Exchange Adapter**
    - **Behavior**:
@@ -54,7 +54,7 @@ Validate every workflow input and runtime configuration deterministically before
    - **Guardrail Tests**:
      - [packages/core/test/activities.contract.test.mjs](../packages/core/test/activities.contract.test.mjs) (`verifyGrant attaches upsertSearchAttributes: false when UPSERT_SEARCH_ATTRIBUTES=false`).
      - [packages/core/test/exports.contract.test.mjs](../packages/core/test/exports.contract.test.mjs).
-     - `packages/core/src/orchestrator/grant.test.ts`, `packages/grant-backstage/src/grantVerifier.test.ts`, `packages/auth-keycloak/src/keycloakAdapter.test.ts`.
+     - `packages/core/src/adapters/grant/grantEnv.test.ts`, `packages/grant-backstage/src/grantVerifier.test.ts`, `packages/auth-keycloak/src/keycloakAdapter.test.ts`.
 
 ---
 
@@ -72,14 +72,14 @@ Consolidate all shared orchestrator state (short-lived run keys, patch/snapshot 
      - `RunStore` registers runs once (`insert-once`), extends expiry monotonically while cascading expiry extensions to `orchestrator_repo_grants` and `orchestrator_bundle_downloads`, accumulates usage idempotently per `accumulatedKey`, tracks `waiting` metadata, and serializes per-run mutations via `lockRun` (including legacy read fallback to `orchestrator_mcp_runs`).
      - `McpCallLogStore` atomically reserves quota against `maxCallsPerRun` and `maxRunBytes` (recording `over_limit` with `0` bytes on rejection, or `pending` finalized to `success`/`denied`/`blocked`/`timeout`/`error`), retaining call logs for 30 days.
    - **Guardrail Tests**:
-     - `packages/core/src/orchestrator/store/store.test.ts` (runs against both `memory` and PostgreSQL 16 in CI).
+     - `packages/core/src/adapters/store-postgres/store.test.ts` (runs against both `memory` and PostgreSQL 16 in CI).
 
 2. **Workspace Lease State Machine and Patch/Snapshot Blob Storage**
    - **Behavior**:
      - `WorkspaceStore` enforces strict owner isolation (any cross-owner operation throws `WorkspaceError('workspace_not_found')`), computes `idleExpiresAt = min(now + idleTtlMs, hardExpiresAt)`, caps lease expiry at `hardExpiresAt`, lazily transitions expired active workspaces to `expired` tombstones, rejects concurrent lease claims by different holders with `workspace_busy` (while renewing idempotently for the same holder), validates `leaseId`/`expectedWorktreePath`/`expectedSandboxQueue` in `verifyLease`, rejects `destroy` without `force: true` on active leases with `workspace_busy`, and sweeps expired tombstones returning orphaned snapshot IDs.
      - `PatchStore` / `PostgresPatchStore` stores binary diffs and gzipped snapshots as `patch-<32-hex>` blobs and verifies byte size and SHA-256 via `timingSafeEqual` on `readVerified`.
    - **Guardrail Tests**:
-     - `packages/core/src/orchestrator/store/store.test.ts`, `packages/core/src/orchestrator/patchStore.test.ts`, `packages/core/src/orchestrator/workspace.test.ts`.
+     - `packages/core/src/adapters/store-postgres/store.test.ts`, `packages/core/src/adapters/store-memory/filePatchStore.test.ts`, `packages/core/src/usecases/workspace/workspaceService.test.ts`.
 
 3. **PostgreSQL 9-Table Schema Contract**
    - **Frozen Contract**:
@@ -116,7 +116,7 @@ Keep sandbox pods stateless, read-only hardened, and replaceable while persistin
    - **Guardrail Tests**:
      - [packages/core/test/activities.contract.test.mjs](../packages/core/test/activities.contract.test.mjs) (`orchestratorActivities exposes exactly 36 public activities without _verifyInternalChildGrant`, `callee contract: all 36 orchestrator activities match wire input and output shapes`, `workspace errors map to non-retryable ApplicationFailure with WorkspaceErrorCode`).
      - [packages/core/test/exports.contract.test.mjs](../packages/core/test/exports.contract.test.mjs).
-     - `packages/core/src/orchestrator/workspace.test.ts`, `packages/core/src/orchestrator/discovery.test.ts`.
+     - `packages/core/src/usecases/workspace/workspaceService.test.ts`, `packages/core/src/adapters/temporal-client/discovery.test.ts`.
 
 2. **Sandbox Activities, STS Soft Guard, Verification, and Snapshot Envelope**
    - **Behavior**:
@@ -149,7 +149,7 @@ Isolate all Git hosting credentials and write operations inside the orchestrator
      - Activity `sourceFor`; built-in MCP tool `request_repo_access`.
    - **Guardrail Tests**:
      - [packages/core/test/env-and-snapshot.contract.test.mjs](../packages/core/test/env-and-snapshot.contract.test.mjs) (`core and sandbox-sts referenceRepoDirName implementations match across <200, =200, and >200 char paths`).
-     - `packages/core/src/orchestrator/repoAccess.test.ts`, `packages/core/src/referenceRepoDir.test.ts`, `packages/sandbox-sts/src/workspace.test.ts`.
+     - `packages/core/src/adapters/repo-access/repoAccess.test.ts`, `packages/core/src/domain/shared/repoPath.test.ts`, `packages/sandbox-sts/src/workspace.test.ts`.
 
 2. **Git Bundles, 3-Way Patch Push, PR/MR Creation, and Repository Memory**
    - **Behavior**:
@@ -160,7 +160,7 @@ Isolate all Git hosting credentials and write operations inside the orchestrator
      - Orchestrator Activities: `pushAndOpenPR`, `branchLinks`, `countAgentRevisions`, `proposeRepoMemory`.
    - **Guardrail Tests**:
      - [packages/core/test/activities.contract.test.mjs](../packages/core/test/activities.contract.test.mjs) (`callee contract: all 36 orchestrator activities match wire input and output shapes`, `caller contract: runCodeAgentWorkflow emits expected wire argument keys to activities`, `pushAndOpenPR throws non-retryable PatchNotFound when patch is missing`).
-     - `packages/core/src/orchestrator/gitHost.test.ts`, `packages/core/src/orchestrator/patchStore.test.ts`, `packages/core/src/orchestrator/repoMemory.test.ts`.
+     - `packages/core/src/adapters/git-host/gitHost.test.ts`, `packages/core/src/adapters/store-memory/filePatchStore.test.ts`, `packages/core/src/adapters/repo-memory/repoMemory.test.ts`.
 
 ---
 
@@ -186,7 +186,7 @@ Provide a single orchestrator HTTP gateway (`PROXY_PORT`) authenticated by short
      - Orchestrator Activities: `issueRunKey`, `revokeRunKey`.
    - **Guardrail Tests**:
      - [packages/core/test/http-routes.contract.test.mjs](../packages/core/test/http-routes.contract.test.mjs) (all 8 route contract tests covering all 10 HTTP endpoints and baseline edge cases).
-     - `packages/core/src/orchestrator/proxy.test.ts`, `packages/core/src/orchestrator/mcp/gateway.test.ts`.
+     - `packages/core/src/adapters/http/orchestratorHttpServer.test.ts`, `packages/core/src/adapters/mcp/gateway.test.ts`.
 
 2. **MCP Gateway, Per-Call Write Approvals, JWE Tickets, and OAuth Token Exchange**
    - **Behavior**:
@@ -198,7 +198,7 @@ Provide a single orchestrator HTTP gateway (`PROXY_PORT`) authenticated by short
      - Public entrypoints `@temporal-code-agent/core/ticket` and `@temporal-code-agent/core/tokenExchange`.
    - **Guardrail Tests**:
      - [packages/core/test/exports.contract.test.mjs](../packages/core/test/exports.contract.test.mjs).
-     - `packages/core/src/orchestrator/mcp/gateway.test.ts`, `packages/core/src/orchestrator/mcp/tokenExchange.test.ts`, `packages/core/src/orchestrator/mcp/ticket.test.ts`, `packages/core/src/orchestrator/mcp/config.test.ts`.
+     - `packages/core/src/adapters/mcp/gateway.test.ts`, `packages/core/src/adapters/token-exchange/tokenExchangeService.test.ts`, `packages/core/src/adapters/token-exchange/ticket.test.ts`, `packages/core/src/adapters/mcp/config.test.ts`.
 
 ---
 
@@ -230,7 +230,7 @@ Guarantee durable progress for single-task `researcher` and `coder` runs across 
    - **Guardrail Tests**:
      - [packages/sandbox-sts/src/replay.test.ts](../packages/sandbox-sts/src/replay.test.ts) (`Worker.runReplayHistory replays recorded discoverSandboxes history and detects missing discovery` and `Worker.runReplayHistory replays all 13 recorded scenario fixtures`: fixtures `code-agent-coder-success.json`, `code-agent-question-answered.json`, `code-agent-verify-failed-answered.json`, `code-agent-reauth.json`, `code-agent-write-and-repo-approval.json`, `code-agent-stopped.json`, `code-agent-cancelled.json`, `code-agent-timeout.json`, `code-agent-workspace-resume-failover.json`).
      - [packages/core/test/workflows-and-json-contracts.contract.test.mjs](../packages/core/test/workflows-and-json-contracts.contract.test.mjs) and [packages/core/test/activities.contract.test.mjs](../packages/core/test/activities.contract.test.mjs).
-     - `packages/core/src/workflows.test.ts` and `packages/core/src/wait.test.ts`.
+     - `packages/core/src/adapters/temporal-workflow/workflowBindings.test.ts` and `packages/core/src/usecases/code-agent/waitLoop.test.ts`.
 
 ---
 

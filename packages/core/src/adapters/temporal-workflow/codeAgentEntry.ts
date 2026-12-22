@@ -1,7 +1,7 @@
 import type { CodeAgentResult } from '../../domain/shared/coderResult';
 import { runCodeAgent } from '../../usecases/code-agent/runCodeAgent';
 import type { CodeAgentWorkflowDeps } from '../../usecases/code-agent/runState';
-import { toTemporalFailure } from './workflowBindings';
+import { toTemporalFailure } from './temporalRuntime';
 
 export type { CodeAgentWorkflowDeps };
 export {

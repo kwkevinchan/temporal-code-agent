@@ -12,7 +12,7 @@ import { readInput } from '../../domain/contracts/input';
 import { FakeSandboxProvider } from '../../adapters/sandbox-fake/fakeProvider';
 import type { WaitRuntime } from '../ports/workflowRuntime';
 import { isWorkspaceError, isWorkspaceLostError } from '../../domain/workspace/types';
-import { orchestratorActivities } from '../../orchestrator/activities';
+import { orchestratorActivities } from '../../adapters/temporal-activities';
 import { pushPatch } from '../../adapters/git-cli/gitCli';
 import type { GitHost } from '../ports/gitHost';
 import { LlmProxy } from '../../adapters/http/orchestratorHttpServer';

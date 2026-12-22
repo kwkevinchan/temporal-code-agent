@@ -15,7 +15,7 @@ import { ORCHESTRATOR_QUEUE } from '../../domain/shared/constants';
 import type { DelegationDeps, DelegationOrchestratorDeps, InvokeTargetFn } from '../../usecases/delegation/delegationRun';
 import { runDelegation } from '../../usecases/delegation/runDelegation';
 import type { WaitLog } from '../../usecases/ports/workflowRuntime';
-import { bindSetHandler, conditionMet, toTemporalFailure } from './workflowBindings';
+import { bindSetHandler, conditionMet, toTemporalFailure } from './temporalRuntime';
 
 export type { DelegationOrchestratorDeps, InvokeTargetFn };
 

@@ -1,7 +1,7 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import { LlmProxy } from '../http/orchestratorHttpServer';
-import { orchestratorActivities } from '../../orchestrator/activities';
+import { orchestratorActivities } from '../temporal-activities';
 import { createMemoryOrchestratorStores } from '../store-memory/memoryStores';
 import { createPostgresOrchestratorStores } from '../store-postgres/postgresLedgerStores';
 import type { RunStore } from '../../domain/ledger/ports';

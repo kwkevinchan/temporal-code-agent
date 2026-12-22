@@ -22,6 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Internal refactor, no behavior change: move `packages/core/src` to four layers (`domain`, `usecases`, `adapters`, `infra`). Public subpaths and their exports are unchanged.
 - Switch sandbox `collectGarbage` to expire idle worktrees per `<taskId>` instead of by parent `<workspaceKey>` directory mtime.
 - Narrow OpenCode `bash` permissions on `sandbox-sts` coder runs to a default-deny soft guard allowlist plus explicit traversal/PVC/network deny rules (extendable via `SANDBOX_BASH_EXTRA_ALLOW`; documented as accident prevention, not hard isolation).
 - Return HTTP `403` with `error.code: "token_limit_reached"` instead of `429` from the orchestrator proxy when a run reaches `maxTokens`, avoiding unnecessary retry backoff in OpenCode / AI SDK; `OpenCodeRunner` reports this as a non-retryable `TokenLimitReached` `ApplicationFailure`.

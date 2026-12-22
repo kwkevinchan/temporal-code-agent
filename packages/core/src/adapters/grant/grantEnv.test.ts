@@ -1,7 +1,7 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import { ApplicationFailure } from '@temporalio/activity';
-import { orchestratorActivities } from '../../orchestrator/activities';
+import { orchestratorActivities } from '../temporal-activities';
 import {
   createDefaultGrantVerifier,
   createGrantVerifierFromEnv,

@@ -3,7 +3,7 @@ import { createServer } from 'node:http';
 import { test } from 'node:test';
 import { LlmProxy } from '../http/orchestratorHttpServer';
 import { runContextFromStore } from '../mcp/runContext';
-import { orchestratorActivities } from '../../orchestrator/activities';
+import { orchestratorActivities } from '../temporal-activities';
 import { isWorkspaceError } from '../../domain/workspace/types';
 import type { McpCallLogStore, OrchestratorStores, RunStore, WorkspaceStore } from '../../domain/ledger/ports';
 import {
