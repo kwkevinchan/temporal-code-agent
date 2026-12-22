@@ -156,8 +156,9 @@ export class LlmProxy {
   }
 
   private async handle(req: IncomingMessage, res: ServerResponse) {
-    if (req.method === 'GET' && req.url === '/health') return void res.writeHead(200).end('ok');
-    if (isMcpPath(req.url)) {
+    const [reqPath, reqQuery] = (req.url ?? '').split('?');
+    if (req.method === 'GET' && reqPath === '/health') return void res.writeHead(200).end('ok');
+    if (isMcpPath(reqPath)) {
       if (!this.options.mcp) return this.deny(res, 404, 'mcp gateway is disabled');
       return this.options.mcp.handle(req, res, {
         authenticate: async () => {
@@ -167,7 +168,7 @@ export class LlmProxy {
         },
       });
     }
-    if (req.method === 'POST' && req.url?.split('?')[0] === '/delegation/steps' && this.options.delegationAddStep) {
+    if (req.method === 'POST' && reqPath === '/delegation/steps' && this.options.delegationAddStep) {
       const holder = await this.runFromBearer(req);
       if (!holder || holder.revoked || this.now() > holder.expiresAt) {
         return this.deny(res, 401, 'unknown or expired key');
@@ -203,7 +204,7 @@ export class LlmProxy {
         return this.deny(res, 400, error instanceof Error ? error.message : String(error));
       }
     }
-    if (req.method === 'GET' && req.url?.split('?')[0] === '/repos' && this.options.repoAccess) {
+    if (req.method === 'GET' && reqPath === '/repos' && this.options.repoAccess) {
       const holder = await this.runFromBearer(req);
       if (!holder || holder.revoked || this.now() > holder.expiresAt) return this.deny(res, 401, 'unknown or expired key');
       const repos = await this.options.repoAccess.listRepos(holder.runId);
@@ -211,7 +212,6 @@ export class LlmProxy {
       res.writeHead(200, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) });
       return void res.end(body);
     }
-    const [reqPath, reqQuery] = (req.url ?? '').split('?');
     const bundle = req.method === 'GET' ? /^\/bundle\/(.+)\/([^/]+)$/.exec(reqPath) : null;
     if (bundle && this.options.bundle) {
       const holder = await this.runFromBearer(req);
@@ -265,19 +265,13 @@ export class LlmProxy {
         return void res.end(JSON.stringify(lease));
       } catch (error) {
         if (isWorkspaceError(error)) {
-          const status =
-            error.code === 'workspace_not_found'
-              ? 404
-              : error.code === 'workspace_expired' || error.code === 'workspace_destroyed'
-                ? 410
-                : 409;
-          return this.deny(res, status, error.message, error.code);
+          return this.deny(res, workspaceErrorStatus(error.code), error.message, error.code);
         }
         return this.deny(res, 400, (error as Error).message);
       }
     }
     const wsSnapshotUpload =
-      req.method === 'POST' ? /^\/workspaces\/([^/]+)\/snapshots$/.exec(req.url?.split('?')[0] ?? '') : null;
+      req.method === 'POST' ? /^\/workspaces\/([^/]+)\/snapshots$/.exec(reqPath) : null;
     if (wsSnapshotUpload && this.options.workspaceSnapshots) {
       const holder = await this.runFromBearer(req);
       if (!holder || holder.revoked || this.now() > holder.expiresAt) return this.deny(res, 401, 'unknown or expired key');
@@ -311,23 +305,13 @@ export class LlmProxy {
         return void res.end(JSON.stringify(ref));
       } catch (error) {
         if (isWorkspaceError(error)) {
-          const status =
-            error.code === 'snapshot_too_large'
-              ? 413
-              : error.code === 'workspace_not_found'
-                ? 404
-                : error.code === 'workspace_expired' || error.code === 'workspace_destroyed'
-                  ? 410
-                  : error.code === 'workspace_repo_denied'
-                    ? 403
-                    : 409;
-          return this.deny(res, status, error.message, error.code);
+          return this.deny(res, workspaceErrorStatus(error.code), error.message, error.code);
         }
         return this.deny(res, 400, (error as Error).message);
       }
     }
     const wsSnapshotDownload =
-      req.method === 'GET' ? /^\/workspaces\/([^/]+)\/snapshots\/latest$/.exec(req.url?.split('?')[0] ?? '') : null;
+      req.method === 'GET' ? /^\/workspaces\/([^/]+)\/snapshots\/latest$/.exec(reqPath) : null;
     if (wsSnapshotDownload && this.options.workspaceSnapshots) {
       const holder = await this.runFromBearer(req);
       if (!holder || holder.revoked || this.now() > holder.expiresAt) return this.deny(res, 401, 'unknown or expired key');
@@ -343,18 +327,12 @@ export class LlmProxy {
         return void res.end(data);
       } catch (error) {
         if (isWorkspaceError(error)) {
-          const status =
-            error.code === 'workspace_not_found'
-              ? 404
-              : error.code === 'workspace_expired' || error.code === 'workspace_destroyed'
-                ? 410
-                : 403;
-          return this.deny(res, status, error.message, error.code);
+          return this.deny(res, workspaceErrorStatus(error.code), error.message, error.code);
         }
         return this.deny(res, 500, (error as Error).message);
       }
     }
-    if (req.method === 'POST' && req.url === '/patches' && this.options.savePatch) {
+    if (req.method === 'POST' && reqPath === '/patches' && this.options.savePatch) {
       const holder = await this.runFromBearer(req);
       if (!holder || holder.revoked || this.now() > holder.expiresAt) return this.deny(res, 401, 'unknown or expired key');
       const limit = this.options.maxPatchBytes ?? DEFAULT_MAX_PATCH_BYTES;
@@ -376,7 +354,7 @@ export class LlmProxy {
         return this.deny(res, 400, (error as Error).message);
       }
     }
-    if (req.method !== 'POST' || !req.url?.endsWith('/chat/completions')) {
+    if (req.method !== 'POST' || !reqPath.endsWith('/chat/completions')) {
       return this.deny(res, 404, 'only chat completions');
     }
     const run = await this.runFromBearer(req);
@@ -421,8 +399,23 @@ export class LlmProxy {
   }
 }
 
-function isMcpPath(url: string | undefined): boolean {
-  const path = (url ?? '').split('?')[0];
+function workspaceErrorStatus(code: string): number {
+  switch (code) {
+    case 'snapshot_too_large':
+      return 413;
+    case 'workspace_not_found':
+      return 404;
+    case 'workspace_expired':
+    case 'workspace_destroyed':
+      return 410;
+    case 'workspace_repo_denied':
+      return 403;
+    default:
+      return 409;
+  }
+}
+
+function isMcpPath(path: string | undefined): boolean {
   return path === '/mcp' || path === '/mcp/';
 }
 

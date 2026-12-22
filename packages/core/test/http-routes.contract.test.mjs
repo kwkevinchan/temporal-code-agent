@@ -39,7 +39,7 @@ async function startProxy(options = {}) {
   };
 }
 
-test('GET /health returns 200 ok and query string currently returns 404', async () => {
+test('GET /health returns 200 ok including when a query string is present', async () => {
   const srv = await startProxy();
   try {
     const okRes = await fetch(`${srv.baseUrl}/health`);
@@ -47,7 +47,8 @@ test('GET /health returns 200 ok and query string currently returns 404', async 
     assert.equal(await okRes.text(), 'ok');
 
     const probeRes = await fetch(`${srv.baseUrl}/health?probe=1`);
-    assert.equal(probeRes.status, 404);
+    assert.equal(probeRes.status, 200);
+    assert.equal(await probeRes.text(), 'ok');
   } finally {
     await srv.close();
   }
@@ -280,7 +281,7 @@ test('GET /bundle/:repo/:branch and ?baseCommit= fail closed with 403 and allow 
   }
 });
 
-test('workspace heartbeat and snapshot routes enforce status codes including baseline workspace_lost mapping', async () => {
+test('workspace heartbeat and snapshot routes enforce status codes including unified 409 for workspace_lost', async () => {
   let mode = 'ok';
   const srv = await startProxy({
     workspaceSnapshots: {
@@ -363,7 +364,7 @@ test('workspace heartbeat and snapshot routes enforce status codes including bas
       404,
     );
 
-    // Current baseline: unlisted WorkspaceError('workspace_lost') returns 409 on heartbeat & snapshots, 403 on snapshots/latest
+    // Unlisted WorkspaceError('workspace_lost') returns 409 uniformly across heartbeat, snapshots, and snapshots/latest
     mode = 'lost';
     assert.equal(
       (await fetch(`${srv.baseUrl}/workspaces/${VALID_WS_ID}/heartbeat`, { method: 'POST', headers: authWithLease })).status,
@@ -375,14 +376,14 @@ test('workspace heartbeat and snapshot routes enforce status codes including bas
     );
     assert.equal(
       (await fetch(`${srv.baseUrl}/workspaces/${VALID_WS_ID}/snapshots/latest`, { headers: auth })).status,
-      403,
+      409,
     );
   } finally {
     await srv.close();
   }
 });
 
-test('POST /patches enforces 201, 401, 413, and query string currently returns 404', async () => {
+test('POST /patches enforces 201, 401, 413, and strips query strings', async () => {
   const srv = await startProxy({
     maxPatchBytes: 16,
     savePatch: async data => ({ id: 'patch-1', sha256: '0'.repeat(64), bytes: data.byteLength }),
@@ -394,13 +395,13 @@ test('POST /patches enforces 201, 401, 413, and query string currently returns 4
     assert.equal((await fetch(`${srv.baseUrl}/patches`, { method: 'POST', body: 'diff' })).status, 401);
     assert.equal((await fetch(`${srv.baseUrl}/patches`, { method: 'POST', headers: auth, body: 'x'.repeat(32) })).status, 413);
     assert.equal((await fetch(`${srv.baseUrl}/patches`, { method: 'POST', headers: auth, body: 'diff' })).status, 201);
-    assert.equal((await fetch(`${srv.baseUrl}/patches?x=1`, { method: 'POST', headers: auth, body: 'diff' })).status, 404);
+    assert.equal((await fetch(`${srv.baseUrl}/patches?x=1`, { method: 'POST', headers: auth, body: 'diff' })).status, 201);
   } finally {
     await srv.close();
   }
 });
 
-test('POST /v1/chat/completions enforces 200, 401, 403 (token_limit_reached), and query string currently returns 404', async () => {
+test('POST /v1/chat/completions enforces 200, 401, 403 (token_limit_reached), and strips query strings', async () => {
   const srv = await startProxy();
   try {
     const key = await srv.proxy.issue('run-llm', 60_000, 10);
@@ -426,13 +427,15 @@ test('POST /v1/chat/completions enforces 200, 401, 403 (token_limit_reached), an
     const limitBody = await limitRes.json();
     assert.equal(limitBody.error.code, 'token_limit_reached');
 
-    // Current baseline: query string does not end with /chat/completions -> 404
+    // Query string is stripped so /v1/chat/completions?x=1 matches and returns 200 for a fresh run key
+    const queryKey = await srv.proxy.issue('run-llm-query', 60_000, 100);
     const queryRes = await fetch(`${srv.baseUrl}/v1/chat/completions?x=1`, {
       method: 'POST',
-      headers: auth,
-      body: '{}',
+      headers: { authorization: `Bearer ${queryKey}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ messages: [{ role: 'user', content: 'hi' }] }),
     });
-    assert.equal(queryRes.status, 404);
+    assert.equal(queryRes.status, 200);
+    await queryRes.text();
   } finally {
     await srv.close();
   }

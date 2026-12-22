@@ -40,12 +40,16 @@ function assertHttpUrl(value: string, name: string): string {
 }
 
 function resolveTokenUrl(env: NodeJS.ProcessEnv): { tokenUrl: string; revokeUrl?: string } {
+  const explicitRevoke = env.TOKEN_EXCHANGE_REVOKE_URL?.trim();
+  const validatedRevoke = explicitRevoke ? assertHttpUrl(explicitRevoke, 'TOKEN_EXCHANGE_REVOKE_URL') : undefined;
   const direct = env.TOKEN_EXCHANGE_TOKEN_URL?.trim();
   if (direct) {
     const tokenUrl = assertHttpUrl(direct, 'TOKEN_EXCHANGE_TOKEN_URL');
-    const revokeUrl = tokenUrl.endsWith('/token')
-      ? `${tokenUrl.slice(0, -'/token'.length)}/revoke`
+    const trimmedTokenUrl = tokenUrl.replace(/\/$/, '');
+    const derivedRevoke = trimmedTokenUrl.endsWith('/token')
+      ? `${trimmedTokenUrl.slice(0, -'/token'.length)}/revoke`
       : undefined;
+    const revokeUrl = validatedRevoke ?? derivedRevoke;
     return { tokenUrl, ...(revokeUrl ? { revokeUrl } : {}) };
   }
   const base = env.TOKEN_EXCHANGE_BASE_URL?.trim();
@@ -59,7 +63,7 @@ function resolveTokenUrl(env: NodeJS.ProcessEnv): { tokenUrl: string; revokeUrl?
   const prefix = `${root}/realms/${encodeURIComponent(realm)}/protocol/openid-connect`;
   return {
     tokenUrl: `${prefix}/token`,
-    revokeUrl: `${prefix}/revoke`,
+    revokeUrl: validatedRevoke ?? `${prefix}/revoke`,
   };
 }
 
@@ -73,6 +77,11 @@ export function loadKeycloakTokenExchangeConfig(
   const core = loadCoreTokenExchangeConfig(env);
   if (!core) return undefined;
   const { tokenUrl, revokeUrl } = resolveTokenUrl(env);
+  if (!revokeUrl) {
+    console.warn(
+      'keycloak token revocation endpoint could not be derived from TOKEN_EXCHANGE_TOKEN_URL; set TOKEN_EXCHANGE_REVOKE_URL to enable token revocation',
+    );
+  }
   const clientId = required(env.TOKEN_EXCHANGE_CLIENT_ID, 'TOKEN_EXCHANGE_CLIENT_ID');
   const clientSecret = required(env.TOKEN_EXCHANGE_CLIENT_SECRET, 'TOKEN_EXCHANGE_CLIENT_SECRET');
   return {
@@ -221,19 +230,25 @@ export class KeycloakTokenExchangeAdapter implements TokenExchangeAdapter {
   }
 
   async revokeToken(refreshToken: string): Promise<void> {
-    if (!this.options.revokeUrl) return;
+    if (!this.options.revokeUrl) {
+      console.warn('keycloak token revocation skipped: revokeUrl is not configured (set TOKEN_EXCHANGE_REVOKE_URL)');
+      return;
+    }
     const body = new URLSearchParams({
       token: refreshToken,
       token_type_hint: 'refresh_token',
       client_id: this.options.clientId,
       client_secret: this.options.clientSecret,
     });
-    await this.fetchImpl(this.options.revokeUrl, {
+    const res = await this.fetchImpl(this.options.revokeUrl, {
       method: 'POST',
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
       body,
       signal: AbortSignal.timeout(TOKEN_REQUEST_TIMEOUT_MS),
     });
+    if (!res.ok) {
+      throw new Error(`keycloak token revocation failed (${res.status})`);
+    }
   }
 }
 

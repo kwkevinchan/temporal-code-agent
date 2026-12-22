@@ -14,6 +14,7 @@ import {
 import { noChangesResult, type CodeAgentResult } from './coderResult';
 import { readInput, type CodeAgentInput } from './input';
 import type { OrchestratorActivities } from './orchestrator/activities';
+import { referenceRepoDirName } from './referenceRepoDir';
 import {
   isSandboxUnavailableError,
   type SandboxHandle,
@@ -296,7 +297,7 @@ function formatCombinedQuestion(writes: readonly WriteCallView[], repos: readonl
 }
 
 function referenceNotePath(workspaceKey: string, taskId: string, repo: string): string {
-  return `refs/${workspaceKey}/${taskId}/${repo.replace(/\//g, '__')}`;
+  return `refs/${workspaceKey}/${taskId}/${referenceRepoDirName(repo)}`;
 }
 
 function appendRepoNote(

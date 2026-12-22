@@ -180,6 +180,7 @@ test('offline delegation ticket: refresh-token-only JWE, per-call fresh exchange
 test('deliverDelegationResult enforces owner-only identity (run initiator + JWT sub) and invokes Backstage actions API', async () => {
   const stores = createMemoryOrchestratorStores();
   let tokenSubToMint = 'user:default/alice';
+  let customBackstageToken: string | undefined;
   const fetchRequests: Array<{ url: string; auth: string; body: Record<string, unknown> }> = [];
 
   const adapter: TokenExchangeAdapter = {
@@ -195,7 +196,7 @@ test('deliverDelegationResult enforces owner-only identity (run initiator + JWT 
     },
     async exchangeSecondaryToken() {
       return {
-        token: fakeJwt({ sub: tokenSubToMint, scope: 'backstage-actions:write' }),
+        token: customBackstageToken ?? fakeJwt({ sub: tokenSubToMint, scope: 'backstage-actions:write' }),
         expiresAt: Math.floor(Date.now() / 1000) + 3600,
       };
     },
@@ -295,6 +296,42 @@ test('deliverDelegationResult enforces owner-only identity (run initiator + JWT 
     /exchanged user token subject/,
   );
   assert.equal(fetchRequests.length, 1);
+
+  // If the exchanged Backstage token is non-JWT, MUST be rejected as non-retryable DelegationOwnerMismatch!
+  tokenSubToMint = 'user:default/alice';
+  customBackstageToken = 'opaque-non-jwt-token';
+  await assert.rejects(
+    activities.deliverDelegationResult({
+      runId: 'wf-deliver-1/run-1',
+      owner: 'user:default/alice',
+      delivery: { conversationId: 'conv-alice-1' },
+      result: finalResult,
+    }),
+    (err: unknown) => {
+      assert.equal((err as { type?: string }).type, 'DelegationOwnerMismatch');
+      assert.equal((err as { nonRetryable?: boolean }).nonRetryable, true);
+      return true;
+    },
+  );
+  assert.equal(fetchRequests.length, 1);
+
+  // If the exchanged Backstage JWT lacks a `sub` claim, MUST be rejected as non-retryable DelegationOwnerMismatch!
+  customBackstageToken = fakeJwt({ scope: 'backstage-actions:write' });
+  await assert.rejects(
+    activities.deliverDelegationResult({
+      runId: 'wf-deliver-1/run-1',
+      owner: 'user:default/alice',
+      delivery: { conversationId: 'conv-alice-1' },
+      result: finalResult,
+    }),
+    (err: unknown) => {
+      assert.equal((err as { type?: string }).type, 'DelegationOwnerMismatch');
+      assert.equal((err as { nonRetryable?: boolean }).nonRetryable, true);
+      return true;
+    },
+  );
+  assert.equal(fetchRequests.length, 1);
+  customBackstageToken = undefined;
 
   // Action returning `{ isError: true }` on HTTP 200 MUST be treated as failure.
   tokenSubToMint = 'user:default/alice';

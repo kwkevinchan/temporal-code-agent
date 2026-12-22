@@ -32,13 +32,13 @@ Validate every workflow input and runtime configuration deterministically before
      - Task queue names are deterministic: orchestrator polls `ORCHESTRATOR_QUEUE = 'code-agent'`; sandboxes poll `${SANDBOX_QUEUE_PREFIX}${shard}` (`'agent-sandbox-<shard>'`, default shard `0`).
      - `sandboxQueue(workspaceKey, liveQueues)` routes deterministically via FNV-1a + MurmurHash3 `fmix32` rendezvous hashing.
      - `truncateHeadTail` preserves head and tail Unicode code points without splitting UTF-16 surrogate pairs.
-     - All 70 project environment variables (+ `<MCP_STATIC_TOKEN_ENV>`) and their defaults are documented in [docs/configuration.md](./configuration.md).
+     - All 71 project environment variables (+ `<MCP_STATIC_TOKEN_ENV>`) and their defaults are documented in [docs/configuration.md](./configuration.md).
    - **Frozen Contracts**:
      - Task queues `'code-agent'` and `'agent-sandbox-<N>'`.
-     - All 70 environment variable names and parser defaults (`MAX_PATCH_BYTES = 20971520`, `LLM_PUBLIC_URL = 'http://orchestrator:8080/v1'`, `UPSERT_SEARCH_ATTRIBUTES = true`, `REPO_MEMORY_ENABLED = false`, `SANDBOX_SHARD = 0`).
+     - All 71 environment variable names and parser defaults (`MAX_PATCH_BYTES = 20971520`, `LLM_PUBLIC_URL = 'http://orchestrator:8080/v1'`, `UPSERT_SEARCH_ATTRIBUTES = true`, `REPO_MEMORY_ENABLED = false`, `SANDBOX_SHARD = 0`).
      - Public entrypoints `@temporal-code-agent/core/config` and `@temporal-code-agent/core/truncate`.
    - **Guardrail Tests**:
-     - [scripts/check-docs.mjs](../scripts/check-docs.mjs) (bidirectional 70-variable check against [docs/configuration.md](./configuration.md)).
+     - [scripts/check-docs.mjs](../scripts/check-docs.mjs) (bidirectional 71-variable check against [docs/configuration.md](./configuration.md)).
      - [packages/core/test/env-and-snapshot.contract.test.mjs](../packages/core/test/env-and-snapshot.contract.test.mjs) (`environment variable parser defaults match hardcoded literal contract` and `startOrchestrator applies runtime default env vars including LLM_PUBLIC_URL and MCP_PUBLIC_URL`).
      - [packages/core/test/workflows-and-json-contracts.contract.test.mjs](../packages/core/test/workflows-and-json-contracts.contract.test.mjs) (`frozen queue names, quota id normalization, replay patches, and workflow message definitions`).
      - `packages/core/src/config.test.ts` and `packages/core/src/truncate.test.ts`.
@@ -47,7 +47,7 @@ Validate every workflow input and runtime configuration deterministically before
    - **Behavior**:
      - `verifyGrant` routes `internal-child-v1.` grants to internal HMAC-SHA256 verification and external grants to `GrantVerifier` (`BackstageGrantVerifier` when `ASYNC_TASK_GRANT_SECRET` is configured, or `ALLOW_UNVERIFIED_RUNS` fallback), enforcing audience (`code-agent-worker` by default), action (`temporal:start-workflow` by default), expiry, and single-use `jti` replay protection (allowing idempotent retries by the same non-empty `runKey`).
      - When `UPSERT_SEARCH_ATTRIBUTES=false`, `verifyGrant` attaches `upsertSearchAttributes: false` to its return value (omitted when `true` so existing workflow histories match).
-     - `KeycloakTokenExchangeAdapter` handles OAuth 2.0 `refresh_token`, RFC 8693 `token-exchange`, Backstage `keycloak-bearer` `/api/auth/keycloak-bearer/refresh` secondary exchange, and token revocation (currently deriving `<prefix>/revoke` only when `TOKEN_EXCHANGE_BASE_URL` is used or `TOKEN_EXCHANGE_TOKEN_URL` ends with `/token`, and treating revocation as silent best-effort when unset or failing).
+     - `KeycloakTokenExchangeAdapter` handles OAuth 2.0 `refresh_token`, RFC 8693 `token-exchange`, Backstage `keycloak-bearer` `/api/auth/keycloak-bearer/refresh` secondary exchange, and token revocation (supporting optional `TOKEN_EXCHANGE_REVOKE_URL` override, deriving `<prefix>/revoke` when `TOKEN_EXCHANGE_BASE_URL` is used or `TOKEN_EXCHANGE_TOKEN_URL` ends with `/token`, emitting a non-blocking startup `console.warn` when neither can be resolved, and logging a `console.warn` on skipped or failed revocations without blocking delegation teardown).
    - **Frozen Contracts**:
      - Activity `verifyGrant`.
      - Public entrypoints `@temporal-code-agent/core/grant`, `@temporal-code-agent/grant-backstage`, and `@temporal-code-agent/auth-keycloak`.
@@ -120,7 +120,7 @@ Keep sandbox pods stateless, read-only hardened, and replaceable while persistin
 
 2. **Sandbox Activities, STS Soft Guard, Verification, and Snapshot Envelope**
    - **Behavior**:
-     - Sandbox serializes per-`workspaceKey` access with `flock`, enforces read-only `chmod` on reference checkouts, emits dual heartbeats (Temporal activity heartbeat + HTTP `POST /workspaces/:id/heartbeat`), extracts and deletes `.code-agent/question.md` and `.code-agent/memory.md` sidecars, resolves verification plans (`input.commands` > `.code-agent.json` > `package.json`) with path-traversal protection and process-group `SIGKILL` timeouts, reclaims >24h idle task directories via `collectGarbage`, and applies STS bash soft-guard permission rules in OpenCode config.
+     - Sandbox serializes per-`workspaceKey` access with `flock`, enforces read-only `chmod` on reference checkouts, emits dual heartbeats (Temporal activity heartbeat + HTTP `POST /workspaces/:id/heartbeat`), extracts and deletes `.code-agent/question.md` and `.code-agent/memory.md` sidecars, preserves `.git/index` timestamps on temporary snapshot index copies so same-second same-size edits are captured deterministically, resolves verification plans (`input.commands` > `.code-agent.json` > `package.json`) with path-traversal protection and process-group `SIGKILL` timeouts, reclaims >24h idle task directories via `collectGarbage`, and applies STS bash soft-guard permission rules in OpenCode config.
    - **Frozen Contracts**:
      - Sandbox Activities (5): `prepareWorkspace`, `runAgent`, `verifyWorkspace`, `snapshotWorkspace`, `cleanupWorkspace`.
      - Snapshot Envelope Format: gzip-compressed UTF-8 JSON `{ version: 1, kind: 'git' | 'scratch', repo?, baseBranch?, baseCommit?, diffBase64?, files?: Array<{ path, mode, contentBase64 }>, opencodeSession?: { sessionId, exportJson }, createdAt }`.
@@ -144,11 +144,11 @@ Isolate all Git hosting credentials and write operations inside the orchestrator
      - `GIT_WRITABLE_REPOS` (unioned with `GIT_ALLOWED_REPOS`) and `GIT_READABLE_REPOS` (unioned with writable) support exact paths (`owner/repo`, `group/sub/repo`), single-level `owner/*`, and recursive `group/**`, rejecting bare or mid-segment wildcards.
      - `sourceFor` returns a `/bundle/<repo>/<branch>` URL (recording `baseCommit` in `extra.bundleBaseCommits` when requested).
      - Built-in MCP tool `request_repo_access` auto-grants allowlisted readable repos or queues up to 8 pending requests per run for human approval.
-     - Sandbox checks out reference repos at `refs/<workspaceKey>/<taskId>/<repo with "/" replaced by "__">` (truncating names >200 chars to `180 chars + '-' + sha256.slice(0, 16)` in `referenceRepoDirName`; note that `referenceNotePath` in `codeAgent.ts` currently formats `<repo with "/" replaced by "__">` without the >200-char truncation).
+     - Both sandbox reference checkouts (`referenceRepoDirName`) and `codeAgentWorkflow` prompt notes (`referenceNotePath`) format paths as `refs/<workspaceKey>/<taskId>/<repo with "/" replaced by "__">`, truncating names >200 chars to `180 chars + '-' + sha256(repo).slice(0, 16)`.
    - **Frozen Contracts**:
      - Activity `sourceFor`; built-in MCP tool `request_repo_access`.
    - **Guardrail Tests**:
-     - `packages/core/src/orchestrator/repoAccess.test.ts`, `packages/sandbox-sts/src/workspace.test.ts`.
+     - `packages/core/src/orchestrator/repoAccess.test.ts`, `packages/core/src/referenceRepoDir.test.ts`, `packages/sandbox-sts/src/workspace.test.ts`.
 
 2. **Git Bundles, 3-Way Patch Push, PR/MR Creation, and Repository Memory**
    - **Behavior**:
@@ -172,16 +172,16 @@ Provide a single orchestrator HTTP gateway (`PROXY_PORT`) authenticated by short
 
 1. **Orchestrator HTTP Route Table and LLM Quota Proxy**
    - **Frozen Contracts (10 HTTP Routes on `PROXY_PORT`, default `8080`)**:
-     1. `GET /health` — No auth → `200` (`ok`); currently matches `req.url === '/health'` without stripping query strings (`GET /health?x=1` → `404`).
+     1. `GET /health` (query ignored) — No auth → `200` (`ok`).
      2. `POST /mcp` and `POST /mcp/` (query ignored) — Bearer `runKey` → `404` when MCP gateway is disabled, `401` (`{ error: { message } }`) on invalid/expired/revoked key, `405` (`Allow: POST`, JSON-RPC `-32600`) on non-`POST`, `413` (>1 MiB, `-32600`), `400` (invalid JSON `-32700` or batch/missing-id `-32600`), `202` (`notifications/initialized`), `200` (`initialize` protocol `'2025-06-18'`, `ping`, `tools/list`, `tools/call`, or `-32601` unknown method), `500` (`-32603`).
      3. `POST /delegation/steps` (query ignored) — Bearer `runKey`, body ≤ 64 KiB → `200` JSON, `401`, `413`, `400`/`403`/`503`.
      4. `GET /repos` (query ignored) — Bearer `runKey` → `200` `{ repos }` when `REPO_ACCESS_ENABLED=true`, `401`, or `404` when disabled.
      5. `GET /bundle/:repo/:branch[?baseCommit=<40-hex>]` — Bearer `runKey` → `200` `application/octet-stream`, `401`, or `403` (fail-closed on unauthorized repo or unrecorded `baseCommit`).
-     6. `POST /workspaces/:id/heartbeat` (query ignored) — Bearer `runKey` + `x-workspace-lease-id` → `200`, `400` (missing header), `401`, `404` (invalid ID / `workspace_not_found`), `410` (`workspace_expired` / `workspace_destroyed`), or `409` for all other `WorkspaceError` codes (including `workspace_lost`).
+     6. `POST /workspaces/:id/heartbeat` (query ignored) — Bearer `runKey` + `x-workspace-lease-id` → `200`, `400` (missing header), `401`, `404` (invalid ID / `workspace_not_found`), `403` (`workspace_repo_denied`), `410` (`workspace_expired` / `workspace_destroyed`), `413` (`snapshot_too_large`), or `409` for all other `WorkspaceError` codes (including `workspace_lost`).
      7. `POST /workspaces/:id/snapshots` (query ignored) — Bearer `runKey` + `x-workspace-lease-id` → `201` `PatchRef`, `400`, `401`, `403` (`workspace_repo_denied`), `404`, `410`, `413` (`snapshot_too_large`), or `409` for all other `WorkspaceError` codes.
-     8. `GET /workspaces/:id/snapshots/latest` (query ignored) — Bearer `runKey` → `200` `application/gzip`, `401`, `404`, `410`, `500`, or currently `403` for any other `WorkspaceError` code.
-     9. `POST /patches` — Bearer `runKey` → `201` `PatchRef`, `400`, `401`, `413`; currently matches `req.url === '/patches'` without stripping query strings (`POST /patches?x=1` → `404`).
-     10. `POST */chat/completions` — Bearer `runKey` → forces configured `model`, caps `max_tokens`, injects `stream_options.include_usage` on streaming requests, retries once on upstream `401` when OAuth refresh is supported, extracts trailing `total_tokens` into `RunKeyStore`, returns `403` (`token_limit_reached`) when exhausted, `401`, or `502`; currently matches `req.url?.endsWith('/chat/completions')` without stripping query strings (`?x=1` → `404`).
+     8. `GET /workspaces/:id/snapshots/latest` (query ignored) — Bearer `runKey` → `200` `application/gzip`, `401`, `403` (`workspace_repo_denied`), `404`, `410`, `413` (`snapshot_too_large`), `500`, or `409` for all other `WorkspaceError` codes (unified across all `/workspaces/:id/*` routes).
+     9. `POST /patches` (query ignored) — Bearer `runKey` → `201` `PatchRef`, `400`, `401`, `413`.
+     10. `POST */chat/completions` (query ignored) — Bearer `runKey` → forces configured `model`, caps `max_tokens`, injects `stream_options.include_usage` on streaming requests, retries once on upstream `401` when OAuth refresh is supported, extracts trailing `total_tokens` into `RunKeyStore`, returns `403` (`token_limit_reached`) when exhausted, `401`, or `502`.
      - Orchestrator Activities: `issueRunKey`, `revokeRunKey`.
    - **Guardrail Tests**:
      - [packages/core/test/http-routes.contract.test.mjs](../packages/core/test/http-routes.contract.test.mjs) (all 8 route contract tests covering all 10 HTTP endpoints and baseline edge cases).
@@ -246,7 +246,7 @@ Execute multi-step plans mixing sandbox `agent` steps and child Temporal `workfl
      - Enforces token, tool-call, and execution-time budgets before/after steps; pauses the 2h execution timer during `requiresApproval` waits (up to 24h independent timer with 25m lease renewal and `extendDelegationRunExpiry`); records `status: 'rejected'` and advances to the next step on `reject`; trips the circuit breaker after `circuitBreakerThreshold` consecutive step failures.
      - Supports mid-run validated Updates `approveStep`, `addStep` (requiring `dod` and `entityRef`, rejecting `denyEntities`, duplicate IDs, nested `delegationWorkflow`, and unapproved/spoofed workflow targets), `appendMessage`, and `stopDelegation`.
      - Executes child workflows at deterministic ID `${workflowId}/step-${idx + 1}-${step.id}`, passing workspace lease handles when `target.passWorkspaceLease === true` and minting child-bound `internal-child-v1.` grants and re-encrypted JWE tickets via `prepareChildDelegation`.
-     - `finalizeChain` (`nonCancellable`) runs in exact order: (1) mint 300s 0-token key (without `mcp`), capture/commit snapshot, revoke temp key in inner `finally` without clearing offline ticket, then `sandboxProvider.kill` (swallowing errors) **before** `releaseWorkspaceLease` (swallowing errors) → (2) set `resultFinalized = true` → (3) call `deliverDelegationResult` (verifying `record.initiator === owner` and currently checking `if (tokenSub && tokenSub !== owner)` before invoking Backstage Actions API) → (4) call `revokeDelegationAuth` → (5) call `releaseQuotaSlot` or `cancelQuotaRequest`.
+     - `finalizeChain` (`nonCancellable`) runs in exact order: (1) mint 300s 0-token key (without `mcp`), capture/commit snapshot, revoke temp key in inner `finally` without clearing offline ticket, then `sandboxProvider.kill` (swallowing errors) **before** `releaseWorkspaceLease` (swallowing errors) → (2) set `resultFinalized = true` → (3) call `deliverDelegationResult` (enforcing both `record.initiator === owner` and `Boolean(tokenSub) && tokenSub === owner`, rejecting missing/mismatched `sub` with non-retryable `DelegationOwnerMismatch` before invoking Backstage Actions API) → (4) call `revokeDelegationAuth` → (5) call `releaseQuotaSlot` or `cancelQuotaRequest`.
      - `userQuotaWorkflow` (`delegation-quota:<owner.trim().toLowerCase()>`) grants up to `maxConcurrent` (default `2`, range `1..20`) slots in strict FIFO order, evicts closed active workflows every 5 minutes via `isWorkflowRunning`, exits after 10 minutes idle, and calls `continueAsNew` at 500 handled events.
    - **Frozen Contracts**:
      - Workflow names: `delegationWorkflow`, `userQuotaWorkflow`.
@@ -257,7 +257,7 @@ Execute multi-step plans mixing sandbox `agent` steps and child Temporal `workfl
      - Public entrypoints `@temporal-code-agent/core/delegation`, `@temporal-code-agent/core/delegationTypes`, `@temporal-code-agent/core/userQuota`, and `@temporal-code-agent/core/delegationActivities`.
    - **Guardrail Tests**:
      - [packages/sandbox-sts/src/replay.test.ts](../packages/sandbox-sts/src/replay.test.ts) (`delegation-multistep-full.json`, `delegation-circuit-breaker-and-stop.json`, `user-quota-fifo-queue.json`).
-     - [packages/core/test/workflows-and-json-contracts.contract.test.mjs](../packages/core/test/workflows-and-json-contracts.contract.test.mjs) and [packages/core/test/activities.contract.test.mjs](../packages/core/test/activities.contract.test.mjs) (including `deliverDelegationResult baseline allows non-JWT exchanged token without sub`).
+     - [packages/core/test/workflows-and-json-contracts.contract.test.mjs](../packages/core/test/workflows-and-json-contracts.contract.test.mjs) and [packages/core/test/activities.contract.test.mjs](../packages/core/test/activities.contract.test.mjs) (including `deliverDelegationResult rejects non-JWT or sub-less exchanged token with DelegationOwnerMismatch`).
      - `packages/core/src/delegation.temporal.test.ts` and `packages/core/src/orchestrator/delegationActivities.test.ts`.
 
 ---

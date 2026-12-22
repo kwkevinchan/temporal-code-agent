@@ -119,3 +119,127 @@ test('KeycloakTokenExchangeAdapter handles refresh, RFC 8693 exchange, Backstage
   assert.equal(calls[3].url, 'https://kc.example.com/realms/demo/protocol/openid-connect/revoke');
   assert.ok(calls[3].body?.includes('token=rt-2'));
 });
+
+test('TOKEN_EXCHANGE_REVOKE_URL overrides derived revoke URL and validates http(s) scheme', () => {
+  // Overrides BASE_URL + REALM derivation
+  const fromBase = loadKeycloakTokenExchangeConfig({
+    TOKEN_EXCHANGE_ENABLED: 'true',
+    TOKEN_EXCHANGE_KEY: KEY_B64,
+    TOKEN_EXCHANGE_BASE_URL: 'https://kc.example.com',
+    TOKEN_EXCHANGE_REALM: 'demo',
+    TOKEN_EXCHANGE_REVOKE_URL: 'https://revoke.example.com/custom/revoke',
+    TOKEN_EXCHANGE_CLIENT_ID: 'orchestrator',
+    TOKEN_EXCHANGE_CLIENT_SECRET: 'top-secret',
+  });
+  assert.ok(fromBase);
+  assert.equal(fromBase.revokeUrl, 'https://revoke.example.com/custom/revoke');
+
+  // Overrides TOKEN_EXCHANGE_TOKEN_URL derivation
+  const fromDirect = loadKeycloakTokenExchangeConfig({
+    TOKEN_EXCHANGE_ENABLED: 'true',
+    TOKEN_EXCHANGE_KEY: KEY_B64,
+    TOKEN_EXCHANGE_TOKEN_URL: 'https://idp.example.com/oauth/custom-endpoint',
+    TOKEN_EXCHANGE_REVOKE_URL: 'https://idp.example.com/oauth/custom-revoke',
+    TOKEN_EXCHANGE_CLIENT_ID: 'orchestrator',
+    TOKEN_EXCHANGE_CLIENT_SECRET: 'top-secret',
+  });
+  assert.ok(fromDirect);
+  assert.equal(fromDirect.revokeUrl, 'https://idp.example.com/oauth/custom-revoke');
+
+  // Derives /revoke from TOKEN_EXCHANGE_TOKEN_URL ending in /token (with trailing slash)
+  const warnings: string[] = [];
+  const origWarn = console.warn;
+  console.warn = (msg?: unknown) => {
+    warnings.push(String(msg));
+  };
+  try {
+    const derived = loadKeycloakTokenExchangeConfig({
+      TOKEN_EXCHANGE_ENABLED: 'true',
+      TOKEN_EXCHANGE_KEY: KEY_B64,
+      TOKEN_EXCHANGE_TOKEN_URL: 'https://idp.example.com/oauth/token/',
+      TOKEN_EXCHANGE_CLIENT_ID: 'orchestrator',
+      TOKEN_EXCHANGE_CLIENT_SECRET: 'top-secret',
+    });
+    assert.ok(derived);
+    assert.equal(derived.revokeUrl, 'https://idp.example.com/oauth/revoke');
+    assert.equal(warnings.length, 0);
+  } finally {
+    console.warn = origWarn;
+  }
+
+  // Rejects invalid URL
+  assert.throws(
+    () =>
+      loadKeycloakTokenExchangeConfig({
+        TOKEN_EXCHANGE_ENABLED: 'true',
+        TOKEN_EXCHANGE_KEY: KEY_B64,
+        TOKEN_EXCHANGE_BASE_URL: 'https://kc.example.com',
+        TOKEN_EXCHANGE_REALM: 'demo',
+        TOKEN_EXCHANGE_REVOKE_URL: 'ftp://kc.example.com/revoke',
+        TOKEN_EXCHANGE_CLIENT_ID: 'orchestrator',
+        TOKEN_EXCHANGE_CLIENT_SECRET: 'top-secret',
+      }),
+    /TOKEN_EXCHANGE_REVOKE_URL must be an http\(s\) URL/,
+  );
+});
+
+test('non-/token TOKEN_EXCHANGE_TOKEN_URL without TOKEN_EXCHANGE_REVOKE_URL warns without throwing and skips revoke', async () => {
+  const warnings: string[] = [];
+  const origWarn = console.warn;
+  console.warn = (msg?: unknown) => {
+    warnings.push(String(msg));
+  };
+  let fetchCalled = false;
+  try {
+    const loaded = createKeycloakTokenExchangeFromEnv(
+      {
+        TOKEN_EXCHANGE_ENABLED: 'true',
+        TOKEN_EXCHANGE_KEY: KEY_B64,
+        TOKEN_EXCHANGE_TOKEN_URL: 'https://idp.example.com/oauth/exchange',
+        TOKEN_EXCHANGE_CLIENT_ID: 'orchestrator',
+        TOKEN_EXCHANGE_CLIENT_SECRET: 'top-secret',
+      },
+      {
+        fetchImpl: async () => {
+          fetchCalled = true;
+          return new Response('', { status: 200 });
+        },
+      },
+    );
+    assert.ok(loaded);
+    assert.equal(loaded.config.revokeUrl, undefined);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /TOKEN_EXCHANGE_REVOKE_URL/);
+    assert.equal(warnings[0].includes('top-secret'), false);
+
+    await loaded.adapter.revokeToken('rt-secret-value');
+    assert.equal(fetchCalled, false);
+    assert.equal(warnings.length, 2);
+    assert.match(warnings[1], /TOKEN_EXCHANGE_REVOKE_URL/);
+    assert.equal(warnings[1].includes('rt-secret-value'), false);
+    assert.equal(warnings[1].includes('top-secret'), false);
+  } finally {
+    console.warn = origWarn;
+  }
+});
+
+test('revokeToken throws without leaking secrets or refreshToken when revocation endpoint returns 500', async () => {
+  const adapter = new KeycloakTokenExchangeAdapter({
+    tokenUrl: 'https://kc.example.com/token',
+    revokeUrl: 'https://kc.example.com/revoke',
+    clientId: 'orchestrator',
+    clientSecret: 'super-secret-client',
+    fetchImpl: async () => new Response('sensitive rt-leak super-secret-client', { status: 500 }),
+  });
+
+  await assert.rejects(
+    () => adapter.revokeToken('rt-leak'),
+    error => {
+      const msg = error instanceof Error ? error.message : String(error);
+      assert.equal(msg, 'keycloak token revocation failed (500)');
+      assert.equal(msg.includes('rt-leak'), false);
+      assert.equal(msg.includes('super-secret-client'), false);
+      return true;
+    },
+  );
+});

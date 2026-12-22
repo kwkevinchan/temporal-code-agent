@@ -416,7 +416,11 @@ export class TokenExchangeService {
       return { result: undefined, update: { extra } };
     });
     if (refreshTokenToRevoke && this.options.adapter.revokeToken) {
-      await this.options.adapter.revokeToken(refreshTokenToRevoke).catch(() => {});
+      await this.options.adapter.revokeToken(refreshTokenToRevoke).catch(error => {
+        console.warn(
+          `token revocation failed for run ${runId}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      });
     }
   }
 

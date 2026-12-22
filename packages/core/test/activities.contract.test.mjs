@@ -104,7 +104,12 @@ function makeFakeExchange(runs) {
     adapter: {
       refreshToken: async () => ({ accessToken: 'access-1', refreshToken: 'refresh-2' }),
       exchangeToken: async () => ({ accessToken: 'exchanged-1' }),
-      exchangeSecondaryToken: async () => ({ token: 'backstage-1' }),
+      exchangeSecondaryToken: async () => {
+        const b64url = obj => Buffer.from(JSON.stringify(obj)).toString('base64url');
+        return {
+          token: `${b64url({ alg: 'none', typ: 'JWT' })}.${b64url({ sub: 'user:default/alice', scope: 'backstage-actions:write' })}.sig`,
+        };
+      },
       revokeToken: async () => {},
     },
     runs,
@@ -265,48 +270,63 @@ test('workspace errors map to non-retryable ApplicationFailure with WorkspaceErr
   );
 });
 
-test('deliverDelegationResult baseline allows non-JWT exchanged token without sub', async () => {
-  const { acts } = makeOrchestratorDeps({
-    exchange: {
-      config: { key: Buffer.alloc(32, 7) },
-      exchangeBackstageToken: async () => ({
-        ok: true,
-        token: 'opaque-non-jwt-token',
-      }),
-    },
-    delegationDeps: {
-      config: {
-        backstageBaseUrl: 'https://backstage.example.com',
-        backstageAuthUrl: 'https://backstage.example.com/api/auth/keycloak-bearer/refresh',
-        resultPluginId: 'ai-chat',
-        resultActionId: 'deliver-delegation-result',
-        maxConcurrentPerUser: 2,
-      },
-      fetchImpl: async () =>
-        new Response(JSON.stringify({ ok: true }), {
-          status: 200,
-          headers: { 'content-type': 'application/json' },
-        }),
-    },
-  });
+test('deliverDelegationResult rejects non-JWT or sub-less exchanged token with DelegationOwnerMismatch', async () => {
+  const b64url = obj => Buffer.from(JSON.stringify(obj)).toString('base64url');
+  const sublessJwt = `${b64url({ alg: 'none', typ: 'JWT' })}.${b64url({ scope: 'backstage-actions:write' })}.sig`;
 
-  const result = await acts.deliverDelegationResult({
-    runId: 'del-run-1',
-    owner: 'user:default/alice',
-    delivery: { conversationId: 'conv-1' },
-    result: {
-      delegationId: 'del-1',
-      owner: 'user:default/alice',
-      status: 'completed',
-      summary: 'Done',
-      steps: [],
-      usedTokens: 10,
-      toolCalls: 1,
-      executionMs: 100,
-      circuitBreakerTripped: false,
-    },
-  });
-  assert.deepEqual(result, { delivered: true, statusCode: 200 });
+  for (const token of ['opaque-non-jwt-token', sublessJwt]) {
+    let fetched = false;
+    const { acts } = makeOrchestratorDeps({
+      exchange: {
+        config: { key: Buffer.alloc(32, 7) },
+        exchangeBackstageToken: async () => ({
+          ok: true,
+          token,
+        }),
+      },
+      delegationDeps: {
+        config: {
+          backstageBaseUrl: 'https://backstage.example.com',
+          backstageAuthUrl: 'https://backstage.example.com/api/auth/keycloak-bearer/refresh',
+          resultPluginId: 'ai-chat',
+          resultActionId: 'deliver-delegation-result',
+          maxConcurrentPerUser: 2,
+        },
+        fetchImpl: async () => {
+          fetched = true;
+          return new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        },
+      },
+    });
+
+    await assert.rejects(
+      acts.deliverDelegationResult({
+        runId: 'del-run-1',
+        owner: 'user:default/alice',
+        delivery: { conversationId: 'conv-1' },
+        result: {
+          delegationId: 'del-1',
+          owner: 'user:default/alice',
+          status: 'completed',
+          summary: 'Done',
+          steps: [],
+          usedTokens: 10,
+          toolCalls: 1,
+          executionMs: 100,
+          circuitBreakerTripped: false,
+        },
+      }),
+      err => {
+        assert.equal(err?.type, 'DelegationOwnerMismatch');
+        assert.equal(err?.nonRetryable, true);
+        return true;
+      },
+    );
+    assert.equal(fetched, false);
+  }
 });
 
 test('callee contract: all 36 orchestrator activities match wire input and output shapes', async () => {

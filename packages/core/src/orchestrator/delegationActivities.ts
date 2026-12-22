@@ -692,9 +692,9 @@ export function createDelegationActivities(deps: DelegationActivitiesDeps = {}) 
       }
 
       const tokenSub = readJwtSub(exchanged.token);
-      if (tokenSub && tokenSub !== owner) {
+      if (!tokenSub || tokenSub !== owner) {
         throw ApplicationFailure.nonRetryable(
-          `exchanged user token subject "${tokenSub}" does not match delegation owner "${owner}"`,
+          `exchanged user token subject "${tokenSub ?? ''}" does not match delegation owner "${owner}"`,
           'DelegationOwnerMismatch',
         );
       }
