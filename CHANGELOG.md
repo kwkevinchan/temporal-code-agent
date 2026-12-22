@@ -29,6 +29,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Bill a delegation agent step only once when a stop, a timeout or a failed tool-call count interrupts the billing. Usage totals were already correct, but `revokeRunKey` and `runToolCallCount` could run twice. Delegations that are already past that point keep the old order (`patched()` marker `delegation-bill-once`).
 - Reject non-JWT or `sub`-less exchanged Backstage tokens in `deliverDelegationResult` with non-retryable `DelegationOwnerMismatch`.
 - Truncate `>200`-character multi-segment reference repository paths in `codeAgentWorkflow` prompt notes (`180` chars + `-<sha256[0..16]>`) using workflow-safe pure-TypeScript SHA-256 to match sandbox reference checkout directories.
 - Support multi-segment GitLab subgroup repository paths (`group/subgroup/.../project`) in `.gitlab/code-agent/revise.mjs`.
