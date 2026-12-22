@@ -62,6 +62,30 @@ test('OpenCode config adds a remote MCP block that substitutes the run key from 
   );
 });
 
+test('OpenCode config names the provider google and sets the reasoning effort only when configured', () => {
+  const previous = process.env.AGENT_REASONING_EFFORT;
+  try {
+    delete process.env.AGENT_REASONING_EFFORT;
+    for (const reasoningEffort of [undefined, '', '  ']) {
+      const config = buildOpenCodeConfig({ ...base, role: 'coder' }, { reasoningEffort });
+      assert.equal(config.model, 'orchestrator/model');
+      assert.equal(config.provider.orchestrator.options.name, 'google');
+      assert.deepEqual(config.provider.orchestrator.models, { model: { name: 'model' } });
+    }
+    process.env.AGENT_REASONING_EFFORT = ' low ';
+    const config = buildOpenCodeConfig({ ...base, role: 'coder' });
+    assert.equal(config.model, 'openaiCompatible/model');
+    assert.deepEqual(Object.keys(config.provider), ['openaiCompatible']);
+    assert.equal(config.provider.openaiCompatible.options.name, 'google');
+    assert.deepEqual(config.provider.openaiCompatible.models, {
+      model: { name: 'model', options: { reasoningEffort: 'low' } },
+    });
+  } finally {
+    if (previous === undefined) delete process.env.AGENT_REASONING_EFFORT;
+    else process.env.AGENT_REASONING_EFFORT = previous;
+  }
+});
+
 test('a reference directory is readable and not writable, and the prompt names it', () => {
   const refsDir = '/workspace/refs/billing/abcdef123456';
   const spec = 'look at the helper';
