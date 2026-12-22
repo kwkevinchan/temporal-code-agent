@@ -20,11 +20,11 @@ Workspaces are first-class orchestrator resources (`ws-<32 hex>`) that let multi
   - Contents:
     - Git workspaces: `baseCommit` + binary `git diff` (staged, unstaged, and untracked files; excludes `.gitignore` entries and `.code-agent/question.md` / `.code-agent/memory.md`).
     - Scratch workspaces: relative file entries and modes (excludes `.git`, `node_modules`, `.gitignore` patterns, sidecars, and symlinks).
-    - OpenCode session: `opencode session export <sessionId>` JSON.
+    - OpenCode session: `opencode export <sessionId>` JSON.
   - If snapshot capture or upload fails (including `snapshot_too_large`), the previous committed snapshot is preserved untouched and the lease is still released.
 - **Cross-pod restoration**:
   - Git snapshots check out their recorded `baseCommit` (fetching it or including it in private-repo bundles when the base branch has moved forward; the proxy only serves `?baseCommit=<sha>` values recorded server-side for that run by `sourceFor`) before applying the diff with `git apply --binary`, regardless of the new pod's worktree path. If `baseCommit` is no longer reachable, restore fails explicitly with `workspace_base_commit_missing`. At push time, `applyPatch` falls back to `git apply --3way --index` so non-conflicting upstream commits on the base branch merge cleanly.
-  - OpenCode sessions are restored via `opencode session import` and resumed explicitly with `opencode run -s <sessionId>` (never `--continue`, which matches by working directory).
+  - OpenCode sessions are restored via `opencode import` and resumed explicitly with `opencode run -s <sessionId>` (never `--continue`, which matches by working directory).
 - **Lost in-progress worktrees**:
   - If an in-progress worktree disappears on the sandbox pod (for example, routing to a pod that does not have it), sandbox activities fail immediately with non-retryable `workspace_lost`. The workflow fails without auto-retrying, reports which step lost the worktree, and leaves the previous chain-end snapshot intact.
 - **TTL and tombstones**:

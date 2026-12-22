@@ -163,18 +163,18 @@ test('OpenCode session export/import and runner resumption use -s <sessionId> an
   const exported = await exportOpenCodeSession('ses_abc123', {
     execProc: async opts => {
       seenCalls.push({ command: opts.command, args: opts.args });
+      assert.equal(opts.stdoutViaFile, true, 'a pipe can cut a large export short');
       return { code: 0, signal: null, stdout: fakeExport, stderr: '', timedOut: false, aborted: false };
     },
   });
   assert.equal(exported, fakeExport);
-  assert.deepEqual(seenCalls[0], { command: 'opencode', args: ['session', 'export', 'ses_abc123'] });
+  assert.deepEqual(seenCalls[0], { command: 'opencode', args: ['export', 'ses_abc123'] });
 
   const importedId = await importOpenCodeSession(exported, {
     execProc: async opts => {
       seenCalls.push({ command: opts.command, args: opts.args });
-      assert.equal(opts.args[0], 'session');
-      assert.equal(opts.args[1], 'import');
-      const written = await readFile(opts.args[2], 'utf8');
+      assert.equal(opts.args[0], 'import');
+      const written = await readFile(opts.args[1], 'utf8');
       assert.equal(written, fakeExport);
       return {
         code: 0,

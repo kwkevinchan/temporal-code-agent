@@ -35,9 +35,10 @@ export function openCodeEnv(): NodeJS.ProcessEnv {
 }
 
 /**
- * Exports an OpenCode session as JSON via `opencode session export <sessionId>`.
+ * Exports an OpenCode session as JSON via `opencode export <sessionId>`.
  * Exporting JSON avoids copying raw SQLite databases or hardcoded pod-path
- * git alternates across pods.
+ * git alternates across pods. The output goes through a file: OpenCode exits
+ * before a pipe is drained, which cuts large sessions short with exit code 0.
  */
 export async function exportOpenCodeSession(
   sessionId: string,
@@ -48,19 +49,20 @@ export async function exportOpenCodeSession(
   const execProc = options.execProc ?? runProc;
   const proc = await execProc({
     command: 'opencode',
-    args: ['session', 'export', id],
+    args: ['export', id],
     cwd: options.cwd,
     env: options.env ?? openCodeEnv(),
     timeoutMs: options.timeoutMs ?? SESSION_EXPORT_TIMEOUT_MS,
     signal: options.signal,
     maxStderr: MAX_STDERR_CHARS,
+    stdoutViaFile: true,
   });
   if (proc.code !== 0) {
-    throw new Error(`opencode session export failed (${proc.code}): ${proc.stderr.trim().slice(-500)}`);
+    throw new Error(`opencode export failed (${proc.code}): ${proc.stderr.trim().slice(-500)}`);
   }
   const json = proc.stdout.trim();
   if (!json) {
-    throw new Error(`opencode session export returned empty output for session ${id}`);
+    throw new Error(`opencode export returned empty output for session ${id}`);
   }
   // Validate JSON before storing in a snapshot.
   JSON.parse(json);
@@ -69,7 +71,7 @@ export async function exportOpenCodeSession(
 
 /**
  * Imports a previously exported OpenCode session JSON via
- * `opencode session import <tmpFile>`, enabling cross-pod / cross-path
+ * `opencode import <tmpFile>`, enabling cross-pod / cross-path
  * resumption using `opencode run -s <sessionId>` (never `--continue`).
  */
 export async function importOpenCodeSession(
@@ -90,7 +92,7 @@ export async function importOpenCodeSession(
   try {
     const proc = await execProc({
       command: 'opencode',
-      args: ['session', 'import', tmpFile],
+      args: ['import', tmpFile],
       cwd: options.cwd,
       env: options.env ?? openCodeEnv(),
       timeoutMs: options.timeoutMs ?? SESSION_IMPORT_TIMEOUT_MS,
@@ -98,13 +100,13 @@ export async function importOpenCodeSession(
       maxStderr: MAX_STDERR_CHARS,
     });
     if (proc.code !== 0) {
-      throw new Error(`opencode session import failed (${proc.code}): ${proc.stderr.trim().slice(-500)}`);
+      throw new Error(`opencode import failed (${proc.code}): ${proc.stderr.trim().slice(-500)}`);
     }
     const combined = `${proc.stdout}\n${proc.stderr}`;
     const match = /Imported session:\s*(\S+)/i.exec(combined);
     const importedId = match?.[1]?.trim() || fallbackId;
     if (!importedId) {
-      throw new Error('opencode session import succeeded but session id could not be determined');
+      throw new Error('opencode import succeeded but session id could not be determined');
     }
     return importedId;
   } finally {
