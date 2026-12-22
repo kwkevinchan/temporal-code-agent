@@ -50,6 +50,7 @@ export async function runUserQuota(input: UserQuotaWorkflowInput, runtime: UserQ
   const leave = ({ delegationWorkflowId }: QuotaReleaseSignal) => {
     handledEvents += 1;
     const id = delegationWorkflowId.trim();
+    if (!id) return;
     const wasActive = removeFrom(active, id);
     const wasQueued = removeFrom(queue, id);
     if (wasActive || wasQueued) dirty = true;
@@ -57,7 +58,10 @@ export async function runUserQuota(input: UserQuotaWorkflowInput, runtime: UserQ
   runtime.setHandler({ type: 'signal', name: 'releaseQuotaSlot' }, leave);
   runtime.setHandler({ type: 'signal', name: 'cancelQuotaRequest' }, leave);
 
-  /** Promotes waiters in strict FIFO order while slots are available. */
+  /**
+   * Promotes waiters in strict FIFO order while slots are available. Clears `dirty` before it
+   * returns, because a message can arrive before the caller continues and must still wake the loop.
+   */
   async function grantFreeSlots(): Promise<void> {
     while (active.length < maxConcurrent && queue.length > 0) {
       const id = queue.shift()!;
@@ -74,6 +78,7 @@ export async function runUserQuota(input: UserQuotaWorkflowInput, runtime: UserQ
         runtime.log.warn('skipping vanished delegation waiter in quota queue', { owner, delegationWorkflowId: id });
       }
     }
+    dirty = false;
   }
 
   async function evictClosed(isRunning: NonNullable<typeof checkWorkflowRunning>): Promise<void> {
@@ -96,7 +101,6 @@ export async function runUserQuota(input: UserQuotaWorkflowInput, runtime: UserQ
   const isIdle = () => active.length === 0 && queue.length === 0;
   while (true) {
     await grantFreeSlots();
-    dirty = false;
     if (handledEvents >= continueAsNewThreshold) {
       await runtime.condition(() => runtime.allHandlersFinished());
       if (!dirty) return runtime.continueAsNew(state());

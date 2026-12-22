@@ -1,6 +1,8 @@
 import { strict as assert } from 'node:assert';
+import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { test } from 'node:test';
+import { Pool } from 'pg';
 import { LlmProxy } from '../http/orchestratorHttpServer';
 import { runContextFromStore } from '../mcp/runContext';
 import { orchestratorActivities } from '../temporal-activities';
@@ -1055,3 +1057,39 @@ test(
   },
 );
 
+test(
+  'Postgres repository grants read an unknown decision as rejected',
+  { skip: !DATABASE_URL && !REQUIRE_PG },
+  async () => {
+    assert.ok(DATABASE_URL, 'DATABASE_URL must be set when REQUIRE_POSTGRES_TESTS=true');
+    const stores = await createPostgresOrchestratorStores({ databaseUrl: DATABASE_URL, sweepIntervalMs: 0 });
+    const pool = new Pool({ connectionString: DATABASE_URL });
+    const runId = `run-decision-${randomUUID()}`;
+    const draft = {
+      runId,
+      repo: 'owner/lib',
+      branch: 'main',
+      requester: 'agent' as const,
+      initiator: null,
+      approver: 'timeout',
+      reason: null,
+      expiresAt: Date.now() + 60_000,
+    };
+    try {
+      assert.equal((await stores.repoGrants.record({ ...draft, decision: 'granted' })).decision, 'granted');
+      const written = await stores.repoGrants.record({ ...draft, decision: 'approved' as 'granted' });
+      assert.equal(written.decision, 'rejected');
+      await pool.query(
+        `INSERT INTO orchestrator_repo_grants (run_id, repo, branch, requester, approver, decision, created_at, expires_at)
+         VALUES ($1, 'owner/other', 'main', 'agent', 'timeout', 'Granted', now(), now() + interval '1 minute')`,
+        [runId],
+      );
+      const listed = await stores.repoGrants.listRepoGrantsByRun(runId);
+      assert.deepEqual(listed.map(grant => grant.decision), ['granted', 'rejected', 'rejected']);
+    } finally {
+      await pool.query('DELETE FROM orchestrator_repo_grants WHERE run_id = $1', [runId]);
+      await pool.end();
+      await stores.close();
+    }
+  },
+);
