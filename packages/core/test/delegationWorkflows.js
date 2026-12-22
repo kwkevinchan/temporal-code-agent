@@ -22,6 +22,10 @@ const delegationWorkflow = createDelegationWorkflow(() => createTestSandboxProvi
 const codeAgentWorkflow = createCodeAgentWorkflow(() => createTestSandboxProvider());
 
 async function echoChildWorkflow(input) {
+  if (input.waitForCancel === true) {
+    await CancellationScope.current().cancelRequested;
+    throw new CancelledFailure('echoChildWorkflow cancelled');
+  }
   const sleepMs = typeof input.sleepMs === 'number' ? input.sleepMs : 0;
   if (sleepMs > 0) {
     await sleep(sleepMs);

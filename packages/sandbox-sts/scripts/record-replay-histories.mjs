@@ -76,6 +76,169 @@ function assertCleanHistoryJson(jsonText, filename) {
   }
 }
 
+const REQUIRED_ACTIVITIES_BY_FIXTURE = {
+  'code-agent-coder-success.json': [
+    'verifyGrant',
+    'issueRunKey',
+    'sourceFor',
+    'discoverSandboxes',
+    'prepareWorkspace',
+    'runAgent',
+    'verifyWorkspace',
+    'revokeRunKey',
+    'pushAndOpenPR',
+    'proposeRepoMemory',
+    'cleanupWorkspace',
+  ],
+  'code-agent-question-answered.json': [
+    'verifyGrant',
+    'createWorkspace',
+    'issueRunKey',
+    'sourceFor',
+    'discoverSandboxes',
+    'prepareWorkspace',
+    'runAgent',
+    'heartbeatWorkspaceLease',
+    'snapshotWorkspace',
+    'commitWorkspaceSnapshot',
+    'verifyWorkspace',
+    'revokeRunKey',
+    'releaseWorkspaceLease',
+  ],
+  'code-agent-verify-failed-answered.json': [
+    'verifyGrant',
+    'issueRunKey',
+    'sourceFor',
+    'discoverSandboxes',
+    'prepareWorkspace',
+    'runAgent',
+    'verifyWorkspace',
+    'revokeRunKey',
+    'cleanupWorkspace',
+  ],
+  'code-agent-reauth.json': [
+    'verifyGrant',
+    'acceptTicket',
+    'issueRunKey',
+    'sourceFor',
+    'discoverSandboxes',
+    'prepareWorkspace',
+    'runAgent',
+    'reauthStatus',
+    'acceptReauthTicket',
+    'revokeRunKey',
+    'cleanupWorkspace',
+  ],
+  'code-agent-write-and-repo-approval.json': [
+    'verifyGrant',
+    'createWorkspace',
+    'issueRunKey',
+    'sourceFor',
+    'discoverSandboxes',
+    'prepareWorkspace',
+    'runAgent',
+    'pendingWriteApprovals',
+    'heartbeatWorkspaceLease',
+    'decideWriteApprovals',
+    'verifyWorkspace',
+    'snapshotWorkspace',
+    'commitWorkspaceSnapshot',
+    'revokeRunKey',
+    'releaseWorkspaceLease',
+  ],
+  'code-agent-stopped.json': [
+    'verifyGrant',
+    'issueRunKey',
+    'sourceFor',
+    'discoverSandboxes',
+    'prepareWorkspace',
+    'runAgent',
+    'revokeRunKey',
+    'cleanupWorkspace',
+  ],
+  'code-agent-cancelled.json': [
+    'verifyGrant',
+    'createWorkspace',
+    'issueRunKey',
+    'sourceFor',
+    'discoverSandboxes',
+    'prepareWorkspace',
+    'runAgent',
+    'heartbeatWorkspaceLease',
+    'snapshotWorkspace',
+    'commitWorkspaceSnapshot',
+    'revokeRunKey',
+    'releaseWorkspaceLease',
+  ],
+  'code-agent-timeout.json': [
+    'verifyGrant',
+    'issueRunKey',
+    'sourceFor',
+    'discoverSandboxes',
+    'prepareWorkspace',
+    'runAgent',
+    'revokeRunKey',
+    'cleanupWorkspace',
+  ],
+  'code-agent-workspace-resume-failover.json': [
+    'verifyGrant',
+    'claimWorkspaceLease',
+    'issueRunKey',
+    'sourceFor',
+    'discoverSandboxes',
+    'prepareWorkspace',
+    'runAgent',
+    'snapshotWorkspace',
+    'commitWorkspaceSnapshot',
+    'revokeRunKey',
+    'releaseWorkspaceLease',
+  ],
+  'delegation-multistep-full.json': [
+    'verifyGrant',
+    'acceptDelegationAuth',
+    'requestQuotaSlot',
+    'createWorkspace',
+    'extendDelegationRunExpiry',
+    'heartbeatWorkspaceLease',
+    'prepareChildDelegation',
+    'snapshotWorkspace',
+    'commitWorkspaceSnapshot',
+    'cleanupWorkspace',
+    'releaseWorkspaceLease',
+    'deliverDelegationResult',
+    'revokeDelegationAuth',
+    'releaseQuotaSlot',
+  ],
+  'delegation-circuit-breaker-and-stop.json': [
+    'verifyGrant',
+    'requestQuotaSlot',
+    'runAgent',
+    'releaseQuotaSlot',
+  ],
+  'user-quota-fifo-queue.json': [
+    'isWorkflowRunning',
+  ],
+};
+
+function assertRequiredActivities(filename, plainHistory) {
+  const required = REQUIRED_ACTIVITIES_BY_FIXTURE[filename];
+  assert.ok(required, `Missing REQUIRED_ACTIVITIES_BY_FIXTURE entry for ${filename}`);
+  const scheduled = new Set();
+  for (const event of plainHistory.events ?? []) {
+    if (event.eventType === 'EVENT_TYPE_ACTIVITY_TASK_SCHEDULED') {
+      const name = event.activityTaskScheduledEventAttributes?.activityType?.name;
+      if (name) scheduled.add(name);
+    }
+  }
+  const missing = required.filter(name => !scheduled.has(name));
+  if (missing.length > 0) {
+    throw new Error(
+      `Fixture ${filename} is missing required scheduled activities: ${missing.join(', ')} (found: ${[...scheduled].sort().join(', ')})`,
+    );
+  }
+  return { eventCount: (plainHistory.events ?? []).length, scheduledCount: scheduled.size, requiredCount: required.length };
+}
+
 function writeHistory(filename, rawHistory) {
   const History = temporal.api.history.v1.History;
   const plain = History.toObject(rawHistory, {
@@ -83,11 +246,14 @@ function writeHistory(filename, rawHistory) {
     longs: String,
     enums: String,
   });
+  const stats = assertRequiredActivities(filename, plain);
   const sanitized = sanitizeHistory(plain);
   const text = JSON.stringify(sanitized, null, 2) + '\n';
   assertCleanHistoryJson(text, filename);
   writeFileSync(path.join(outDir, filename), text, 'utf8');
-  console.log(`recorded ${filename} (${Buffer.byteLength(text, 'utf8')} bytes)`);
+  console.log(
+    `recorded ${filename} (${stats.eventCount} events, ${stats.requiredCount}/${stats.requiredCount} required activities verified, ${Buffer.byteLength(text, 'utf8')} bytes)`,
+  );
 }
 
 function createFakeWorkspaceResponse(workspaceId = WORKSPACE_ID) {
@@ -122,7 +288,8 @@ async function withWorkers(env, client, workflowBundle, scenarioConfig, fn) {
     runAgentCalls: 0,
     prepareCalls: 0,
     reauthChecked: false,
-    writeApprovalChecked: false,
+    writeApprovalChecks: 0,
+    decideWriteApprovalsCalls: [],
     ...scenarioConfig.state,
   };
 
@@ -181,31 +348,14 @@ async function withWorkers(env, client, workflowBundle, scenarioConfig, fn) {
       return { cleared: true };
     },
     async pendingWriteApprovals() {
-      if (scenarioConfig.triggerWriteAndRepoApprovalOnce && !state.writeApprovalChecked) {
-        state.writeApprovalChecked = true;
-        return {
-          pending: [
-            {
-              id: 'write-call-1',
-              upstream: 'tracker',
-              tool: 'create_issue',
-              arguments: { title: 'Follow-up issue' },
-            },
-          ],
-          repoAccess: [
-            {
-              id: 'repo-req-1',
-              repo: 'org/shared-lib',
-              branch: 'main',
-              reason: 'Need shared types',
-            },
-          ],
-          reposAdded: [],
-        };
+      state.writeApprovalChecks += 1;
+      if (scenarioConfig.onPendingWriteApprovals) {
+        return scenarioConfig.onPendingWriteApprovals(state);
       }
       return { pending: [], repoAccess: [], reposAdded: [] };
     },
-    async decideWriteApprovals() {
+    async decideWriteApprovals(args) {
+      state.decideWriteApprovalsCalls.push(args);
       return { decided: true };
     },
     async clearAddedRepos() {
@@ -274,7 +424,10 @@ async function withWorkers(env, client, workflowBundle, scenarioConfig, fn) {
     },
     async releaseQuotaSlot() {},
     async cancelQuotaRequest() {},
-    async isWorkflowRunning() {
+    async isWorkflowRunning(args) {
+      if (scenarioConfig.onIsWorkflowRunning) {
+        return scenarioConfig.onIsWorkflowRunning(args);
+      }
       return { running: true };
     },
   };
@@ -470,7 +623,7 @@ async function recordAll() {
               repo: REPO,
               baseBranch: BASE_BRANCH,
               spec: 'update api handler',
-              workspace: {},
+              workspace: { scratch: false },
               delegation: { grant: 'grant-2', requestedBy: OWNER, approvedBy: OWNER },
             },
           ],
@@ -591,33 +744,77 @@ async function recordAll() {
       workflowBundle,
       {
         upsertSearchAttributes: hasSearchAttributes,
-        triggerWriteAndRepoApprovalOnce: true,
+        onPendingWriteApprovals: state => {
+          if (state.writeApprovalChecks === 1 || state.writeApprovalChecks === 2) {
+            return {
+              pending: [
+                {
+                  id: `write-call-${state.writeApprovalChecks}`,
+                  upstream: 'tracker',
+                  tool: 'create_issue',
+                  arguments: { title: `Follow-up issue ${state.writeApprovalChecks}` },
+                },
+              ],
+              repoAccess: [
+                {
+                  id: `repo-req-${state.writeApprovalChecks}`,
+                  repo: 'org/shared-lib',
+                  branch: 'main',
+                  reason: 'Need shared types',
+                },
+              ],
+              reposAdded: [],
+            };
+          }
+          return { pending: [], repoAccess: [], reposAdded: [] };
+        },
         onRunAgent: (_q, _input, state) => ({
-          summary: state.runAgentCalls === 1 ? 'requesting write and repo access' : 'completed after approval',
+          summary:
+            state.runAgentCalls === 1
+              ? 'round 1: requesting write and repo access (will timeout)'
+              : state.runAgentCalls === 2
+                ? 'round 2: requesting write and repo access (will approve)'
+                : 'round 3: completed after approval',
           artifacts: [],
+          patchRef: FAKE_PATCH_REF,
           sessionId: 'ses_replay_001',
         }),
       },
-      async () => {
+      async state => {
         const handle = await client.start('codeAgentWorkflow', {
           taskQueue: ORCHESTRATOR_QUEUE,
           workflowId: 'wf-rec-05-write-repo-approval',
           args: [
             {
-              role: 'researcher',
+              role: 'coder',
               workspaceKey: 'billing',
               repo: REPO,
               baseBranch: BASE_BRANCH,
               spec: 'check tracker and shared lib',
+              workspace: { scratch: false },
+              humanAnswerTimeoutHours: 0.5,
               delegation: { grant: 'grant-5', requestedBy: OWNER, approvedBy: OWNER },
             },
           ],
         });
+        // Round 1: wait for pending approval, then let the 30m timeout fire.
+        await waitForQuery(handle, 'pendingQuestion', p => p?.reason === 'write_approval');
+        await env.sleep(31 * 60 * 1000);
+        // Round 2: wait until the 2nd pendingWriteApprovals check enters approval wait.
+        for (let i = 0; i < 200 && state.writeApprovalChecks < 2; i++) {
+          await new Promise(r => setTimeout(r, 25));
+        }
+        assert.ok(state.writeApprovalChecks >= 2, 'expected round 2 pendingWriteApprovals check');
         await waitForQuery(handle, 'pendingQuestion', p => p?.reason === 'write_approval');
         await handle.executeUpdate('humanAnswer', {
-          args: [{ answer: 'approve', answeredBy: OWNER }],
+          args: [{ answer: 'approve', answeredBy: 'user:default/bob' }],
         });
         await handle.result();
+        assert.equal(state.decideWriteApprovalsCalls.length, 2);
+        assert.equal(state.decideWriteApprovalsCalls[0].decision, 'reject');
+        assert.equal(state.decideWriteApprovalsCalls[0].reason, 'timed out waiting for approval');
+        assert.equal(state.decideWriteApprovalsCalls[1].decision, 'approve');
+        assert.equal(state.decideWriteApprovalsCalls[1].answeredBy, 'user:default/bob');
         writeHistory('code-agent-write-and-repo-approval.json', await handle.fetchHistory());
       },
     );
@@ -686,7 +883,7 @@ async function recordAll() {
               repo: REPO,
               baseBranch: BASE_BRANCH,
               spec: 'rollout change',
-              workspace: {},
+              workspace: { scratch: false },
               delegation: { grant: 'grant-7', requestedBy: OWNER, approvedBy: OWNER },
             },
           ],
@@ -813,7 +1010,12 @@ async function recordAll() {
               owner: OWNER,
               workspaceKey: 'billing',
               brief: { instructions: 'Execute multi-step delegation plan' },
-              delegation: { grant: 'grant-10', requestedBy: OWNER, approvedBy: OWNER },
+              delegation: {
+                requestedBy: OWNER,
+                approvedBy: OWNER,
+                grant: 'grant-10',
+                ticket: 'jwe-offline-ticket-1',
+              },
               steps: [
                 {
                   id: 'step-1',
@@ -856,6 +1058,7 @@ async function recordAll() {
           ],
         });
         await waitForQuery(handle, 'delegationStatus', s => s?.waitingForApproval?.stepId === 'step-2');
+        await env.sleep(11 * 60 * 1000);
         await handle.executeUpdate('appendMessage', {
           args: [{ message: 'Keep the summary concise.', from: OWNER }],
         });
@@ -951,6 +1154,9 @@ async function recordAll() {
       workflowBundle,
       {
         upsertSearchAttributes: hasSearchAttributes,
+        onIsWorkflowRunning: args => ({
+          running: args.workflowId !== 'wf-q-1',
+        }),
         onRunAgent: () => ({
           summary: 'holding workflow open for quota signal test',
           artifacts: [],
@@ -960,10 +1166,10 @@ async function recordAll() {
       },
       async () => {
         // Start two real open workflows so external quotaSlotGranted signals succeed
-        // and userQuotaWorkflow records real grant -> queue -> promote -> idle-exit events.
+        // and userQuotaWorkflow records real grant -> queue -> liveness-evict -> promote -> idle-exit events.
         const holder1 = await client.start('codeAgentWorkflow', {
           taskQueue: ORCHESTRATOR_QUEUE,
-          workflowId: 'wf-rec-12-holder-1',
+          workflowId: 'wf-q-1',
           args: [
             {
               role: 'coder',
@@ -977,7 +1183,7 @@ async function recordAll() {
         });
         const holder2 = await client.start('codeAgentWorkflow', {
           taskQueue: ORCHESTRATOR_QUEUE,
-          workflowId: 'wf-rec-12-holder-2',
+          workflowId: 'wf-q-2',
           args: [
             {
               role: 'coder',
@@ -999,36 +1205,33 @@ async function recordAll() {
         });
 
         await quotaHandle.signal('requestQuotaSlot', {
-          delegationWorkflowId: 'wf-rec-12-holder-1',
+          delegationWorkflowId: 'wf-q-1',
           maxConcurrent: 1,
         });
-        await waitForQuery(
-          quotaHandle,
-          'quotaState',
-          s => s.active.includes('wf-rec-12-holder-1'),
-        );
+        await waitForQuery(quotaHandle, 'quotaState', s => s.active.includes('wf-q-1'));
 
         await quotaHandle.signal('requestQuotaSlot', {
-          delegationWorkflowId: 'wf-rec-12-holder-2',
+          delegationWorkflowId: 'wf-q-2',
           maxConcurrent: 1,
         });
         await waitForQuery(
           quotaHandle,
           'quotaState',
-          s => s.active.includes('wf-rec-12-holder-1') && s.queue.includes('wf-rec-12-holder-2'),
+          s => s.active.includes('wf-q-1') && s.queue.includes('wf-q-2'),
         );
 
-        await quotaHandle.signal('releaseQuotaSlot', {
-          delegationWorkflowId: 'wf-rec-12-holder-1',
-        });
+        // Do NOT release wf-q-1. Advance 5 minutes to trigger liveness sweep;
+        // fake isWorkflowRunning returns { running: false } for wf-q-1, evicting it
+        // and promoting queued wf-q-2 via quotaSlotGranted signal.
+        await env.sleep(5 * 60 * 1000);
         await waitForQuery(
           quotaHandle,
           'quotaState',
-          s => s.active.includes('wf-rec-12-holder-2') && s.queue.length === 0,
+          s => s.active.includes('wf-q-2') && !s.active.includes('wf-q-1') && s.queue.length === 0,
         );
 
         await quotaHandle.signal('releaseQuotaSlot', {
-          delegationWorkflowId: 'wf-rec-12-holder-2',
+          delegationWorkflowId: 'wf-q-2',
         });
 
         // Allow time-skipping to advance past the 10-minute idle exit timer.

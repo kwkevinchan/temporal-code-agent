@@ -39,7 +39,7 @@ Validate every workflow input and runtime configuration deterministically before
      - Public entrypoints `@temporal-code-agent/core/config` and `@temporal-code-agent/core/truncate`.
    - **Guardrail Tests**:
      - [scripts/check-docs.mjs](../scripts/check-docs.mjs) (bidirectional 70-variable check against [docs/configuration.md](./configuration.md)).
-     - [packages/core/test/env-and-snapshot.contract.test.mjs](../packages/core/test/env-and-snapshot.contract.test.mjs) (`environment variable parser defaults match contract`).
+     - [packages/core/test/env-and-snapshot.contract.test.mjs](../packages/core/test/env-and-snapshot.contract.test.mjs) (`environment variable parser defaults match hardcoded literal contract` and `startOrchestrator applies runtime default env vars including LLM_PUBLIC_URL and MCP_PUBLIC_URL`).
      - [packages/core/test/workflows-and-json-contracts.contract.test.mjs](../packages/core/test/workflows-and-json-contracts.contract.test.mjs) (`frozen queue names, quota id normalization, replay patches, and workflow message definitions`).
      - `packages/core/src/config.test.ts` and `packages/core/src/truncate.test.ts`.
 
@@ -114,7 +114,7 @@ Keep sandbox pods stateless, read-only hardened, and replaceable while persistin
      - Orchestrator Activities (10): `discoverSandboxes`, `createWorkspace`, `claimWorkspaceLease`, `verifyWorkspaceLease`, `heartbeatWorkspaceLease`, `commitWorkspaceSnapshot`, `releaseWorkspaceLease`, `destroyWorkspace`, `inspectWorkspace`, `listWorkspaces`.
      - Public entrypoints `@temporal-code-agent/core/workspaceTypes`, `@temporal-code-agent/core/workspace`, `@temporal-code-agent/core/provider`, and `@temporal-code-agent/core/agentRunner`.
    - **Guardrail Tests**:
-     - [packages/core/test/activities.contract.test.mjs](../packages/core/test/activities.contract.test.mjs) (`orchestratorActivities exposes exactly 36 public activities without _verifyInternalChildGrant`, `workspace errors map to non-retryable ApplicationFailure with WorkspaceErrorCode`).
+     - [packages/core/test/activities.contract.test.mjs](../packages/core/test/activities.contract.test.mjs) (`orchestratorActivities exposes exactly 36 public activities without _verifyInternalChildGrant`, `callee contract: all 36 orchestrator activities match wire input and output shapes`, `workspace errors map to non-retryable ApplicationFailure with WorkspaceErrorCode`).
      - [packages/core/test/exports.contract.test.mjs](../packages/core/test/exports.contract.test.mjs).
      - `packages/core/src/orchestrator/workspace.test.ts`, `packages/core/src/orchestrator/discovery.test.ts`.
 
@@ -126,7 +126,7 @@ Keep sandbox pods stateless, read-only hardened, and replaceable while persistin
      - Snapshot Envelope Format: gzip-compressed UTF-8 JSON `{ version: 1, kind: 'git' | 'scratch', repo?, baseBranch?, baseCommit?, diffBase64?, files?: Array<{ path, mode, contentBase64 }>, opencodeSession?: { sessionId, exportJson }, createdAt }`.
      - Public entrypoints `@temporal-code-agent/sandbox-sts` (`.`, `./main`, `./workflows`).
    - **Guardrail Tests**:
-     - [packages/core/test/activities.contract.test.mjs](../packages/core/test/activities.contract.test.mjs) (`createSandboxActivities exposes exactly 5 public sandbox activities`).
+     - [packages/core/test/activities.contract.test.mjs](../packages/core/test/activities.contract.test.mjs) (`createSandboxActivities exposes exactly 5 public sandbox activities`, `callee contract: all 5 sandbox activities match wire input and output shapes`, `caller contract: delegationWorkflow and runUserQuotaWorkflow emit expected wire argument keys`).
      - [packages/core/test/env-and-snapshot.contract.test.mjs](../packages/core/test/env-and-snapshot.contract.test.mjs) (`version 1 snapshot envelopes round-trip git and scratch golden fixtures and reject invalid payloads`).
      - `packages/sandbox-sts/src/snapshot.test.ts`, `packages/sandbox-sts/src/workspace.test.ts`, `packages/sandbox-sts/src/agentRunner.test.ts`, `packages/sandbox-sts/src/verify.test.ts`, `packages/sandbox-sts/src/statefulSetProvider.test.ts`.
 
@@ -158,7 +158,7 @@ Isolate all Git hosting credentials and write operations inside the orchestrator
    - **Frozen Contracts**:
      - Orchestrator Activities: `pushAndOpenPR`, `branchLinks`, `countAgentRevisions`, `proposeRepoMemory`.
    - **Guardrail Tests**:
-     - [packages/core/test/activities.contract.test.mjs](../packages/core/test/activities.contract.test.mjs) (`pushAndOpenPR throws non-retryable PatchNotFound when patch is missing`).
+     - [packages/core/test/activities.contract.test.mjs](../packages/core/test/activities.contract.test.mjs) (`callee contract: all 36 orchestrator activities match wire input and output shapes`, `caller contract: runCodeAgentWorkflow emits expected wire argument keys to activities`, `pushAndOpenPR throws non-retryable PatchNotFound when patch is missing`).
      - `packages/core/src/orchestrator/gitHost.test.ts`, `packages/core/src/orchestrator/patchStore.test.ts`, `packages/core/src/orchestrator/repoMemory.test.ts`.
 
 ---

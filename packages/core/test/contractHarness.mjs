@@ -21,7 +21,33 @@ const {
   packWorkspaceSnapshot,
 } = require('../../sandbox-sts/dist/snapshot.js');
 const { createSandboxActivities } = require('../../sandbox-sts/dist/activities.js');
+const { encryptTicket } = require('../dist/orchestrator/mcp/ticket.js');
+const { TokenExchangeService } = require('../dist/orchestrator/mcp/tokenExchange.js');
+const { NativeConnection, Worker } = require('@temporalio/worker');
+const { Connection, Client } = require('@temporalio/client');
 const { Pool } = require('pg');
+
+function createSandboxActivitiesForRoot(root, deps = {}) {
+  const prev = process.env.WORKSPACE_ROOT;
+  const wsPath = require.resolve('../../sandbox-sts/dist/workspace.js');
+  const actPath = require.resolve('../../sandbox-sts/dist/activities.js');
+  const savedWs = require.cache[wsPath];
+  const savedAct = require.cache[actPath];
+  process.env.WORKSPACE_ROOT = root;
+  delete require.cache[wsPath];
+  delete require.cache[actPath];
+  try {
+    const mod = require(actPath);
+    return mod.createSandboxActivities(deps);
+  } finally {
+    if (prev === undefined) delete process.env.WORKSPACE_ROOT;
+    else process.env.WORKSPACE_ROOT = prev;
+    if (savedWs) require.cache[wsPath] = savedWs;
+    else delete require.cache[wsPath];
+    if (savedAct) require.cache[actPath] = savedAct;
+    else delete require.cache[actPath];
+  }
+}
 
 export {
   LlmProxy,
@@ -37,5 +63,12 @@ export {
   unpackWorkspaceSnapshot,
   packWorkspaceSnapshot,
   createSandboxActivities,
+  createSandboxActivitiesForRoot,
+  encryptTicket,
+  TokenExchangeService,
+  NativeConnection,
+  Worker,
+  Connection,
+  Client,
   Pool,
 };

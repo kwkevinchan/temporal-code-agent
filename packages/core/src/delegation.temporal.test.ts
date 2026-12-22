@@ -895,7 +895,7 @@ test('Temporal time-skipping: 2h execution timer pauses during 10h approval wait
               kind: 'workflow',
               entityRef: 'temporalworkflow:default/echo',
               target: { entityRef: 'temporalworkflow:default/echo', workflowType: 'echoChildWorkflow', taskQueue: ctx.taskQueue },
-              input: { label: 'e2', sleepMs: 60 * 60_000 },
+              input: { label: 'e2', waitForCancel: true },
             },
           ],
         } satisfies DelegationWorkflowInput,
