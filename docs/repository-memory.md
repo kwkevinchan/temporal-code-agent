@@ -9,6 +9,8 @@ Repository memory lets successful `coder` runs propose durable, path-scoped note
   - When off, prompts and the post-push path are unchanged: the `coder` prompt does not mention `.ai-chat/memory/*.md` or `.code-agent/memory.md`, and no extraction activity runs after a push.
 - **`REPO_MEMORY_MODEL`** (optional, `orchestrator` only; defaults to `LLM_MODEL`; `Not set by chart`):
   - Overrides the model identifier sent to `LLM_BASE_URL` during the post-push `proposeRepoMemory` extraction call. In Helm deployments, pass it via `orchestrator.extraEnv` (see [Configuration reference](./configuration.md#setting-not-set-by-chart-variables-with-extraenv)).
+- **`REPO_MEMORY_INSTRUCTIONS`** (optional, `orchestrator` only; Helm: `repoMemory.instructions`; capped at `4000` characters):
+  - Appended inside `<additional_instructions>` after the built-in system prompt for `proposeRepoMemory`, while preserving the built-in JSON format, original-language, and untrusted-data rules.
 
 ## `.ai-chat/memory/*.md` file format
 
@@ -56,7 +58,7 @@ After `pushAndOpenPR` succeeds on a `coder` run:
 
 - The workflow schedules a single `proposeRepoMemory` activity (~3-minute timeout, non-fatal: any error is logged and **never fails the workflow run**).
 - The activity is skipped altogether for `researcher` runs, runs that made no code changes, runs that stopped, timed out, or failed verification, runs where the coder wrote no candidate learnings, and reserved memory branches matching `^code-agent\/memory(?:$|[-/])` (`code-agent/memory`, `code-agent/memory-*`, or `code-agent/memory/*`), preventing extraction loops.
-- `proposeRepoMemory` reads the existing `.ai-chat/memory/*.md` files from the branch that was just pushed, calls the OpenAI-compatible `/chat/completions` endpoint (`REPO_MEMORY_MODEL` or `LLM_MODEL`), and validates the model response as untrusted output:
+- `proposeRepoMemory` reads the existing `.ai-chat/memory/*.md` files from the branch that was just pushed, calls the OpenAI-compatible `/chat/completions` endpoint (`REPO_MEMORY_MODEL` or `LLM_MODEL`, `temperature: 0`, 90-second timeout, with a single 401 refresh retry when OAuth `client_credentials` is configured), instructs the model to preserve the original language of the spec and candidate learning notes without translating, and validates the model response as untrusted output:
   - Strict JSON schema, capped at **5 entries** per run and **4000 characters** per entry body.
   - Validates file names (`^[a-z0-9][a-z0-9-]{0,63}\.md$`), path globs, and title length.
   - Drops entries containing detected secret patterns (JWTs, bearer tokens, private keys, API key prefixes, basic-auth URLs) or prompt-injection directives.

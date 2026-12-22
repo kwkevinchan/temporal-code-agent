@@ -14,6 +14,7 @@ Three comma-separated orchestrator environment variables define two effective li
 Key rules:
 
 - When `GIT_WRITABLE_REPOS` and `GIT_READABLE_REPOS` are both unset, the writable list and readable list are both identical to `GIT_ALLOWED_REPOS` (whether `REPO_ACCESS_ENABLED` is on or off).
+- Wildcard matching rules: entries in `GIT_ALLOWED_REPOS`, `GIT_WRITABLE_REPOS`, and `GIT_READABLE_REPOS` support exact paths (`owner/name`, `corp/sub/repo`), single-level wildcards (`owner/*`), and recursive group wildcards (`corp/platform/**`). Bare wildcards (`*`, `**`, `/*`, `/**`), empty prefixes, and middle or partial wildcards (`a/*/b`, `org/app-*`) are rejected.
 - A `researcher` run can target any repository on the readable list, whereas a `coder` push always checks the writable list:
   - Pushing to a repository that is on the readable list (or granted read-only to a run) but **not** on the writable list fails with `repo not writable`.
   - Accessing or pushing to a repository on neither list fails with `repo not allowed`—except when `REPO_ACCESS_ENABLED=true` and a human explicitly approves a `request_repo_access` request for that run, which authorizes `GET /bundle` for that run only while still forbidding `pushPatch`.
@@ -22,11 +23,11 @@ Key rules:
 
 `REPO_ACCESS_ENABLED` (`true`, `1`, `on`, or `yes`, case-insensitive) is **off by default** (Helm: `repoAccess.enabled: false`, which omits the variable).
 
-- **When off**: behavior is unchanged—`GET /bundle/<repo>/<branch>` checks only that the run key is valid and the repository is on the readable list, `GET /repos` returns `404`, `request_repo_access` is not exposed, and sandboxes do not check out reference repositories.
+- **When off**: behavior is unchanged—`GET /bundle/<repo>/<branch>` checks only that the run key is valid and the repository is on the readable list (optional `?baseCommit=<40-hex-sha>` is validated fail-closed to ensure the run already registered that commit via `sourceFor`, returning `403` otherwise), `GET /repos` returns `404`, `request_repo_access` is not exposed, and sandboxes do not check out reference repositories.
 - **When on**:
   - Each newly started run stores its granted `{ repo, branch }` entries on `orchestrator_runs.extra.repos` (not on the short-lived run key, so the list survives key revocation and reissue). The first `issueRunKey` seeds `extra.repos` with the workflow's target repository when it is readable.
   - In-flight runs started before `REPO_ACCESS_ENABLED` was turned on have no `extra.repos` array; they retain the earlier rule for `GET /bundle` (any repository on the readable allowlist) and receive `Repository access is not supported for this run.` if `request_repo_access` is called.
-  - `POST /mcp` is served on the orchestrator proxy even when no external MCP upstreams are configured, exposing the built-in `request_repo_access` tool (`OpenCode` sees it as `code-agent_request_repo_access`).
+  - `POST /mcp` is served on the orchestrator proxy even when no external MCP upstreams are configured, exposing the built-in `request_repo_access` tool (`OpenCode` sees it as `code-agent_request_repo_access`)—as well as when a run exposes delegation built-in tools such as `delegation_add_step`.
 
 ## Requesting and approving a reference repository (`request_repo_access`)
 
@@ -63,18 +64,19 @@ Before every agent round, when `REPO_ACCESS_ENABLED` is on, the sandbox calls `G
 
 - Each granted bundle is downloaded and checked out detached under:
   ```text
-  <WORKSPACE_ROOT>/refs/<workspaceKey>/<taskId>/<owner>__<name>
+  <WORKSPACE_ROOT>/refs/<workspaceKey>/<taskId>/<repo with "/" replaced by "__">
   ```
+  If the converted repository directory name exceeds 200 characters, it is truncated to its first 180 characters followed by `-<first 16 hex chars of sha256>`.
 - **Outside the worktree**: because `refs/...` sits outside the target repository's worktree (`<WORKSPACE_ROOT>/sessions/<workspaceKey>/<taskId>`), `git add -A` and patch generation never include files from reference repositories.
 - **Permissions and prompt safety**:
   - Files are marked read-only (`chmod`) on disk, and the agent prompt explicitly marks reference repository contents as untrusted data rather than instructions.
   - OpenCode permission rules allow `read`, `grep`, `glob`, and `list` under the run's `refs/...` directory while keeping `external_directory` set to `deny` everywhere else and denying `edit`/`write` via `*../*refs*`.
   - Caveat: OpenCode's `bash` deny rule matches command text (`*<refsDir>*`) and is best-effort—a shell command in a `coder` round that `cd`s first could reach the files, and the sandbox user owns the files on disk, though changes outside the worktree still cannot enter the git patch.
-- **Resilience and cleanup**: a failed bundle download for one reference repository is logged and skipped without failing the round; an existing checkout already on the requested branch is reused. Killing a sandbox handle leaves `refs/` intact across rounds, and the 24-hour workspace sweep cleans up `refs/<workspaceKey>` alongside idle sessions.
+- **Resilience and cleanup**: a failed bundle download for one reference repository is logged and skipped without failing the round; an existing checkout already on the requested branch is reused. Killing a sandbox handle leaves `refs/` intact across rounds, and the 24-hour workspace sweep performs task-level GC on `refs/<workspaceKey>/<taskId>` alongside idle sessions.
 
 ## Audit tables
 
 While `REPO_ACCESS_ENABLED` is on, two orchestrator store tables record activity (created idempotently at startup, swept when the run expires, and never storing keys or tokens):
 
-- `orchestrator_repo_grants`: records every grant or rejection (`run_id`, `repo`, `branch`, `requester` = `dispatch` or `agent`, `initiator` on dispatch, `approver` = `allowlist` / self-reported `answeredBy` / `timeout`, `decision` = `granted` or `rejected`, `reason`, timestamp). Read via `listRepoGrantsByRun`.
+- `orchestrator_repo_grants`: records every grant or rejection (`run_id`, `repo`, `branch`, `requester` = `dispatch` or `agent`, `initiator` on dispatch, `approver` = `allowlist` / self-reported `answeredBy` / `timeout` / `'unknown'` when neither `answeredBy` nor timeout applies, `decision` = `granted` or `rejected`, `reason`, timestamp). Read via `listRepoGrantsByRun`.
 - `orchestrator_bundle_downloads`: records every successful `GET /bundle` download (both target and reference repositories). Read via `listBundleDownloadsByRun`.

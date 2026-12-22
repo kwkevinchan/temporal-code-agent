@@ -1,4 +1,6 @@
 import { strict as assert } from 'node:assert';
+import { readdirSync, readFileSync } from 'node:fs';
+import * as path from 'node:path';
 import { test } from 'node:test';
 import { temporal } from '@temporalio/proto';
 import { bundleWorkflowCode, ReplayError, Worker } from '@temporalio/worker';
@@ -171,4 +173,40 @@ test('Worker.runReplayHistory replays recorded discoverSandboxes history and det
     ),
     ReplayError,
   );
+});
+
+const EXPECTED_REPLAY_FIXTURES = [
+  'code-agent-cancelled.json',
+  'code-agent-coder-success.json',
+  'code-agent-question-answered.json',
+  'code-agent-reauth.json',
+  'code-agent-stopped.json',
+  'code-agent-timeout.json',
+  'code-agent-verify-failed-answered.json',
+  'code-agent-workspace-resume-failover.json',
+  'code-agent-write-and-repo-approval.json',
+  'delegation-circuit-breaker-and-stop.json',
+  'delegation-multistep-full.json',
+  'user-quota-fifo-queue.json',
+].sort();
+
+test('Worker.runReplayHistory replays all 12 recorded scenario fixtures', async () => {
+  const fixturesDir = path.resolve(__dirname, '../src/__fixtures__/replay');
+  const files = readdirSync(fixturesDir)
+    .filter(name => name.endsWith('.json'))
+    .sort();
+  assert.deepEqual(files, EXPECTED_REPLAY_FIXTURES);
+
+  const workflowBundle = await bundleWorkflowCode({
+    workflowsPath: require.resolve('@temporal-code-agent/sandbox-sts/workflows'),
+  });
+
+  const workflowIds: Record<string, string> = {
+    'delegation-multistep-full.json': 'wf-rec-10-delegation-full',
+  };
+  for (const file of files) {
+    const raw = readFileSync(path.join(fixturesDir, file), 'utf8');
+    const history = temporal.api.history.v1.History.fromObject(JSON.parse(raw));
+    await Worker.runReplayHistory({ workflowBundle }, history, workflowIds[file] ?? file);
+  }
 });

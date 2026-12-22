@@ -205,6 +205,16 @@ spec:
               type: string
               title: Stopped by
         userField: stoppedBy
+      - name: reauth
+        description: Submit a fresh encrypted user ticket while the run waits for re-login (validated Temporal Update).
+        inputSchema:
+          type: object
+          required: [ticket]
+          properties:
+            ticket:
+              type: string
+              title: Encrypted user ticket
+              minLength: 1
   approval:
     searchAttribute: ApprovalPending
     summaryQuery: pendingQuestion
@@ -219,8 +229,8 @@ spec:
   # Backstage configuration for this entity:
   # - temporal.searchAttributes.approvers: ApprovalGroups, so "Awaiting my approval"
   #   can filter on the ApprovalGroups search attribute.
-  # - temporal.control.allowedUpdates must include humanAnswer and stopRun when
-  #   that list is set.
+  # - temporal.control.allowedUpdates must include humanAnswer, stopRun, and
+  #   (when token exchange is enabled) reauth when that list is set.
 ---
 apiVersion: temporal.io/v1alpha1
 kind: TemporalWorkflow

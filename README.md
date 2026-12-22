@@ -9,16 +9,17 @@ Temporal-based coding agent worker split into an orchestrator (holds LLM credent
 | [`@temporal-code-agent/core`](./packages/core) | Orchestrator worker, LLM proxy, GitHost integrations (GitHub App / GitLab Token / SSH), pluggable `GrantVerifier` and `SandboxProvider` interfaces, and external store adapters (memory / PostgreSQL). Zero Backstage dependencies. |
 | [`@temporal-code-agent/sandbox-sts`](./packages/sandbox-sts) | StatefulSet `SandboxProvider`, sandbox Temporal activities, workspace locking, verification runner, and `OpenCodeRunner`. |
 | [`@temporal-code-agent/grant-backstage`](./packages/grant-backstage) | Optional `GrantVerifier` adapter for Backstage AI Chat v1 HMAC-SHA256 grants (standalone `node:crypto`, zero Backstage npm dependencies). |
+| [`@temporal-code-agent/auth-keycloak`](./packages/auth-keycloak) | Keycloak OAuth 2.0 token exchange, refresh, and Backstage `keycloak-bearer` secondary exchange adapter. |
 
 ## Layout
 
-- `packages/` — npm workspaces monorepo (`core`, `sandbox-sts`, `grant-backstage`)
+- `packages/` — npm workspaces monorepo (`core`, `sandbox-sts`, `grant-backstage`, `auth-keycloak`)
 - `docs/` — configuration reference and feature guides
 - `charts/temporal-code-agent/` — Helm chart for Kubernetes
 - `deploy/` — `docker-compose.yaml` for local runs
 - `examples/` — optional examples:
   - `examples/sandbox-pg/` — isolated disposable PostgreSQL for repository test suites
-  - `examples/backstage/` — Backstage `TemporalWorkflow` entity, agent skill definition, and an MCP gateway sample
+  - `examples/backstage/` — Backstage `TemporalWorkflow` entities (`code-agent` and `delegation`), agent skill definition, and an MCP gateway sample
   - `examples/github-action/` — GitHub Actions workflows that start `codeAgentWorkflow` on an issue label, or revise an existing `code-agent/*` pull request from review comments, a failed CI run, or the `code-agent-fix` label
   - `.gitlab/code-agent/` — GitLab CI job that starts a revise run when a merge request has the `code-agent-fix` label
 - `Dockerfile` — two targets: `orchestrator` (git, ssh) and `sandbox` (git, OpenCode)
@@ -93,6 +94,8 @@ LLM_BASE_URL=... LLM_API_KEY=... LLM_MODEL=... docker compose -f deploy/docker-c
 
 ## Documentation
 
+- [Specification](./docs/spec.md) — Behavioral invariants, frozen external contracts (workflows, messages, activities, HTTP routes, env vars, PostgreSQL schema, snapshot envelope, package exports), and their guardrail tests
+- [Architecture](./docs/architecture.md) — Package boundaries, four-layer architecture inside `packages/core/src`, runtime isolation rules, module map, public entrypoints, and workflow lifecycles
 - [Configuration reference](./docs/configuration.md) — Environment variables, Helm chart value mappings, `extraEnv` overrides, LLM, grant verification, Git host, and store configuration
 - [Revise mode and human wait](./docs/revise-and-human-wait.md) — Revise mode (`targetBranch`, `maxRevisions`, `MAX_SPEC_CHARS`) and human wait (`pendingQuestion`, `humanAnswer`, `stopRun`, search attributes)
 - [Read-only repository access](./docs/repository-access.md) — Per-run repository allowlists and `request_repo_access` (`REPO_ACCESS_ENABLED`)
@@ -100,7 +103,8 @@ LLM_BASE_URL=... LLM_API_KEY=... LLM_MODEL=... docker compose -f deploy/docker-c
 - [MCP gateway](./docs/mcp-gateway.md) — Gateway schema, upstream access rules, limits, call log, and per-call write-tool approvals
 - [Token exchange](./docs/token-exchange.md) — User ticket token exchange (`TOKEN_EXCHANGE_ENABLED`), re-login wait (`ReauthPending`), and two-stage Backstage token exchange
 - [Workspaces and snapshots](./docs/workspaces.md) — First-class workspaces, scratch mode, leases, gzip snapshots with OpenCode session restoration, task-level GC, and STS soft guard boundaries
-- [Upgrading](./docs/upgrading.md) — Required pre-upgrade steps, default chart diff, database tables, and compatibility notes (`v0.0.1` → `v0.1.0`)
+- [Delegation and quota workflows](./docs/delegation.md) — Multi-step `delegationWorkflow`, per-user FIFO `userQuotaWorkflow`, frozen budgets, validated Updates, offline token handling, and result delivery
+- [Upgrading](./docs/upgrading.md) — Required pre-upgrade steps, default chart diff, database tables, and compatibility notes (`v0.0.1` to latest changes)
 - [Changelog](./CHANGELOG.md) — Release history
 - Trigger and integration examples: [Backstage `TemporalWorkflow` entity](./examples/backstage/entities.yaml), [Backstage MCP gateway sample](./examples/backstage/mcp-gateway.md), [GitHub Actions](./examples/github-action/README.md), and [GitLab CI](./.gitlab/code-agent/README.md)
 

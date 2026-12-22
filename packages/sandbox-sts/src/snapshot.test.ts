@@ -2,7 +2,7 @@ import { strict as assert } from 'node:assert';
 import { execFile } from 'node:child_process';
 import { createServer } from 'node:http';
 import { mkdtempSync } from 'node:fs';
-import { mkdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -342,6 +342,8 @@ test('restoreWorkspaceSnapshot checks out baseCommit when base branch moves forw
 
     // Edit same line in dirA on top of commit1 and pack snapshot.
     await writeFile(join(dirA, 'service.ts'), 'export const port = 4000;\n');
+    const bumpedMtime = new Date(Date.now() + 2_000);
+    await utimes(join(dirA, 'service.ts'), bumpedMtime, bumpedMtime);
     const packed = await packWorkspaceSnapshot({ workdir: dirA, repo: 'org/svc', baseBranch: 'main' });
     assert.equal(packed.envelope.baseCommit, commit1);
 

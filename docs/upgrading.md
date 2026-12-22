@@ -12,6 +12,8 @@
    - Update your `TemporalWorkflow` catalog entity to match [`examples/backstage/entities.yaml`](../examples/backstage/entities.yaml) (`spec.messages.updates`, `spec.approval.*.kind: update`, and optional `spec.contract`).
 3. **Install `@temporal-code-agent/auth-keycloak` when `TOKEN_EXCHANGE_ENABLED=true`**:
    - Keycloak OAuth2 and Backstage `keycloak-bearer` exchange moved out of `@temporal-code-agent/core` into `@temporal-code-agent/auth-keycloak` (loaded automatically by `entrypoint.mjs` and included in the container image).
+4. **PostgreSQL schema (`ORCHESTRATOR_STORE=postgres`)**:
+   - On orchestrator startup, PostgreSQL automatically creates the 9th table `orchestrator_workspaces` (idempotently via `CREATE TABLE IF NOT EXISTS`) to store first-class workspace records, leases, and snapshot metadata.
 
 ## v0.0.1 → v0.1.0
 

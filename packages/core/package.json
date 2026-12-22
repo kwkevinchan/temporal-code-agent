@@ -109,7 +109,7 @@
   "scripts": {
     "build": "tsc -b",
     "typecheck": "tsc --noEmit",
-    "test": "node --test \"dist/**/*.test.js\"",
+    "test": "node --test \"dist/**/*.test.js\" \"test/**/*.contract.test.mjs\"",
     "start": "node dist/main.js"
   },
   "dependencies": {
