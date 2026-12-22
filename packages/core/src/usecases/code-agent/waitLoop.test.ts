@@ -12,8 +12,8 @@ import {
   runWaitLoop,
   waitWithKind,
   type SharedWaitState,
-  type WaitRuntime,
-} from './wait';
+} from './waitLoop';
+import type { WaitRuntime } from '../ports/workflowRuntime';
 
 function fakeRuntime(options: {
   condition?: WaitRuntime['condition'];

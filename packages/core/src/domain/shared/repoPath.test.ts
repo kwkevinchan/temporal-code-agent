@@ -1,11 +1,12 @@
 import { strict as assert } from 'node:assert';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
-import { runCodeAgentWorkflow, type CodeAgentWorkflowDeps } from '../../codeAgent';
+import { runCodeAgentWorkflow, type CodeAgentWorkflowDeps } from '../../adapters/temporal-workflow/codeAgentEntry';
 import type { PendingWriteApprovals } from '../../orchestrator/activities';
 import { referenceRepoDirName, sha256Hex } from './repoPath';
 import { FakeSandboxProvider } from '../../adapters/sandbox-fake/fakeProvider';
-import type { PendingQuestion, WaitRuntime } from '../../wait';
+import type { PendingQuestion } from '../../usecases/code-agent/waitLoop';
+import type { WaitRuntime } from '../../usecases/ports/workflowRuntime';
 
 function nodeSha256(input: string): string {
   return createHash('sha256').update(input, 'utf8').digest('hex');

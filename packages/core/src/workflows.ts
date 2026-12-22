@@ -1,26 +1,16 @@
-import {
-  CancellationScope,
-  condition,
-  log,
-  patched,
-  proxyActivities,
-  setHandler,
-  sleep,
-  upsertSearchAttributes,
-  workflowInfo,
-} from '@temporalio/workflow';
+import { CancellationScope, proxyActivities, workflowInfo } from '@temporalio/workflow';
 import { ORCHESTRATOR_QUEUE } from './domain/shared/constants';
 import type { CodeAgentResult } from './domain/shared/coderResult';
-import { runCodeAgentWorkflow } from './codeAgent';
+import { runCodeAgentWorkflow } from './adapters/temporal-workflow/codeAgentEntry';
+import { waitRuntime } from './adapters/temporal-workflow/workflowBindings';
 import { runDelegationWorkflow, type InvokeTargetFn } from './delegation';
 import type { DelegationFinalResult, DelegationWorkflowInput, UserQuotaState, UserQuotaWorkflowInput } from './delegationTypes';
 import type { OrchestratorActivities } from './orchestrator/activities';
 import type { SandboxProvider } from './usecases/ports/sandboxProvider';
 import { userQuotaWorkflow } from './userQuota';
-import type { WaitRuntime } from './wait';
 
 export type { CodeAgentResult, DelegationFinalResult, DelegationWorkflowInput, UserQuotaState, UserQuotaWorkflowInput };
-export { humanAnswer, pendingQuestion, pendingReauth, reauth, stopRun } from './wait';
+export { humanAnswer, pendingQuestion, pendingReauth, reauth, stopRun } from './adapters/temporal-workflow/messages';
 export {
   addStep,
   appendMessage,
@@ -38,21 +28,6 @@ export { userQuotaWorkflow };
 export type SandboxProviderFactory = (deps: {
   discoverSandboxes: () => Promise<string[]>;
 }) => SandboxProvider;
-
-const waitRuntime: WaitRuntime = {
-  patched,
-  upsertSearchAttributes,
-  setHandler: setHandler as WaitRuntime['setHandler'],
-  condition: async (fn, timeout) => {
-    if (timeout === undefined) {
-      await condition(fn);
-      return true;
-    }
-    return condition(fn, timeout);
-  },
-  sleep: ms => sleep(ms),
-  log,
-};
 
 /**
  * Creates a Temporal workflow function wired to the orchestrator activities

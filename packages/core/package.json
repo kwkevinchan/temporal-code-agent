@@ -28,8 +28,8 @@
       "default": "./dist/usecases/ports/agentRunner.js"
     },
     "./codeAgent": {
-      "types": "./dist/codeAgent.d.ts",
-      "default": "./dist/codeAgent.js"
+      "types": "./dist/adapters/temporal-workflow/codeAgentEntry.d.ts",
+      "default": "./dist/adapters/temporal-workflow/codeAgentEntry.js"
     },
     "./workflows": {
       "types": "./dist/workflows.d.ts",
@@ -90,7 +90,7 @@
       "truncate": ["dist/domain/shared/truncate.d.ts"],
       "provider": ["dist/usecases/ports/sandboxProvider.d.ts"],
       "agentRunner": ["dist/usecases/ports/agentRunner.d.ts"],
-      "codeAgent": ["dist/codeAgent.d.ts"],
+      "codeAgent": ["dist/adapters/temporal-workflow/codeAgentEntry.d.ts"],
       "workflows": ["dist/workflows.d.ts"],
       "grant": ["dist/adapters/grant/grantEnv.d.ts"],
       "activities": ["dist/orchestrator/activities.d.ts"],
