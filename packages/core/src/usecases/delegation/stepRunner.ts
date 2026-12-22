@@ -21,6 +21,9 @@ export async function runStep(run: DelegationRun, step: DelegationStep, index: n
     timedOut = true;
     stepScope.cancel();
   });
+  // A workflow cancellation rejects the timer while the step still cleans up. Without a handler
+  // at that moment, Temporal fails the workflow task again and again.
+  timer.catch(() => {});
 
   let attempt: { outcome: DelegationStepOutcome } | { error: unknown };
   try {
