@@ -11,7 +11,7 @@ import { TestWorkflowEnvironment } from '@temporalio/testing';
 import { orchestratorActivities } from '@temporal-code-agent/core/activities';
 import { runCodeAgentWorkflow } from '@temporal-code-agent/core/codeAgent';
 import { runUserQuotaWorkflow } from '@temporal-code-agent/core/userQuota';
-import { quotaSlotGranted } from '@temporal-code-agent/core/workflows';
+import { quotaSlotGranted, stopDelegation } from '@temporal-code-agent/core/workflows';
 import { WorkspaceError, WorkspaceService } from '@temporal-code-agent/core/workspace';
 import {
   LlmProxy,
@@ -1017,7 +1017,7 @@ test('caller contract: runCodeAgentWorkflow emits expected wire argument keys to
     },
     acceptTicket: async arg => {
       record('acceptTicket', arg);
-      return { accepted: false };
+      return { accepted: true, trigger: 'user', refreshIntervalMs: 600_000 };
     },
     issueRunKey: async arg => {
       record('issueRunKey', arg);
@@ -1078,12 +1078,51 @@ test('caller contract: runCodeAgentWorkflow emits expected wire argument keys to
       record('revokeRunKey', arg);
       return { usedTokens: 10 };
     },
+    refreshUserTicket: async arg => {
+      record('refreshUserTicket', arg);
+      return { ok: true };
+    },
+    clearReauth: async arg => {
+      record('clearReauth', arg);
+    },
+    decideWriteApprovals: async arg => {
+      record('decideWriteApprovals', arg);
+      return { updated: 2 };
+    },
+    clearAddedRepos: async arg => {
+      record('clearAddedRepos', arg);
+    },
     pendingWriteApprovals: async arg => {
       record('pendingWriteApprovals', arg);
+      if (calls.filter(c => c.name === 'pendingWriteApprovals').length === 1) {
+        return {
+          pending: [
+            {
+              id: 'wa-1',
+              upstream: 'docs',
+              tool: 'publish',
+              arguments: { title: 'doc' },
+              requestedAt: '2026-01-01T00:00:00.000Z',
+            },
+          ],
+          repoAccess: [
+            {
+              id: 'ra-1',
+              repo: 'org/ref',
+              branch: 'main',
+              requestedAt: '2026-01-01T00:00:00.000Z',
+            },
+          ],
+          reposAdded: [{ repo: 'org/auto', branch: 'main' }],
+        };
+      }
       return { pending: [] };
     },
     reauthStatus: async arg => {
       record('reauthStatus', arg);
+      if (calls.filter(c => c.name === 'reauthStatus').length === 1) {
+        return { trigger: 'user', pending: { upstream: 'docs', at: '2026-01-01T00:00:00.000Z' } };
+      }
       return { trigger: 'user' };
     },
     countAgentRevisions: async arg => {
@@ -1109,6 +1148,11 @@ test('caller contract: runCodeAgentWorkflow emits expected wire argument keys to
     },
   };
 
+  let fakeNow = 1_700_000_000_000;
+  const registeredHandlers = new Map();
+  let reauthTimedOut = false;
+  let waitCondCalls = 0;
+
   const result = await runCodeAgentWorkflow(
     [
       {
@@ -1118,6 +1162,7 @@ test('caller contract: runCodeAgentWorkflow emits expected wire argument keys to
         targetBranch: 'code-agent/caller-1',
         spec: 'Add tests',
         role: 'coder',
+        humanAnswerTimeoutHours: 1,
         workspace: { scratch: false },
         delegation: {
           grant: 'g-1',
@@ -1134,10 +1179,25 @@ test('caller contract: runCodeAgentWorkflow emits expected wire argument keys to
       workflowInfo: () => ({ workflowId: 'wf-caller-1', runId: 'run-1', taskQueue: 'code-agent' }),
       nonCancellable: fn => fn(),
       runtime: {
-        setHandler: () => {},
-        condition: async () => true,
+        setHandler: (def, fn) => {
+          registeredHandlers.set(def.name, fn);
+        },
+        condition: async fn => {
+          waitCondCalls += 1;
+          if (waitCondCalls > 10) throw new Error('codeAgent condition loop guard tripped');
+          if (!reauthTimedOut) {
+            // First wait is ReauthPending (sliced by 10m waitTick): jump past the full 1h humanAnswerTimeoutHours deadline -> triggers clearReauth({ runId }).
+            reauthTimedOut = true;
+            fakeNow += 2 * 3_600_000;
+            return false;
+          }
+          // Second wait is write_approval + repo_access: deliver humanAnswer approval -> triggers decideWriteApprovals + clearAddedRepos.
+          const answerFn = registeredHandlers.get('humanAnswer');
+          if (answerFn) await answerFn({ answer: 'approve', answeredBy: 'user:default/bob' });
+          return fn();
+        },
         sleep: async () => {},
-        now: () => 1_700_000_000_000,
+        now: () => fakeNow,
         patched: () => true,
         upsertSearchAttributes: () => {},
         log: { info: () => {}, warn: () => {} },
@@ -1154,12 +1214,18 @@ test('caller contract: runCodeAgentWorkflow emits expected wire argument keys to
   assert.deepEqual(firstOf('createWorkspace'), ['baseBranch', 'holder', 'owner', 'repo']);
   assert.deepEqual(firstOf('sourceFor'), ['branch', 'repo']);
   assert.deepEqual(firstOf('heartbeatWorkspaceLease'), ['leaseId', 'owner', 'sandboxQueue', 'workspaceId', 'worktreePath']);
+  assert.deepEqual(firstOf('reauthStatus'), ['runId']);
+  assert.deepEqual(firstOf('clearReauth'), ['runId']);
+  assert.deepEqual(firstOf('pendingWriteApprovals'), ['includeAddedRepos', 'runId']);
+  assert.deepEqual(firstOf('decideWriteApprovals'), ['answeredBy', 'decision', 'ids', 'repoAccessIds', 'runId']);
+  assert.deepEqual(firstOf('clearAddedRepos'), ['runId']);
   assert.deepEqual(firstOf('countAgentRevisions'), ['baseBranch', 'repo', 'targetBranch']);
   assert.deepEqual(firstOf('commitWorkspaceSnapshot'), ['baseBranch', 'leaseId', 'owner', 'repo', 'snapshot', 'workspaceId']);
   assert.deepEqual(firstOf('releaseWorkspaceLease'), ['leaseId', 'owner', 'workspaceId']);
   assert.deepEqual(firstOf('pushAndOpenPR'), ['baseBranch', 'branch', 'patchRef', 'repo', 'revise', 'title']);
   assert.deepEqual(firstOf('proposeRepoMemory'), ['baseBranch', 'branch', 'files', 'memoryCandidates', 'repo', 'spec', 'summary']);
-  assert.deepEqual(firstOf('revokeRunKey'), ['runId', 'waiting']);
+  const lastRevoke = [...calls].reverse().find(c => c.name === 'revokeRunKey')?.keys;
+  assert.deepEqual(lastRevoke, ['runId', 'waiting']);
 });
 
 test('caller contract: delegationWorkflow and runUserQuotaWorkflow emit expected wire argument keys', async () => {
@@ -1187,8 +1253,10 @@ test('caller contract: delegationWorkflow and runUserQuotaWorkflow emit expected
       },
       requestQuotaSlot: async arg => {
         record('requestQuotaSlot', arg);
-        const h = testEnv.client.workflow.getHandle(arg.delegationWorkflowId);
-        await h.signal(quotaSlotGranted, { grantedAt: 1_700_000_000_000 });
+        if (arg.delegationWorkflowId === 'del-caller-1') {
+          const h = testEnv.client.workflow.getHandle(arg.delegationWorkflowId);
+          await h.signal(quotaSlotGranted, { grantedAt: 1_700_000_000_000 });
+        }
       },
       releaseQuotaSlot: async arg => {
         record('releaseQuotaSlot', arg);
@@ -1312,8 +1380,8 @@ test('caller contract: delegationWorkflow and runUserQuotaWorkflow emit expected
     });
 
     const delegationResult = await orchWorker.runUntil(() =>
-      sbWorker.runUntil(() =>
-        testEnv.client.workflow.execute('delegationWorkflow', {
+      sbWorker.runUntil(async () => {
+        const completed = await testEnv.client.workflow.execute('delegationWorkflow', {
           taskQueue: 'code-agent',
           workflowId: 'del-caller-1',
           args: [
@@ -1340,8 +1408,36 @@ test('caller contract: delegationWorkflow and runUserQuotaWorkflow emit expected
               ],
             },
           ],
-        }),
-      ),
+        });
+
+        // Second run stays queued for quota and receives stopDelegation -> triggers cancelQuotaRequest.
+        const queuedHandle = await testEnv.client.workflow.start('delegationWorkflow', {
+          taskQueue: 'code-agent',
+          workflowId: 'del-caller-queued-stop',
+          args: [
+            {
+              owner: 'user:default/alice',
+              workspaceKey: 'ws-del-queued',
+              brief: { instructions: 'Queued then stopped' },
+              quota: { exempt: false },
+              steps: [
+                {
+                  id: 'step-q1',
+                  kind: 'agent',
+                  title: 'Step Q1',
+                  instructions: 'Wait in queue',
+                  dod: 'Done',
+                },
+              ],
+            },
+          ],
+        });
+        await queuedHandle.executeUpdate(stopDelegation, { args: [{ reason: 'stop while queued' }] });
+        const stoppedQueued = await queuedHandle.result();
+        assert.equal(stoppedQueued.status, 'stopped');
+
+        return completed;
+      }),
     );
 
     assert.equal(delegationResult.status, 'completed');
@@ -1355,14 +1451,17 @@ test('caller contract: delegationWorkflow and runUserQuotaWorkflow emit expected
   assert.deepEqual(firstOf('verifyGrant'), ['approvedBy', 'grant', 'requestedBy', 'runId', 'workflowId']);
   assert.deepEqual(firstOf('acceptDelegationAuth'), ['maxTokens', 'owner', 'runId', 'ticket', 'ttlSeconds', 'verified', 'workflowId']);
   assert.deepEqual(firstOf('requestQuotaSlot'), ['delegationWorkflowId', 'owner', 'quotaWorkflowId', 'taskQueue']);
+  assert.deepEqual(firstOf('extendDelegationRunExpiry'), ['runId', 'ttlSeconds']);
   assert.deepEqual(firstOf('createWorkspace'), ['holder', 'owner']);
   assert.deepEqual(firstOf('sandbox.prepareWorkspace'), ['runKey', 'scratch', 'taskId', 'workspaceId', 'workspaceKey', 'workspaceLease']);
   assert.deepEqual(firstOf('sandbox.runAgent'), ['expectExistingWorktree', 'llmBaseUrl', 'maxSeconds', 'path', 'role', 'runKey', 'spec', 'workspaceKey', 'workspaceLease']);
+  assert.deepEqual(firstOf('runToolCallCount'), ['runId']);
   assert.deepEqual(firstOf('sandbox.snapshotWorkspace'), ['leaseId', 'maxBytes', 'path', 'runKey', 'snapshotUploadUrl', 'workspaceId', 'workspaceKey', 'workspaceLease']);
   assert.deepEqual(firstOf('sandbox.cleanupWorkspace'), ['path']);
   assert.deepEqual(firstOf('deliverDelegationResult'), ['delivery', 'owner', 'result', 'runId']);
   assert.deepEqual(firstOf('revokeDelegationAuth'), ['runId']);
   assert.deepEqual(firstOf('releaseQuotaSlot'), ['delegationWorkflowId', 'quotaWorkflowId']);
+  assert.deepEqual(firstOf('cancelQuotaRequest'), ['delegationWorkflowId', 'quotaWorkflowId']);
 
   // Also check runUserQuotaWorkflow caller shape for checkWorkflowRunning without spinning.
   const quotaChecked = [];

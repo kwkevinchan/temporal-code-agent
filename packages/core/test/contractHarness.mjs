@@ -16,10 +16,12 @@ const {
 } = require('../dist/orchestrator/store/index.js');
 const { PatchStore } = require('../dist/orchestrator/patchStore.js');
 const { readInput } = require('../dist/input.js');
+const { referenceRepoDirName: coreReferenceRepoDirName } = require('../dist/referenceRepoDir.js');
 const {
   unpackWorkspaceSnapshot,
   packWorkspaceSnapshot,
 } = require('../../sandbox-sts/dist/snapshot.js');
+const { referenceRepoDirName: sandboxReferenceRepoDirName } = require('../../sandbox-sts/dist/workspace.js');
 const { createSandboxActivities } = require('../../sandbox-sts/dist/activities.js');
 const { encryptTicket } = require('../dist/orchestrator/mcp/ticket.js');
 const { TokenExchangeService } = require('../dist/orchestrator/mcp/tokenExchange.js');
@@ -60,6 +62,8 @@ export {
   createOrchestratorStoresFromEnv,
   PatchStore,
   readInput,
+  coreReferenceRepoDirName,
+  sandboxReferenceRepoDirName,
   unpackWorkspaceSnapshot,
   packWorkspaceSnapshot,
   createSandboxActivities,

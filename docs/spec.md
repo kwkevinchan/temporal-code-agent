@@ -148,6 +148,7 @@ Isolate all Git hosting credentials and write operations inside the orchestrator
    - **Frozen Contracts**:
      - Activity `sourceFor`; built-in MCP tool `request_repo_access`.
    - **Guardrail Tests**:
+     - [packages/core/test/env-and-snapshot.contract.test.mjs](../packages/core/test/env-and-snapshot.contract.test.mjs) (`core and sandbox-sts referenceRepoDirName implementations match across <200, =200, and >200 char paths`).
      - `packages/core/src/orchestrator/repoAccess.test.ts`, `packages/core/src/referenceRepoDir.test.ts`, `packages/sandbox-sts/src/workspace.test.ts`.
 
 2. **Git Bundles, 3-Way Patch Push, PR/MR Creation, and Repository Memory**
@@ -227,7 +228,7 @@ Guarantee durable progress for single-task `researcher` and `coder` runs across 
      - Orchestrator Activities (8): `acceptTicket`, `refreshUserTicket`, `reauthStatus`, `acceptReauthTicket`, `pendingWriteApprovals`, `clearAddedRepos`, `decideWriteApprovals`, `clearReauth`.
      - Public entrypoints `@temporal-code-agent/core/codeAgent` and `@temporal-code-agent/core/workflows`.
    - **Guardrail Tests**:
-     - [packages/sandbox-sts/src/replay.test.ts](../packages/sandbox-sts/src/replay.test.ts) (`Worker.runReplayHistory replays recorded discoverSandboxes history and detects missing discovery` and `Worker.runReplayHistory replays all 12 recorded scenario fixtures`: fixtures `code-agent-coder-success.json`, `code-agent-question-answered.json`, `code-agent-verify-failed-answered.json`, `code-agent-reauth.json`, `code-agent-write-and-repo-approval.json`, `code-agent-stopped.json`, `code-agent-cancelled.json`, `code-agent-timeout.json`, `code-agent-workspace-resume-failover.json`).
+     - [packages/sandbox-sts/src/replay.test.ts](../packages/sandbox-sts/src/replay.test.ts) (`Worker.runReplayHistory replays recorded discoverSandboxes history and detects missing discovery` and `Worker.runReplayHistory replays all 13 recorded scenario fixtures`: fixtures `code-agent-coder-success.json`, `code-agent-question-answered.json`, `code-agent-verify-failed-answered.json`, `code-agent-reauth.json`, `code-agent-write-and-repo-approval.json`, `code-agent-stopped.json`, `code-agent-cancelled.json`, `code-agent-timeout.json`, `code-agent-workspace-resume-failover.json`).
      - [packages/core/test/workflows-and-json-contracts.contract.test.mjs](../packages/core/test/workflows-and-json-contracts.contract.test.mjs) and [packages/core/test/activities.contract.test.mjs](../packages/core/test/activities.contract.test.mjs).
      - `packages/core/src/workflows.test.ts` and `packages/core/src/wait.test.ts`.
 
@@ -256,7 +257,7 @@ Execute multi-step plans mixing sandbox `agent` steps and child Temporal `workfl
      - Orchestrator Activities (10): `acceptDelegationAuth`, `extendDelegationRunExpiry`, `prepareChildDelegation`, `revokeDelegationAuth`, `runToolCallCount`, `deliverDelegationResult`, `requestQuotaSlot`, `releaseQuotaSlot`, `cancelQuotaRequest`, `isWorkflowRunning`.
      - Public entrypoints `@temporal-code-agent/core/delegation`, `@temporal-code-agent/core/delegationTypes`, `@temporal-code-agent/core/userQuota`, and `@temporal-code-agent/core/delegationActivities`.
    - **Guardrail Tests**:
-     - [packages/sandbox-sts/src/replay.test.ts](../packages/sandbox-sts/src/replay.test.ts) (`delegation-multistep-full.json`, `delegation-circuit-breaker-and-stop.json`, `user-quota-fifo-queue.json`).
+     - [packages/sandbox-sts/src/replay.test.ts](../packages/sandbox-sts/src/replay.test.ts) (`delegation-multistep-full.json`, `delegation-circuit-breaker-and-stop.json`, `delegation-stopped.json`, `user-quota-fifo-queue.json`).
      - [packages/core/test/workflows-and-json-contracts.contract.test.mjs](../packages/core/test/workflows-and-json-contracts.contract.test.mjs) and [packages/core/test/activities.contract.test.mjs](../packages/core/test/activities.contract.test.mjs) (including `deliverDelegationResult rejects non-JWT or sub-less exchanged token with DelegationOwnerMismatch`).
      - `packages/core/src/delegation.temporal.test.ts` and `packages/core/src/orchestrator/delegationActivities.test.ts`.
 
