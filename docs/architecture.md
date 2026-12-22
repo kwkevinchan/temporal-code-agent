@@ -43,7 +43,7 @@ The Temporal workflow bundle runs inside a deterministic V8 isolate without Node
 - **`adapters/temporal-workflow/`**: the **only** directory allowed to import `@temporalio/workflow`. It binds Temporal workflow primitives (`proxyActivities`, `sleep`, `condition`, `defineSignal`, `defineQuery`, `defineUpdate`, `CancellationScope`, `continueAsNew`) into `usecases/{code-agent,delegation,quota}`. It must never import Node `adapters/*` or `node:*`.
 - **Node `adapters/*`**: may use `node:*` built-ins and `@temporalio/activity` (where activities or activity failure mappings are implemented).
 - **`adapters/temporal-client/` and `infra/`**: may import `@temporalio/client` (and `infra/` may import `@temporalio/worker`).
-- **`adapters/env-config/`**: centralizes `process.env` parsing and validation into typed configuration objects.
+- **`adapters/env-config/`**: parses and validates the shared `process.env` settings into typed configuration objects. Some adapters also read settings that only they use: `git-cli`, `git-host`, `grant`, `mcp`, `repo-memory`, `store-memory`, and `temporal-client`. `domain/` and `usecases/` never read `process.env`.
 
 `scripts/check-boundaries.mjs` checks the layer direction, the first two rules above, and that `domain/shared` does not import other `domain/*` modules. The rules are in `scripts/layer-rules.mjs`. Test files are not checked.
 
