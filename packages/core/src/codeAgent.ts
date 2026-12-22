@@ -10,17 +10,17 @@ import {
   type RunKey,
   type VerifyResult,
   type WorkspaceActivityLease,
-} from './config';
-import { noChangesResult, type CodeAgentResult } from './coderResult';
-import { readInput, type CodeAgentInput } from './input';
+} from './domain/shared/constants';
+import { noChangesResult, type CodeAgentResult } from './domain/shared/coderResult';
+import { readInput, type CodeAgentInput } from './domain/contracts/input';
 import type { OrchestratorActivities } from './orchestrator/activities';
-import { referenceRepoDirName } from './referenceRepoDir';
+import { referenceRepoDirName } from './domain/shared/repoPath';
 import {
   isSandboxUnavailableError,
   type SandboxHandle,
   type SandboxProvider,
 } from './sandbox/provider';
-import { truncateHeadTail } from './truncate';
+import { truncateHeadTail } from './domain/shared/truncate';
 import {
   DEFAULT_WORKSPACE_LEASE_HEARTBEAT_MS,
   DEFAULT_WORKSPACE_LEASE_TTL_MS,

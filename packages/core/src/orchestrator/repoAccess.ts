@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { BRANCH_RE } from '../config';
+import { BRANCH_RE } from '../domain/shared/repoPath';
 import { createGitHostFromEnv, parseExtraBlockedPaths } from './gitHost';
 import { isRepoPath } from './gitHost/common';
 import { redactText } from './mcp/redact';

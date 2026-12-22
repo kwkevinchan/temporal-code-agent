@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { promisify } from 'node:util';
 import { ApplicationFailure, CancelledFailure } from '@temporalio/workflow';
 import { runCodeAgentWorkflow, type CodeAgentWorkflowDeps } from '../codeAgent';
-import { readInput } from '../input';
+import { readInput } from '../domain/contracts/input';
 import { FakeSandboxProvider } from '../sandbox/fakeProvider';
 import type { WaitRuntime } from '../wait';
 import { isWorkspaceError, isWorkspaceLostError } from '../workspaceTypes';

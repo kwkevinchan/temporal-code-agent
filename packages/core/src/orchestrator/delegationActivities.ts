@@ -14,7 +14,7 @@ import {
   type DelegationStep,
   type DelegationTarget,
 } from '../delegationTypes';
-import type { VerifiedGrant, VerifyGrantInput } from './grant';
+import type { VerifiedGrant, VerifyGrantInput } from '../usecases/ports/grantVerifier';
 import { resolveRunUpstreams, type McpGatewayConfig } from './mcp/config';
 import { decryptTicket, encryptTicket, readJwtSub, TicketError } from './mcp/ticket';
 import type { TokenExchangeService } from './mcp/tokenExchange';

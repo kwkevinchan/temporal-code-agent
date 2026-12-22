@@ -1,9 +1,45 @@
 /**
- * Pure TypeScript SHA-256 (FIPS 180-4) and reference repository directory naming.
+ * Repository/branch path validation and pure TypeScript SHA-256 (FIPS 180-4)
+ * reference repository directory naming.
  *
- * Intentionally has zero `node:*` imports so `codeAgent.ts` can import it inside
+ * Intentionally has zero `node:*` imports so workflows can import it inside
  * Temporal's workflow V8 isolate (`bundleWorkflowCode`).
  */
+
+/** Repo (`owner/name`) and branch checks shared by the orchestrator and the sandbox. Callers also reject `..`. */
+export const REPO_RE = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/;
+const REPO_SEGMENT_RE = /^[A-Za-z0-9_.-]+$/;
+
+/**
+ * Validates a repository path: `owner/name` when `exactSegments` is set (for example `2`),
+ * otherwise any multi-segment path `group/.../name` with at least 2 segments.
+ * Rejects `.`, `..`, empty segments, leading/trailing `/`, and disallowed characters.
+ */
+export function isRepoPath(repo: string, exactSegments?: number): boolean {
+  const parts = repo.split('/');
+  const countOk = exactSegments === undefined || parts.length === exactSegments;
+  return parts.length >= 2 && countOk && parts.every(part => part !== '.' && part !== '..' && REPO_SEGMENT_RE.test(part));
+}
+
+export const BRANCH_RE = /^[A-Za-z0-9_][A-Za-z0-9._/-]{0,99}$/;
+/** Agent-owned branches that `pushPatch` and `targetBranch` may write. Callers also reject `..`. */
+export const AGENT_BRANCH_RE = /^code-agent\/[A-Za-z0-9._/-]+$/;
+
+/** True when `branch` is a writable `code-agent/*` name (same rule `pushPatch` uses). */
+export function isAgentBranch(branch: string): boolean {
+  return AGENT_BRANCH_RE.test(branch) && !branch.includes('..');
+}
+
+/**
+ * Agent branches reserved for memory-only work (`code-agent/memory`,
+ * `code-agent/memory-*`, `code-agent/memory/*`). Extraction skips these
+ * so a memory commit cannot start another extraction loop.
+ */
+export const MEMORY_BRANCH_RE = /^code-agent\/memory(?:$|[-/])/;
+
+export function isMemoryBranch(branch: string): boolean {
+  return MEMORY_BRANCH_RE.test(branch) && !branch.includes('..');
+}
 
 const MAX_REF_FLAT_LEN = 200;
 const MAX_REF_PREFIX_LEN = 180;

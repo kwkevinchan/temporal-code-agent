@@ -1,5 +1,5 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { DEFAULT_MAX_PATCH_BYTES, type PatchRef } from '../config';
+import { DEFAULT_MAX_PATCH_BYTES, type PatchRef } from '../domain/shared/constants';
 import { isWorkspaceError, isWorkspaceId } from '../workspaceTypes';
 import {
   DelegationStepRequestError,

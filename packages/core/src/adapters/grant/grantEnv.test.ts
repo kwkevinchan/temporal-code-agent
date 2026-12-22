@@ -1,13 +1,13 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import { ApplicationFailure } from '@temporalio/activity';
-import { orchestratorActivities } from './activities';
+import { orchestratorActivities } from '../../orchestrator/activities';
 import {
   createDefaultGrantVerifier,
   createGrantVerifierFromEnv,
   withReplayProtection,
   type GrantVerifier,
-} from './grant';
+} from './grantEnv';
 
 const BASE_TIME = new Date('2026-12-12T00:00:00.000Z');
 

@@ -5,7 +5,7 @@ import { mkdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { AGENT_COMMITTER_EMAIL } from '../config';
+import { AGENT_COMMITTER_EMAIL } from '../domain/shared/constants';
 import { listMemoryFiles, pushPatch } from './git';
 import type { GitHost, GitRemoteCredential } from './gitHost';
 import {

@@ -1,4 +1,5 @@
-import type { JsonObject, WorkflowContract, WorkflowContractOperation } from './delegationTypes';
+// TODO(refactor): migrate in subsequent layer commit
+import type { JsonObject, WorkflowContract, WorkflowContractOperation } from '../../delegationTypes';
 
 export type SchemaValidationResult =
   | { valid: true }

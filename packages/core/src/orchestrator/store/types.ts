@@ -1,4 +1,4 @@
-import type { PatchRef } from '../../config';
+import type { PatchRef } from '../../domain/shared/constants';
 import type {
   WorkspaceLease,
   WorkspaceRecord,

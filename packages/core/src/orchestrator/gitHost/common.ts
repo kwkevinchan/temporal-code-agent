@@ -1,4 +1,4 @@
-import { isRepoPath } from '../../config';
+import { isRepoPath } from '../../domain/shared/repoPath';
 import { redactSecrets } from './redact';
 import type { BranchUrls, GitRemoteCredential, OpenChangeInput, OpenChangeResult } from './types';
 

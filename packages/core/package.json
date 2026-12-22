@@ -12,12 +12,12 @@
       "default": "./dist/main.js"
     },
     "./config": {
-      "types": "./dist/config.d.ts",
-      "default": "./dist/config.js"
+      "types": "./dist/adapters/env-config/configEntry.d.ts",
+      "default": "./dist/adapters/env-config/configEntry.js"
     },
     "./truncate": {
-      "types": "./dist/truncate.d.ts",
-      "default": "./dist/truncate.js"
+      "types": "./dist/domain/shared/truncate.d.ts",
+      "default": "./dist/domain/shared/truncate.js"
     },
     "./provider": {
       "types": "./dist/sandbox/provider.d.ts",
@@ -36,8 +36,8 @@
       "default": "./dist/workflows.js"
     },
     "./grant": {
-      "types": "./dist/orchestrator/grant.d.ts",
-      "default": "./dist/orchestrator/grant.js"
+      "types": "./dist/adapters/grant/grantEnv.d.ts",
+      "default": "./dist/adapters/grant/grantEnv.js"
     },
     "./activities": {
       "types": "./dist/orchestrator/activities.d.ts",
@@ -72,8 +72,8 @@
       "default": "./dist/userQuota.js"
     },
     "./contractValidator": {
-      "types": "./dist/contractValidator.d.ts",
-      "default": "./dist/contractValidator.js"
+      "types": "./dist/domain/contracts/contractValidator.d.ts",
+      "default": "./dist/domain/contracts/contractValidator.js"
     },
     "./delegationActivities": {
       "types": "./dist/orchestrator/delegationActivities.d.ts",
@@ -86,13 +86,13 @@
   },
   "typesVersions": {
     "*": {
-      "config": ["dist/config.d.ts"],
-      "truncate": ["dist/truncate.d.ts"],
+      "config": ["dist/adapters/env-config/configEntry.d.ts"],
+      "truncate": ["dist/domain/shared/truncate.d.ts"],
       "provider": ["dist/sandbox/provider.d.ts"],
       "agentRunner": ["dist/sandbox/agentRunner.d.ts"],
       "codeAgent": ["dist/codeAgent.d.ts"],
       "workflows": ["dist/workflows.d.ts"],
-      "grant": ["dist/orchestrator/grant.d.ts"],
+      "grant": ["dist/adapters/grant/grantEnv.d.ts"],
       "activities": ["dist/orchestrator/activities.d.ts"],
       "tokenExchange": ["dist/orchestrator/mcp/tokenExchange.d.ts"],
       "ticket": ["dist/orchestrator/mcp/ticket.d.ts"],
@@ -101,7 +101,7 @@
       "delegation": ["dist/delegation.d.ts"],
       "delegationTypes": ["dist/delegationTypes.d.ts"],
       "userQuota": ["dist/userQuota.d.ts"],
-      "contractValidator": ["dist/contractValidator.d.ts"],
+      "contractValidator": ["dist/domain/contracts/contractValidator.d.ts"],
       "delegationActivities": ["dist/orchestrator/delegationActivities.d.ts"],
       "main": ["dist/main.d.ts"]
     }

@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { Pool, type PoolClient } from 'pg';
-import type { PatchRef } from '../../config';
+import type { PatchRef } from '../../domain/shared/constants';
 import {
   DEFAULT_WORKSPACE_TOMBSTONE_DAYS,
   WorkspaceError,

@@ -1,4 +1,5 @@
-import { DEFAULT_MAX_PATCH_BYTES, parseSnapshotMaxBytes, type PatchRef } from '../config';
+import { DEFAULT_MAX_PATCH_BYTES, type PatchRef } from '../domain/shared/constants';
+import { parseSnapshotMaxBytes } from '../adapters/env-config/configEntry';
 import {
   DEFAULT_WORKSPACE_IDLE_TTL_DAYS,
   DEFAULT_WORKSPACE_LEASE_HEARTBEAT_MS,

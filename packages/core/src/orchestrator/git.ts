@@ -6,12 +6,11 @@ import { promisify } from 'node:util';
 import {
   AGENT_COMMITTER_EMAIL,
   AGENT_COMMITTER_NAME,
-  BRANCH_RE,
-  isAgentBranch,
   MEMORY_COMMIT_TITLE,
   MEMORY_FILE_NAME_RE,
   REPO_MEMORY_DIR,
-} from '../config';
+} from '../domain/shared/constants';
+import { BRANCH_RE, isAgentBranch } from '../domain/shared/repoPath';
 import {
   createGitHostFromEnv,
   findBlockedPaths,
@@ -22,7 +21,7 @@ import {
   type GitRemoteCredential,
 } from './gitHost';
 import { isReadable, isWritable } from './repoAccess';
-import { truncateHeadTail } from '../truncate';
+import { truncateHeadTail } from '../domain/shared/truncate';
 
 const run = promisify(execFile);
 const DEFAULT_DIR = process.env.ORCHESTRATOR_DIR ?? '/tmp/orchestrator';

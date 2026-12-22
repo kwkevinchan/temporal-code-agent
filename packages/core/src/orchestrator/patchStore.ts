@@ -1,7 +1,8 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { parseMaxPatchBytes, type PatchRef } from '../config';
+import type { PatchRef } from '../domain/shared/constants';
+import { parseMaxPatchBytes } from '../adapters/env-config/configEntry';
 
 const PATCH_ID = /^patch-[a-f0-9]{32}$/;
 const SHA256_HEX = /^[a-f0-9]{64}$/;

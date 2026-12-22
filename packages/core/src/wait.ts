@@ -4,9 +4,8 @@ import {
   defineUpdate,
   type SearchAttributes,
 } from '@temporalio/workflow';
-import { DEFAULT_WAIT_TICK_MS } from './config';
-import type { VerifyResult } from './config';
-import { truncateHeadTail } from './truncate';
+import { DEFAULT_WAIT_TICK_MS, type VerifyResult } from './domain/shared/constants';
+import { truncateHeadTail } from './domain/shared/truncate';
 
 /**
  * Why a run is waiting for a person.

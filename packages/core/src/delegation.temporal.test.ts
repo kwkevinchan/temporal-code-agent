@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { TestWorkflowEnvironment } from '@temporalio/testing';
 import { bundleWorkflowCode, Worker, type WorkflowBundleWithSourceMap } from '@temporalio/worker';
-import { ORCHESTRATOR_QUEUE, type AgentResult, type PrepareInput, type RunAgentInput, type SnapshotWorkspaceInput, type SnapshotWorkspaceResult, type VerifyInput, type VerifyResult } from './config';
+import { ORCHESTRATOR_QUEUE, type AgentResult, type PrepareInput, type RunAgentInput, type SnapshotWorkspaceInput, type SnapshotWorkspaceResult, type VerifyInput, type VerifyResult } from './domain/shared/constants';
 import {
   addStep,
   appendMessage,
@@ -23,7 +23,7 @@ import {
   createTemporalQuotaClient,
   parseDelegationConfig,
 } from './orchestrator/delegationActivities';
-import { withReplayProtection, type GrantVerifier } from './orchestrator/grant';
+import { withReplayProtection, type GrantVerifier } from './adapters/grant/grantEnv';
 import { McpGateway } from './orchestrator/mcp/gateway';
 import { encryptTicket } from './orchestrator/mcp/ticket';
 import { TokenExchangeService, type TokenExchangeAdapter } from './orchestrator/mcp/tokenExchange';

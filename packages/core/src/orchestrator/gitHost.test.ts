@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { ApplicationFailure } from '@temporalio/activity';
-import { AGENT_COMMITTER_EMAIL, AGENT_COMMITTER_NAME } from '../config';
+import { AGENT_COMMITTER_EMAIL, AGENT_COMMITTER_NAME } from '../domain/shared/constants';
 import { countAgentRevisions, pushPatch } from './git';
 import {
   createGitHostFromEnv,

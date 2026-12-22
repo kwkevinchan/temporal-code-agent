@@ -15,8 +15,8 @@ const {
   createOrchestratorStoresFromEnv,
 } = require('../dist/orchestrator/store/index.js');
 const { PatchStore } = require('../dist/orchestrator/patchStore.js');
-const { readInput } = require('../dist/input.js');
-const { referenceRepoDirName: coreReferenceRepoDirName } = require('../dist/referenceRepoDir.js');
+const { readInput } = require('../dist/domain/contracts/input.js');
+const { referenceRepoDirName: coreReferenceRepoDirName } = require('../dist/domain/shared/repoPath.js');
 const {
   unpackWorkspaceSnapshot,
   packWorkspaceSnapshot,

@@ -1,13 +1,13 @@
 import {
-  BRANCH_RE,
-  isAgentBranch,
   MAX_APPROVERS,
   MAX_HUMAN_ANSWER_TIMEOUT_HOURS,
   MAX_SPEC_CHARS,
   type AgentRole,
-} from './config';
-import { truncateHeadTail } from './truncate';
-import { isWorkspaceId, isWorkspaceLeaseId, type WorkspaceRunInput } from './workspaceTypes';
+} from '../shared/constants';
+import { BRANCH_RE, isAgentBranch } from '../shared/repoPath';
+import { truncateHeadTail } from '../shared/truncate';
+// TODO(refactor): import WorkspaceRunInput from ../workspace/types in Commit 2
+import { isWorkspaceId, isWorkspaceLeaseId, type WorkspaceRunInput } from '../../workspaceTypes';
 
 /**
  * Neutral delegation metadata supplied by an upstream caller (such as a
@@ -68,11 +68,22 @@ function optional<T>(value: unknown, parse: (value: unknown) => T): T | undefine
   return parse(value);
 }
 
-function parseDelegation(value: unknown): DelegationEnvelope {
+function asPlainObject(value: unknown, message: string): Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    throw new Error('delegation must be an object');
+    throw new Error(message);
   }
-  const rec = value as Record<string, unknown>;
+  return value as Record<string, unknown>;
+}
+
+function requireBoundedInt(value: unknown, name: string, max: number): number {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > max) {
+    throw new Error(`${name} must be an integer between 1 and ${max}`);
+  }
+  return value;
+}
+
+function parseDelegation(value: unknown): DelegationEnvelope {
+  const rec = asPlainObject(value, 'delegation must be an object');
   const out: DelegationEnvelope = {};
   for (const key of ['requestedBy', 'approvedBy', 'grant', 'ticket'] as const) {
     if (rec[key] === undefined) continue;
@@ -86,10 +97,7 @@ function parseDelegation(value: unknown): DelegationEnvelope {
 }
 
 function parseWorkspaceInput(value: unknown): WorkspaceRunInput {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    throw new Error('workspace must be an object');
-  }
-  const rec = value as Record<string, unknown>;
+  const rec = asPlainObject(value, 'workspace must be an object');
   const out: WorkspaceRunInput = {};
   if (rec.workspaceId !== undefined) {
     if (typeof rec.workspaceId !== 'string' || !isWorkspaceId(rec.workspaceId.trim())) {
@@ -119,18 +127,23 @@ function parseWorkspaceInput(value: unknown): WorkspaceRunInput {
     out.sessionId = rec.sessionId.trim();
   }
   if (rec.existingHandle !== undefined) {
-    if (typeof rec.existingHandle !== 'object' || rec.existingHandle === null || Array.isArray(rec.existingHandle)) {
-      throw new Error('workspace.existingHandle must be an object');
-    }
-    const h = rec.existingHandle as Record<string, unknown>;
-    if (typeof h.id !== 'string' || !h.id.trim() || typeof h.path !== 'string' || !h.path.trim() || typeof h.sha !== 'string') {
+    const h = asPlainObject(rec.existingHandle, 'workspace.existingHandle must be an object');
+    if (
+      typeof h.id !== 'string' ||
+      !h.id.trim() ||
+      typeof h.path !== 'string' ||
+      !h.path.trim() ||
+      typeof h.sha !== 'string'
+    ) {
       throw new Error('workspace.existingHandle must include non-empty id, path, and string sha');
     }
     out.existingHandle = {
       id: h.id.trim(),
       path: h.path.trim(),
       sha: h.sha,
-      ...(typeof h.sandboxQueue === 'string' && h.sandboxQueue.trim() ? { sandboxQueue: h.sandboxQueue.trim() } : {}),
+      ...(typeof h.sandboxQueue === 'string' && h.sandboxQueue.trim()
+        ? { sandboxQueue: h.sandboxQueue.trim() }
+        : {}),
     };
   }
   if (out.leaseId) {
@@ -147,11 +160,7 @@ function parseWorkspaceInput(value: unknown): WorkspaceRunInput {
  * Validates and normalizes the structured workflow input object (`args[0]`).
  */
 export function readInput(args: unknown[]): CodeAgentInput {
-  const first = args[0];
-  if (typeof first !== 'object' || first === null || Array.isArray(first)) {
-    throw new Error('The workflow input must be a JSON object.');
-  }
-  const body = first as Record<string, unknown>;
+  const body = asPlainObject(args[0], 'The workflow input must be a JSON object.');
   const workspace = optional(body.workspace, parseWorkspaceInput);
   const scratchOnly = workspace?.scratch === true && !body.repo && !body.baseBranch;
   const fieldsToCheck = scratchOnly ? REQUIRED_FIELDS : [...REQUIRED_FIELDS, ...REPO_FIELDS];
@@ -176,17 +185,9 @@ export function readInput(args: unknown[]): CodeAgentInput {
     if (typeof value !== 'string' || !value.trim()) throw new Error('verifyCwd must be a non-empty string');
     return value.trim();
   });
-  const maxVerifyAttempts = optional(body.maxVerifyAttempts, value => {
-    if (
-      typeof value !== 'number' ||
-      !Number.isInteger(value) ||
-      value < 1 ||
-      value > MAX_ALLOWED_VERIFY_ATTEMPTS
-    ) {
-      throw new Error(`maxVerifyAttempts must be an integer between 1 and ${MAX_ALLOWED_VERIFY_ATTEMPTS}`);
-    }
-    return value;
-  });
+  const maxVerifyAttempts = optional(body.maxVerifyAttempts, value =>
+    requireBoundedInt(value, 'maxVerifyAttempts', MAX_ALLOWED_VERIFY_ATTEMPTS),
+  );
   const targetBranch = optional(body.targetBranch, value => {
     if (typeof value !== 'string' || !isAgentBranch(value) || !BRANCH_RE.test(value)) {
       throw new Error('targetBranch must be a code-agent/* branch');
@@ -197,17 +198,14 @@ export function readInput(args: unknown[]): CodeAgentInput {
   if (targetBranch && isAgentBranch(String(body.baseBranch ?? ''))) {
     throw new Error('baseBranch must not be a code-agent/* branch when targetBranch is set');
   }
-  const maxRevisions = optional(body.maxRevisions, value => {
-    if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > MAX_ALLOWED_REVISIONS) {
-      throw new Error(`maxRevisions must be an integer between 1 and ${MAX_ALLOWED_REVISIONS}`);
-    }
-    return value;
-  });
+  const maxRevisions = optional(body.maxRevisions, value =>
+    requireBoundedInt(value, 'maxRevisions', MAX_ALLOWED_REVISIONS),
+  );
   const approvers = optional(body.approvers, value => {
     if (!Array.isArray(value) || value.length === 0 || value.length > MAX_APPROVERS) {
       throw new Error(`approvers must be a non-empty array of at most ${MAX_APPROVERS} group: or user: refs`);
     }
-    const refs = value.map((entry, index) => {
+    return value.map((entry, index) => {
       if (typeof entry !== 'string') {
         throw new Error(`approvers[${index}] must be a string starting with group: or user:`);
       }
@@ -217,7 +215,6 @@ export function readInput(args: unknown[]): CodeAgentInput {
       }
       return trimmed;
     });
-    return refs;
   });
   const humanAnswerTimeoutHours = optional(body.humanAnswerTimeoutHours, value => {
     if (

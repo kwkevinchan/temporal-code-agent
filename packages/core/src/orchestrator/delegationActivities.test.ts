@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { resolveContractOperation, validateJsonSchema } from '../contractValidator';
+import { resolveContractOperation, validateJsonSchema } from '../domain/contracts/contractValidator';
 import type { DelegationFinalResult, WorkflowContract } from '../delegationTypes';
 import {
   createDelegationActivities,

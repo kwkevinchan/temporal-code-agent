@@ -1,15 +1,13 @@
 import {
-  isAgentBranch,
-  isMemoryBranch,
   MEMORY_COMMIT_TITLE,
   MEMORY_FILE_NAME_RE,
   MEMORY_STALE_DAYS,
-  parseLlmConfig,
   REPO_MEMORY_DIR,
-  repoMemoryEnabled,
   type LlmConfig,
-} from '../config';
-import { truncateHeadTail } from '../truncate';
+} from '../domain/shared/constants';
+import { isAgentBranch, isMemoryBranch } from '../domain/shared/repoPath';
+import { parseLlmConfig, repoMemoryEnabled } from '../adapters/env-config/configEntry';
+import { truncateHeadTail } from '../domain/shared/truncate';
 import { globToRegExp } from './gitHost/blockedPaths';
 import { looksLikeSecret } from './mcp/redact';
 import {

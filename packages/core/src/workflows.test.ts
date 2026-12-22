@@ -2,8 +2,8 @@ import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import { ActivityFailure, ApplicationFailure, TimeoutFailure, type SearchAttributes } from '@temporalio/workflow';
 import { MAX_SANDBOX_RETRIES, runCodeAgentWorkflow, type CodeAgentWorkflowDeps } from './codeAgent';
-import type { PatchRef } from './config';
-import { readInput } from './input';
+import type { PatchRef } from './domain/shared/constants';
+import { readInput } from './domain/contracts/input';
 import type {
   AcceptTicketArgs,
   AcceptTicketResult,
@@ -12,7 +12,7 @@ import type {
   PendingWriteApprovals,
   ReauthStatus,
 } from './orchestrator/activities';
-import type { VerifiedGrant, VerifyGrantInput } from './orchestrator/grant';
+import type { VerifiedGrant, VerifyGrantInput } from './usecases/ports/grantVerifier';
 import { FakeSandboxProvider } from './sandbox/fakeProvider';
 import type { PendingQuestion, PendingReauth, WaitRuntime } from './wait';
 

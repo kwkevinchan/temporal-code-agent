@@ -1,4 +1,4 @@
-import type { LlmConfig, LlmOAuthConfig } from '../config';
+import type { LlmConfig, LlmOAuthConfig } from '../domain/shared/constants';
 import { readJwtExp } from './mcp/ticket';
 
 /** Timeout of one OAuth 2.0 client_credentials token request. */

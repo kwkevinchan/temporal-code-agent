@@ -17,8 +17,8 @@ import {
   ORCHESTRATOR_QUEUE,
   type RunKey,
   type WorkspaceActivityLease,
-} from './config';
-import { resolveContractOperation, validateJsonSchema } from './contractValidator';
+} from './domain/shared/constants';
+import { resolveContractOperation, validateJsonSchema } from './domain/contracts/contractValidator';
 import {
   addStep,
   appendMessage,
@@ -51,7 +51,7 @@ import {
   type StopDelegationInput,
 } from './delegationTypes';
 import type { SandboxHandle, SandboxProvider } from './sandbox/provider';
-import { truncateHeadTail } from './truncate';
+import { truncateHeadTail } from './domain/shared/truncate';
 import { isWorkspaceLostError } from './workspaceTypes';
 
 const WAIT_WORKSPACE_LEASE_TTL_MS = 25 * 60_000;

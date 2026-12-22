@@ -1,4 +1,4 @@
-import type { AgentResult } from './config';
+import type { AgentResult } from './constants';
 import { truncateHeadTail } from './truncate';
 
 export type CodeAgentResult = AgentResult & {

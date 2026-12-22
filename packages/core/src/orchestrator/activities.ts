@@ -1,12 +1,10 @@
+// TODO(refactor): migrate remaining activities in Commits 3-8
 import { ApplicationFailure } from '@temporalio/activity';
-import { parseUpsertSearchAttributes, type PatchRef, type RunKey } from '../config';
+import type { PatchRef, RunKey } from '../domain/shared/constants';
+import { createDefaultGrantVerifier } from '../adapters/grant/grantEnv';
+import { createVerifyGrantActivity } from '../adapters/temporal-activities/grantAndKey';
+import type { GrantVerifier } from '../usecases/ports/grantVerifier';
 import { discoverLiveSandboxes, type SandboxDiscoveryOptions } from './discovery';
-import {
-  createDefaultGrantVerifier,
-  type GrantVerifier,
-  type VerifiedGrant,
-  type VerifyGrantInput,
-} from './grant';
 import { resolveRunUpstreams, servableUpstreams, type McpGatewayConfig } from './mcp/config';
 import { resolveTrigger } from './mcp/runContext';
 import { decryptTicket, TicketError, type TicketHeader, type TicketPayload, type TicketTrigger } from './mcp/ticket';
@@ -201,20 +199,11 @@ export function orchestratorActivities(
   };
   return {
     ...delegation,
-    async verifyGrant(args: VerifyGrantInput): Promise<VerifiedGrant & { upsertSearchAttributes?: boolean }> {
-      const result =
-        typeof args.grant === 'string' && args.grant.startsWith(INTERNAL_CHILD_GRANT_PREFIX)
-          ? await _verifyInternalChildGrant(args)
-          : await grantVerifier.verify(args);
-      // Optional field on the activity result; the GrantVerifier contract is unchanged.
-      // Omit when on (the default) so existing histories keep matching. Workflow code
-      // cannot catch a failed upsert of an unregistered attribute, so operators turn
-      // this off with UPSERT_SEARCH_ATTRIBUTES=false.
-      if (!parseUpsertSearchAttributes(process.env.UPSERT_SEARCH_ATTRIBUTES)) {
-        return { ...result, upsertSearchAttributes: false };
-      }
-      return result;
-    },
+    verifyGrant: createVerifyGrantActivity({
+      grantVerifier,
+      internalChildGrantPrefix: INTERNAL_CHILD_GRANT_PREFIX,
+      verifyInternalChildGrant: _verifyInternalChildGrant,
+    }),
     async issueRunKey(args: IssueRunKeyArgs): Promise<RunKey> {
       if (!proxy) throw ApplicationFailure.nonRetryable('No LLM key is configured on the orchestrator', 'NoLlmKey');
       let maxTokens = args.maxTokens;

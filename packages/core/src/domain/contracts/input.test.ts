@@ -2,7 +2,7 @@ import { strict as assert } from 'node:assert';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { test } from 'node:test';
-import { MAX_SPEC_CHARS } from './config';
+import { MAX_SPEC_CHARS } from '../shared/constants';
 import { readInput } from './input';
 
 const body = { role: 'coder', workspaceKey: 'w', repo: 'o/r', baseBranch: 'main', spec: 's' };
@@ -125,7 +125,7 @@ test('humanAnswerTimeoutHours must be > 0 and < 24', () => {
 });
 
 test('contracts/code-agent.contract.json defines versioned execute input/output schemas', () => {
-  const contractPath = resolve(__dirname, '../../../contracts/code-agent.contract.json');
+  const contractPath = resolve(__dirname, '../../../../../contracts/code-agent.contract.json');
   const contract = JSON.parse(readFileSync(contractPath, 'utf8')) as {
     version: string;
     operations: Array<{ name: string; inputSchema: { required: string[] }; outputSchema: { required: string[] } }>;

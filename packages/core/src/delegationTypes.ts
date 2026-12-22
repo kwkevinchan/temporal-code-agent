@@ -1,5 +1,5 @@
 import { defineQuery, defineSignal, defineUpdate } from '@temporalio/workflow';
-import type { AgentRole } from './config';
+import type { AgentRole } from './domain/shared/constants';
 
 export const DEFAULT_CIRCUIT_BREAKER_THRESHOLD = 3;
 export const DEFAULT_MAX_STEPS = 10;

@@ -9,8 +9,8 @@ import {
   upsertSearchAttributes,
   workflowInfo,
 } from '@temporalio/workflow';
-import { ORCHESTRATOR_QUEUE } from './config';
-import type { CodeAgentResult } from './coderResult';
+import { ORCHESTRATOR_QUEUE } from './domain/shared/constants';
+import type { CodeAgentResult } from './domain/shared/coderResult';
 import { runCodeAgentWorkflow } from './codeAgent';
 import { runDelegationWorkflow, type InvokeTargetFn } from './delegation';
 import type { DelegationFinalResult, DelegationWorkflowInput, UserQuotaState, UserQuotaWorkflowInput } from './delegationTypes';

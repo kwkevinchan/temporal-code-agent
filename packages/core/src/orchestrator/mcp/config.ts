@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { DEFAULT_GRANT_ACTION } from '../grant';
+import { DEFAULT_GRANT_ACTION } from '../../usecases/ports/grantVerifier';
 import { authNeedsUser, tokenExchangeEnabled, type McpAuthConfig } from './auth';
 import {
   DEFAULT_MCP_LIMITS,

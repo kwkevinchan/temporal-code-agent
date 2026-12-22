@@ -1,6 +1,7 @@
 import { Client, Connection } from '@temporalio/client';
 import { NativeConnection, Worker } from '@temporalio/worker';
-import { ORCHESTRATOR_QUEUE, parseLlmConfig } from './config';
+import { ORCHESTRATOR_QUEUE } from './domain/shared/constants';
+import { parseLlmConfig } from './adapters/env-config/configEntry';
 import { orchestratorActivities, type McpRuntime } from './orchestrator/activities';
 import {
   createDelegationAddStepHandler,
@@ -11,7 +12,7 @@ import { bundle } from './orchestrator/git';
 import {
   createGrantVerifierFromEnv,
   type GrantVerifierFromEnvOptions,
-} from './orchestrator/grant';
+} from './adapters/grant/grantEnv';
 import { deriveMcpPublicUrl, emptyMcpGatewayConfig, loadMcpGatewayConfig } from './orchestrator/mcp/config';
 import { McpGateway } from './orchestrator/mcp/gateway';
 import { runContextFromStore } from './orchestrator/mcp/runContext';

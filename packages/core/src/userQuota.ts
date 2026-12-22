@@ -7,7 +7,7 @@ import {
   proxyActivities,
   setHandler,
 } from '@temporalio/workflow';
-import { ORCHESTRATOR_QUEUE } from './config';
+import { ORCHESTRATOR_QUEUE } from './domain/shared/constants';
 import {
   cancelQuotaRequest,
   DEFAULT_MAX_CONCURRENT_PER_USER,

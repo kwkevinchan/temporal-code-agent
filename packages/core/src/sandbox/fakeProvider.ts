@@ -1,4 +1,4 @@
-import type { AgentResult, SnapshotWorkspaceResult, VerifyResult } from '../config';
+import type { AgentResult, SnapshotWorkspaceResult, VerifyResult } from '../domain/shared/constants';
 import type {
   SandboxCreateInput,
   SandboxExecInput,

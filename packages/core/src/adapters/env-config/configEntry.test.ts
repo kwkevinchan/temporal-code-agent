@@ -10,7 +10,7 @@ import {
   REPO_RE,
   repoMemoryEnabled,
   sandboxQueue,
-} from './config';
+} from './configEntry';
 
 test('rendezvous hashing distributes workspaces evenly across sandboxes', () => {
   const sandboxes = ['agent-sandbox-0', 'agent-sandbox-1', 'agent-sandbox-2', 'agent-sandbox-3'];
