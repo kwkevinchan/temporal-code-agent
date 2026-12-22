@@ -11,19 +11,10 @@ import type {
   PrepareChildDelegationResult,
 } from '../../orchestrator/delegationActivities';
 // TODO(refactor): migrate in subsequent layer commit
-import type { PushResult } from '../../orchestrator/git';
-// TODO(refactor): migrate in subsequent layer commit
 import type { McpGatewayConfig } from '../../orchestrator/mcp/config';
 // TODO(refactor): migrate in subsequent layer commit
 import type { TicketTrigger } from '../../orchestrator/mcp/ticket';
-// TODO(refactor): migrate in subsequent layer commit
-import type {
-  RepoAccessView,
-  WriteApprovalDecision,
-  WriteApprovalView,
-} from '../../orchestrator/mcp/writeApproval';
-// TODO(refactor): migrate in subsequent layer commit
-import type { ProposeRepoMemoryArgs, ProposeRepoMemoryResult } from '../../orchestrator/repoMemory';
+import type { RepoAccessView, WriteApprovalDecision, WriteApprovalView } from '../../domain/security/approvalRecords';
 import type { BundleDownloadStore, RepoGrantStore } from '../../domain/ledger/ports';
 import type {
   ClaimWorkspaceArgs,
@@ -35,6 +26,36 @@ import type {
   VerifyWorkspaceLeaseArgs,
 } from '../workspace/workspaceService';
 import type { WorkspaceLease, WorkspaceRecord } from '../../domain/workspace/types';
+
+export type PushResult = {
+  branchUrl: string;
+  compareUrl: string;
+  sha: string;
+  files: string[];
+  changeUrl?: string;
+  changeNumber?: number;
+};
+
+export type ProposeRepoMemoryArgs = {
+  repo: string;
+  baseBranch: string;
+  branch: string;
+  spec: string;
+  summary: string;
+  files: string[];
+  memoryCandidates?: string;
+  changeUrl?: string;
+  branchUrl?: string;
+};
+
+export type ProposeRepoMemoryResult = {
+  status: 'disabled' | 'skipped' | 'committed' | 'error';
+  reason?: string;
+  sha?: string;
+  files?: string[];
+  changeUrl?: string;
+  branchUrl?: string;
+};
 
 export type IssueRunKeyArgs = {
   runId: string;

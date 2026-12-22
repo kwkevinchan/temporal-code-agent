@@ -5,7 +5,7 @@ import {
   DelegationStepRequestError,
   type DelegationAddStepHandler,
 } from './delegationActivities';
-import { createStaticLlmAuthProvider, type LlmAuthProvider } from './llmAuth';
+import { createStaticLlmAuthProvider, sendWithLlmAuth, type LlmAuthProvider } from '../adapters/llm-client/llmAuth';
 import type { McpGateway } from './mcp/gateway';
 import { MemoryRunKeyStore } from '../adapters/store-memory/memoryStores';
 import type { RunKeyStore } from '../domain/ledger/ports';
@@ -374,14 +374,7 @@ export class LlmProxy {
     if (body.stream) body.stream_options = { ...body.stream_options, include_usage: true };
     const bodyJson = JSON.stringify(body);
 
-    const token = await this.auth.getToken();
-    let upstream = await this.postChatCompletions(bodyJson, token);
-    if (upstream.status === 401 && this.auth.supportsRefresh) {
-      await upstream.body?.cancel().catch(() => undefined);
-      this.auth.invalidate(token);
-      const refreshedToken = await this.auth.getToken();
-      upstream = await this.postChatCompletions(bodyJson, refreshedToken);
-    }
+    const upstream = await sendWithLlmAuth(this.auth, token => this.postChatCompletions(bodyJson, token));
 
     res.writeHead(upstream.status, { 'content-type': upstream.headers.get('content-type') ?? 'application/json' });
     let tail = '';

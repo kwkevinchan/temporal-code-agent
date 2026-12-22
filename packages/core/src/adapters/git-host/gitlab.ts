@@ -1,7 +1,14 @@
 import { readFile } from 'node:fs/promises';
-import { GITLAB_BLOCKED_PATHS } from './blockedPaths';
-import { branchUrlsFor, findOpenChange, isRepoPath, openChangeIdempotent, tokenRemoteCredential } from './common';
-import type { BranchUrls, GitHost, GitRemoteCredential, OpenChangeInput, OpenChangeResult } from './types';
+import { GITLAB_BLOCKED_PATHS } from '../../domain/security/blockedPaths';
+import { isRepoPath } from '../../domain/shared/repoPath';
+import {
+  branchUrlsFor,
+  findOpenChange,
+  openChangeIdempotent,
+  tokenRemoteCredential,
+  type ChangeApi,
+} from './common';
+import type { BranchUrls, GitHost, GitRemoteCredential, OpenChangeInput, OpenChangeResult } from '../../usecases/ports/gitHost';
 
 export type GitLabHostOptions = {
   baseUrl?: string;
@@ -56,11 +63,15 @@ export class GitLabHost implements GitHost {
     return tokenRemoteCredential(this.baseUrl, repo, 'oauth2', await this.loadToken());
   }
 
+  private async changeApi(): Promise<ChangeApi> {
+    return { kind: 'gitlab', fetchImpl: this.fetchImpl, apiBase: this.baseUrl, token: await this.loadToken() };
+  }
+
   async openChange(input: OpenChangeInput): Promise<OpenChangeResult> {
-    return openChangeIdempotent('gitlab', this.fetchImpl, this.baseUrl, await this.loadToken(), input);
+    return openChangeIdempotent(await this.changeApi(), input);
   }
 
   async findChange(repo: string, headBranch: string): Promise<OpenChangeResult> {
-    return findOpenChange('gitlab', this.fetchImpl, this.baseUrl, await this.loadToken(), repo, headBranch);
+    return findOpenChange(await this.changeApi(), repo, headBranch);
   }
 }

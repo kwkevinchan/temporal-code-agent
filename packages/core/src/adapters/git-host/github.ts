@@ -1,16 +1,17 @@
 import { createSign } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { GITHUB_BLOCKED_PATHS } from './blockedPaths';
+import { GITHUB_BLOCKED_PATHS } from '../../domain/security/blockedPaths';
+import { isRepoPath } from '../../domain/shared/repoPath';
 import {
   apiJson,
   branchUrlsFor,
   findOpenChange,
   githubApiHeaders,
-  isRepoPath,
   openChangeIdempotent,
   tokenRemoteCredential,
+  type ChangeApi,
 } from './common';
-import type { BranchUrls, GitHost, GitRemoteCredential, OpenChangeInput, OpenChangeResult } from './types';
+import type { BranchUrls, GitHost, GitRemoteCredential, OpenChangeInput, OpenChangeResult } from '../../usecases/ports/gitHost';
 
 const REFRESH_MARGIN_MS = 5 * 60 * 1000;
 
@@ -150,13 +151,16 @@ export class GitHubHost implements GitHost {
     return tokenRemoteCredential(this.webUrl, repo, 'x-access-token', token);
   }
 
+  private async changeApi(repo: string): Promise<ChangeApi> {
+    const token = await this.getInstallationToken(repo);
+    return { kind: 'github', fetchImpl: this.fetchImpl, apiBase: this.apiUrl, token };
+  }
+
   async openChange(input: OpenChangeInput): Promise<OpenChangeResult> {
-    const token = await this.getInstallationToken(input.repo);
-    return openChangeIdempotent('github', this.fetchImpl, this.apiUrl, token, input);
+    return openChangeIdempotent(await this.changeApi(input.repo), input);
   }
 
   async findChange(repo: string, headBranch: string): Promise<OpenChangeResult> {
-    const token = await this.getInstallationToken(repo);
-    return findOpenChange('github', this.fetchImpl, this.apiUrl, token, repo, headBranch);
+    return findOpenChange(await this.changeApi(repo), repo, headBranch);
   }
 }

@@ -5,32 +5,29 @@ import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { orchestratorActivities } from './activities';
-import { bundle, pushPatch } from './git';
-import type { GitHost } from './gitHost';
-import { emptyMcpGatewayConfig } from './mcp/config';
-import { McpGateway } from './mcp/gateway';
-import { runContextFromStore } from './mcp/runContext';
-import { readRepoAccessRecords, readWriteApprovals, findOrRecordWriteApproval } from './mcp/writeApproval';
-import { LlmProxy } from './proxy';
+import { orchestratorActivities } from '../../orchestrator/activities';
+import { bundle, pushPatch } from '../git-cli/gitCli';
+import type { GitHost } from '../../usecases/ports/gitHost';
+import { emptyMcpGatewayConfig } from '../../orchestrator/mcp/config';
+import { McpGateway } from '../../orchestrator/mcp/gateway';
+import { runContextFromStore } from '../../orchestrator/mcp/runContext';
+import { readRepoAccessRecords, readWriteApprovals } from '../../domain/security/approvalRecords';
+import { findOrRecordWriteApproval } from '../../orchestrator/mcp/writeApproval';
+import { LlmProxy } from '../../orchestrator/proxy';
 import {
   addedRepoMessage,
   alreadyAddedMessage,
   unsupportedRunMessage,
   bundleDenial,
-  isReadable,
-  isWritable,
-  matchesRepoAllowlist,
-  matchesRepoPattern,
   needsApprovalMessage,
   pendingRepoCapMessage,
   rejectedRepoMessage,
-  repoAccessEnabled,
   requestRepoAccess,
-  writableRepos,
 } from './repoAccess';
-import { createMemoryOrchestratorStores } from '../adapters/store-memory/memoryStores';
-import type { OrchestratorStores } from '../domain/ledger/ports';
+import { isReadable, isWritable, repoAccessEnabled, writableRepos } from '../env-config/repoAllowlistEnv';
+import { matchesRepoAllowlist, matchesRepoPattern } from '../../domain/security/repoAllowlist';
+import { createMemoryOrchestratorStores } from '../../adapters/store-memory/memoryStores';
+import type { OrchestratorStores } from '../../domain/ledger/ports';
 
 const ENV_KEYS = ['GIT_ALLOWED_REPOS', 'GIT_WRITABLE_REPOS', 'GIT_READABLE_REPOS', 'REPO_ACCESS_ENABLED', 'GIT_HOST'] as const;
 

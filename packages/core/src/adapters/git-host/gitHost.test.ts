@@ -7,19 +7,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { ApplicationFailure } from '@temporalio/activity';
-import { AGENT_COMMITTER_EMAIL, AGENT_COMMITTER_NAME } from '../domain/shared/constants';
-import { countAgentRevisions, pushPatch } from './git';
-import {
-  createGitHostFromEnv,
-  findBlockedPaths,
-  GitHubHost,
-  GitLabHost,
-  redactSecrets,
-  SshGitHost,
-  type GitHost,
-  type GitRemoteCredential,
-} from './gitHost';
-import { LlmProxy } from './proxy';
+import { AGENT_COMMITTER_EMAIL, AGENT_COMMITTER_NAME } from '../../domain/shared/constants';
+import { countAgentRevisions, pushPatch } from '../git-cli/gitCli';
+import { createGitHostFromEnv, GitHubHost, GitLabHost, SshGitHost } from './index';
+import { findBlockedPaths } from '../../domain/security/blockedPaths';
+import { redactSecrets } from '../../domain/security/redact';
+import { type GitHost, type GitRemoteCredential } from '../../usecases/ports/gitHost';
+import { LlmProxy } from '../../orchestrator/proxy';
 
 function initBareAndSeedRepo(root: string): { bareDir: string; seedDir: string } {
   const bareDir = join(root, 'remote.git');

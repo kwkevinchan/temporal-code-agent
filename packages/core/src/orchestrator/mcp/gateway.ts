@@ -5,7 +5,7 @@ import { createAuthProvider, type AuthHeadersResult, type McpRunAuthContext, typ
 import type { McpGatewayConfig, McpUpstreamConfig } from './config';
 import type { RunContextSource } from './runContext';
 import { classifyTool, DEFAULT_MAX_MCP_REQUEST_BYTES, isWriteTool, MCP_PROTOCOL_VERSION, prefixToolName, splitPrefixedToolName } from './limits';
-import { redactForLog, redactText } from './redact';
+import { redactForLog, redactText } from '../../domain/security/redact';
 import {
   AUTOMATIC_RUN_MESSAGE,
   loadCoreTokenExchangeConfig,
@@ -21,8 +21,9 @@ import {
   consumeWriteApproval,
   findOrRecordWriteApproval,
 } from './writeApproval';
-import { renderToolContent, UNTRUSTED_NOTICE } from './wrap';
-import { REPO_ACCESS_TOOL, REQUEST_REPO_ACCESS_TOOL, repoAccessEnabled, requestRepoAccess } from '../repoAccess';
+import { renderToolContent, UNTRUSTED_NOTICE } from '../../domain/security/untrustedWrap';
+import { repoAccessEnabled } from '../../adapters/env-config/repoAllowlistEnv';
+import { REPO_ACCESS_TOOL, REQUEST_REPO_ACCESS_TOOL, requestRepoAccess } from '../../adapters/repo-access/repoAccess';
 import type { DelegationAddStepHandler } from '../delegationActivities';
 
 export const DELEGATION_ADD_STEP_TOOL_NAME = 'delegation_add_step';

@@ -1,6 +1,7 @@
-import { SSH_BLOCKED_PATHS } from './blockedPaths';
-import { branchUrlsFor, isRepoPath } from './common';
-import type { BranchUrls, GitHost, GitRemoteCredential, OpenChangeResult } from './types';
+import { SSH_BLOCKED_PATHS } from '../../domain/security/blockedPaths';
+import { isRepoPath } from '../../domain/shared/repoPath';
+import { branchUrlsFor } from './common';
+import type { BranchUrls, GitHost, GitRemoteCredential, OpenChangeResult } from '../../usecases/ports/gitHost';
 
 export type SshGitHostOptions = {
   sshKeyFile?: string;

@@ -13,13 +13,15 @@ import {
   canonicalJson,
   argumentsHash,
   MAX_PENDING_WRITE_APPROVALS,
-  MAX_SETTLED_WRITE_APPROVALS,
   MAX_WRITE_APPROVAL_ARG_CHARS,
   pendingCapMessage,
+} from './writeApproval';
+import {
+  MAX_SETTLED_WRITE_APPROVALS,
   readWriteApprovals,
   withRepoAccessPreserved,
   type WriteApprovalRecord,
-} from './writeApproval';
+} from '../../domain/security/approvalRecords';
 import { MCP_PROTOCOL_VERSION } from './limits';
 import { parseMcpGatewayConfig } from './config';
 import { McpGateway } from './gateway';

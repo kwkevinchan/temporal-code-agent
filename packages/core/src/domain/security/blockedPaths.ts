@@ -4,7 +4,7 @@ export const GITLAB_BLOCKED_PATHS: readonly string[] = ['.gitlab-ci.yml', '.gitl
 
 export const SSH_BLOCKED_PATHS: readonly string[] = [...GITHUB_BLOCKED_PATHS, ...GITLAB_BLOCKED_PATHS];
 
-function normalizePath(p: string): string {
+export function normalizePath(p: string): string {
   return p.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
 }
 
@@ -56,28 +56,13 @@ export function globToRegExp(pattern: string): RegExp {
   return new RegExp(re);
 }
 
-export function parseExtraBlockedPaths(raw: string | undefined): string[] {
-  return (raw ?? '')
-    .split(',')
-    .map(s => s.trim())
-    .filter(Boolean);
-}
-
 export function findBlockedPaths(
   paths: readonly string[],
   patterns: readonly string[],
 ): string[] {
-  const active = patterns.map(p => p.trim()).filter(Boolean);
-  if (active.length === 0) return [];
-  const regexes = active.map(globToRegExp);
-  const matched = new Set<string>();
-  for (const rawPath of paths) {
-    const norm = normalizePath(rawPath);
-    if (regexes.some(re => re.test(norm))) {
-      matched.add(norm);
-    }
-  }
-  return Array.from(matched);
+  const regexes = patterns.filter(p => p.trim()).map(globToRegExp);
+  const matched = paths.map(normalizePath).filter(path => regexes.some(re => re.test(path)));
+  return [...new Set(matched)];
 }
 
 /**
@@ -87,25 +72,13 @@ export function findBlockedPaths(
 export function parseNameStatusZ(output: string): string[] {
   const tokens = output.split('\0');
   const paths = new Set<string>();
-  let i = 0;
-  while (i < tokens.length) {
-    const status = tokens[i];
-    if (!status) {
-      i += 1;
-      continue;
-    }
-    const code = status[0];
-    if (code === 'R' || code === 'C') {
-      const from = tokens[i + 1];
-      const to = tokens[i + 2];
-      if (from) paths.add(normalizePath(from));
-      if (to) paths.add(normalizePath(to));
-      i += 3;
-    } else {
-      const file = tokens[i + 1];
-      if (file) paths.add(normalizePath(file));
-      i += 2;
+  while (tokens.length > 0) {
+    const status = tokens.shift();
+    if (!status) continue;
+    const isRename = status[0] === 'R' || status[0] === 'C';
+    for (const path of tokens.splice(0, isRename ? 2 : 1)) {
+      if (path) paths.add(normalizePath(path));
     }
   }
-  return Array.from(paths);
+  return [...paths];
 }

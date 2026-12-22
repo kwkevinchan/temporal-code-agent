@@ -14,8 +14,7 @@ import {
 } from '../../usecases/workspace/workspaceService';
 import { parseSnapshotMaxBytes } from './configEntry';
 import { parsePositiveInt } from './parse';
-// TODO(refactor): use repoAllowlistEnv in the next commit
-import { isReadable, repoAccessEnabled } from '../../orchestrator/repoAccess';
+import { isReadable, repoAccessEnabled } from './repoAllowlistEnv';
 
 export * from '../../domain/workspace/types';
 export type * from '../../usecases/workspace/workspaceService';

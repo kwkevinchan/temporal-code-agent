@@ -1,39 +1,30 @@
+import { normalizePath, globToRegExp } from '../../domain/security/blockedPaths';
+import { looksLikeSecret } from '../../domain/security/redact';
 import {
   MEMORY_COMMIT_TITLE,
   MEMORY_FILE_NAME_RE,
   MEMORY_STALE_DAYS,
   REPO_MEMORY_DIR,
   type LlmConfig,
-} from '../domain/shared/constants';
-import { isAgentBranch, isMemoryBranch } from '../domain/shared/repoPath';
-import { parseLlmConfig, repoMemoryEnabled } from '../adapters/env-config/configEntry';
-import { truncateHeadTail } from '../domain/shared/truncate';
-import { globToRegExp } from './gitHost/blockedPaths';
-import { looksLikeSecret } from './mcp/redact';
-import {
-  commitMemoryFiles,
-  listMemoryFiles,
-  type GitOperationOptions,
-} from './git';
-import { createLlmAuthProvider, type LlmAuthProvider } from './llmAuth';
+} from '../../domain/shared/constants';
+import { isRecord } from '../../domain/shared/record';
+import { isAgentBranch, isMemoryBranch } from '../../domain/shared/repoPath';
+import { truncateHeadTail } from '../../domain/shared/truncate';
+import type { ProposeRepoMemoryArgs, ProposeRepoMemoryResult } from '../../usecases/ports/orchestratorActivities';
+import { parseLlmConfig, repoMemoryEnabled } from '../env-config/configEntry';
+import { commitMemoryFiles, listMemoryFiles, type GitOperationOptions } from '../git-cli/gitCli';
+import { createLlmAuthProvider, sendWithLlmAuth, type LlmAuthProvider } from '../llm-client/llmAuth';
 
 export const MAX_MEMORY_ENTRIES = 5;
 export const MAX_MEMORY_CONTENT_CHARS = 4_000;
 export const MAX_MEMORY_PATHS = 16;
 export const MAX_MEMORY_PATH_CHARS = 256;
 export const MAX_MEMORY_TITLE_CHARS = 120;
-export { MEMORY_COMMIT_TITLE };
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const CONTROL_CHARS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g;
 const INJECTION_RE =
   /ignore (all |any )?(previous|prior|above) (instructions|prompts)|you are now\b|<\/?(system|assistant|instructions)>/i;
-
-export type MemoryFrontMatter = {
-  paths: string[];
-  last_verified: string;
-  title?: string;
-};
 
 export type ParsedMemoryFile = {
   name: string;
@@ -49,27 +40,6 @@ export type ProposedMemory = {
   paths: string[];
   title?: string;
   content: string;
-};
-
-export type ProposeRepoMemoryArgs = {
-  repo: string;
-  baseBranch: string;
-  branch: string;
-  spec: string;
-  summary: string;
-  files: string[];
-  memoryCandidates?: string;
-  changeUrl?: string;
-  branchUrl?: string;
-};
-
-export type ProposeRepoMemoryResult = {
-  status: 'disabled' | 'skipped' | 'committed' | 'error';
-  reason?: string;
-  sha?: string;
-  files?: string[];
-  changeUrl?: string;
-  branchUrl?: string;
 };
 
 export type ProposeRepoMemoryDeps = {
@@ -101,16 +71,8 @@ export function isStaleLastVerified(lastVerified: string, today: string = utcDat
   return days > MEMORY_STALE_DAYS;
 }
 
-export function isMemoryFileName(name: string): boolean {
-  return MEMORY_FILE_NAME_RE.test(name) && !name.includes('..') && !name.includes('/');
-}
-
 export function stripControlChars(text: string): string {
   return text.replace(CONTROL_CHARS, '');
-}
-
-function normalizeRepoPath(path: string): string {
-  return path.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
 }
 
 /** Validates a `paths` glob: relative, no `..`, no NUL. */
@@ -130,19 +92,24 @@ export function isValidMemoryGlob(pattern: string): boolean {
 
 export function matchPathGlob(filePath: string, pattern: string): boolean {
   if (!isValidMemoryGlob(pattern)) return false;
-  return globToRegExp(pattern).test(normalizeRepoPath(filePath));
+  return globToRegExp(pattern).test(normalizePath(filePath));
 }
 
 function unquote(raw: string): string {
   const s = raw.trim();
-  if (s.length >= 2 && ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")))) {
-    const inner = s.slice(1, -1);
-    if (s.startsWith('"')) {
-      return inner.replace(/\\n/g, '\n').replace(/\\"/g, '"').replace(/\\\\/g, '\\');
-    }
-    return inner;
-  }
-  return s;
+  const quote = s[0];
+  if (s.length < 2 || (quote !== '"' && quote !== "'") || !s.endsWith(quote)) return s;
+  const inner = s.slice(1, -1);
+  if (quote === "'") return inner;
+  return inner.replace(/\\n/g, '\n').replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+}
+
+/** `paths: [a, b]` or `paths: a`. Empty when the list follows on its own lines. */
+function parseInlinePaths(value: string): string[] {
+  const inline = value.trim();
+  const isList = inline.startsWith('[') && inline.endsWith(']');
+  const items = isList ? inline.slice(1, -1).split(',') : [inline];
+  return items.map(unquote).filter(Boolean);
 }
 
 function splitFrontMatter(text: string): { yaml: string; body: string } | undefined {
@@ -159,7 +126,7 @@ function splitFrontMatter(text: string): { yaml: string; body: string } | undefi
  * Missing or invalid `paths` / `last_verified` yields `undefined` (ignored when reading).
  */
 export function parseMemoryFile(name: string, text: string, today: string = utcDateString()): ParsedMemoryFile | undefined {
-  if (!isMemoryFileName(name)) return undefined;
+  if (!MEMORY_FILE_NAME_RE.test(name)) return undefined;
   const split = splitFrontMatter(text);
   if (!split) return undefined;
   const paths: string[] = [];
@@ -178,32 +145,14 @@ export function parseMemoryFile(name: string, text: string, today: string = utcD
     inPaths = false;
     const kv = /^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.*)$/.exec(line);
     if (!kv) continue;
-    const key = kv[1];
-    const value = kv[2];
+    const [, key, value] = kv;
     if (key === 'paths') {
-      const inline = value.trim();
-      if (inline.startsWith('[') && inline.endsWith(']')) {
-        const inner = inline.slice(1, -1).trim();
-        if (inner) {
-          for (const part of inner.split(',')) {
-            const item = unquote(part);
-            if (item) paths.push(item);
-          }
-        }
-      } else if (inline) {
-        const item = unquote(inline);
-        if (item) paths.push(item);
-      }
-      inPaths = !inline || inline === '';
-      continue;
-    }
-    if (key === 'last_verified') {
+      paths.push(...parseInlinePaths(value));
+      inPaths = !value.trim();
+    } else if (key === 'last_verified') {
       lastVerified = unquote(value);
-      continue;
-    }
-    if (key === 'title') {
-      const t = unquote(value).trim();
-      if (t) title = t;
+    } else if (key === 'title') {
+      title = unquote(value).trim() || title;
     }
   }
   if (paths.length === 0 || !lastVerified || !isValidIsoDate(lastVerified)) return undefined;
@@ -234,61 +183,44 @@ function resolveMemoryFileName(file: unknown): string | undefined {
   if (typeof file !== 'string') return undefined;
   const trimmed = stripControlChars(file.trim()).replace(/^\.\//, '');
   const name = trimmed.startsWith(`${REPO_MEMORY_DIR}/`) ? trimmed.slice(REPO_MEMORY_DIR.length + 1) : trimmed;
-  if (!isMemoryFileName(name)) return undefined;
-  return name;
+  return MEMORY_FILE_NAME_RE.test(name) ? name : undefined;
 }
 
-function containsInjection(text: string): boolean {
-  return INJECTION_RE.test(text);
+/** Undefined when the text is empty, too long, or looks like a secret or an instruction to the agent. */
+function safeText(text: string, maxChars: number): string | undefined {
+  const isUnsafe = !text || text.length > maxChars || looksLikeSecret(text) || INJECTION_RE.test(text);
+  return isUnsafe ? undefined : text;
 }
 
 export function sanitizeMemoryContent(text: string): string | undefined {
-  const stripped = stripControlChars(text).trim();
-  if (!stripped) return undefined;
-  if (stripped.length > MAX_MEMORY_CONTENT_CHARS) return undefined;
-  if (looksLikeSecret(stripped) || containsInjection(stripped)) return undefined;
-  return stripped;
+  return safeText(stripControlChars(text).trim(), MAX_MEMORY_CONTENT_CHARS);
 }
 
 function sanitizeTitle(value: unknown): string | undefined {
-  if (value === undefined || value === null) return undefined;
   if (typeof value !== 'string') return undefined;
-  const title = stripControlChars(value).replace(/\r?\n/g, ' ').trim();
-  if (!title || title.length > MAX_MEMORY_TITLE_CHARS) return undefined;
-  if (looksLikeSecret(title) || containsInjection(title)) return undefined;
-  return title;
+  return safeText(stripControlChars(value).replace(/\r?\n/g, ' ').trim(), MAX_MEMORY_TITLE_CHARS);
 }
 
 function sanitizePaths(value: unknown): string[] | undefined {
-  if (!Array.isArray(value) || value.length === 0) return undefined;
-  const paths: string[] = [];
-  for (const item of value) {
-    if (typeof item !== 'string') return undefined;
-    const glob = stripControlChars(item).trim();
-    if (!isValidMemoryGlob(glob)) return undefined;
-    paths.push(glob);
-    if (paths.length > MAX_MEMORY_PATHS) return undefined;
-  }
-  return paths;
+  if (!Array.isArray(value) || value.length === 0 || value.length > MAX_MEMORY_PATHS) return undefined;
+  if (!value.every(item => typeof item === 'string')) return undefined;
+  const paths = value.map(item => stripControlChars(item).trim());
+  return paths.every(isValidMemoryGlob) ? paths : undefined;
 }
 
 /** Drop invalid / unsafe model entries. Never lets the model set `last_verified`. */
 export function validateProposedMemories(raw: unknown): ProposedMemory[] {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return [];
-  const memories = (raw as { memories?: unknown }).memories;
-  if (!Array.isArray(memories)) return [];
+  if (!isRecord(raw) || !Array.isArray(raw.memories)) return [];
   const out: ProposedMemory[] = [];
   const seen = new Set<string>();
-  for (const item of memories) {
+  for (const item of raw.memories) {
     if (out.length >= MAX_MEMORY_ENTRIES) break;
-    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
-    const rec = item as Record<string, unknown>;
-    const file = resolveMemoryFileName(rec.file);
-    const paths = sanitizePaths(rec.paths);
-    const content = typeof rec.content === 'string' ? sanitizeMemoryContent(rec.content) : undefined;
-    const title = sanitizeTitle(rec.title);
-    if (!file || !paths || !content) continue;
-    if (seen.has(file)) continue;
+    if (!isRecord(item)) continue;
+    const file = resolveMemoryFileName(item.file);
+    const paths = sanitizePaths(item.paths);
+    const content = typeof item.content === 'string' ? sanitizeMemoryContent(item.content) : undefined;
+    const title = sanitizeTitle(item.title);
+    if (!file || !paths || !content || seen.has(file)) continue;
     seen.add(file);
     out.push({ file, paths, content, ...(title ? { title } : {}) });
   }
@@ -300,61 +232,45 @@ export const MAX_REPO_MEMORY_INSTRUCTIONS_CHARS = 4_000;
 function tryParseJsonObject(text: string): Record<string, unknown> | undefined {
   try {
     const parsed: unknown = JSON.parse(text);
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
-    }
+    return isRecord(parsed) ? parsed : undefined;
   } catch {
-    // Fall through to caller fallback strategies.
+    // The caller tries its other strategies.
+    return undefined;
   }
-  return undefined;
 }
 
-function extractBalancedJsonObject(text: string): Record<string, unknown> | undefined {
-  let firstValid: Record<string, unknown> | undefined;
-
-  for (let start = 0; start < text.length; start += 1) {
-    if (text[start] !== '{') continue;
-
-    let depth = 0;
-    let inString = false;
-    let escaped = false;
-
-    for (let i = start; i < text.length; i += 1) {
-      const ch = text[i];
-      if (inString) {
-        if (escaped) {
-          escaped = false;
-        } else if (ch === '\\') {
-          escaped = true;
-        } else if (ch === '"') {
-          inString = false;
-        }
-        continue;
-      }
-
-      if (ch === '"') {
-        inString = true;
-      } else if (ch === '{') {
-        depth += 1;
-      } else if (ch === '}') {
-        depth -= 1;
-        if (depth === 0) {
-          const parsed = tryParseJsonObject(text.slice(start, i + 1));
-          if (parsed) {
-            if ('memories' in parsed) {
-              return parsed;
-            }
-            if (!firstValid) {
-              firstValid = parsed;
-            }
-          }
-          start = i;
-          break;
-        }
-      }
+/** Index of the `}` that closes the `{` at `start`, ignoring braces inside strings, or -1. */
+function closingBrace(text: string, start: number): number {
+  let depth = 0;
+  let inString = false;
+  for (let i = start; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inString) {
+      if (ch === '\\') i += 1;
+      else if (ch === '"') inString = false;
+    } else if (ch === '"') {
+      inString = true;
+    } else if (ch === '{') {
+      depth += 1;
+    } else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) return i;
     }
   }
+  return -1;
+}
 
+/** The first balanced object with `memories`, or else the first balanced object. */
+function extractBalancedJsonObject(text: string): Record<string, unknown> | undefined {
+  let firstValid: Record<string, unknown> | undefined;
+  for (let start = text.indexOf('{'); start !== -1; start = text.indexOf('{', start + 1)) {
+    const end = closingBrace(text, start);
+    if (end === -1) continue;
+    const parsed = tryParseJsonObject(text.slice(start, end + 1));
+    if (parsed && 'memories' in parsed) return parsed;
+    firstValid ??= parsed;
+    start = end;
+  }
   return firstValid;
 }
 
@@ -380,18 +296,9 @@ export function extractJsonObject(text: string): unknown {
 }
 
 function sameMemory(existing: ParsedMemoryFile | undefined, proposed: ProposedMemory): boolean {
-  if (!existing) return false;
-  if (existing.title !== proposed.title) return false;
+  if (!existing || existing.title !== proposed.title) return false;
   if (existing.body.trim() !== proposed.content.trim()) return false;
-  if (existing.paths.length !== proposed.paths.length) return false;
-  const a = [...existing.paths].sort();
-  const b = [...proposed.paths].sort();
-  return a.every((p, i) => p === b[i]);
-}
-
-/** The coder decides what is worth remembering: no candidate file means nothing was learned. */
-function nothingLearned(args: ProposeRepoMemoryArgs): boolean {
-  return !(args.memoryCandidates?.trim());
+  return JSON.stringify([...existing.paths].sort()) === JSON.stringify([...proposed.paths].sort());
 }
 
 export const SYSTEM_PROMPT =
@@ -409,14 +316,12 @@ export const SYSTEM_PROMPT =
   'paths are repository-relative globs. Never set last_verified. Never delete files.';
 
 export function parseRepoMemoryInstructions(env: NodeJS.ProcessEnv = process.env): string | undefined {
-  const raw = env.REPO_MEMORY_INSTRUCTIONS;
-  if (raw === undefined) return undefined;
-  const trimmed = raw.trim();
-  if (!trimmed) return undefined;
-  if (trimmed.length > MAX_REPO_MEMORY_INSTRUCTIONS_CHARS) {
+  const instructions = env.REPO_MEMORY_INSTRUCTIONS?.trim();
+  if (!instructions) return undefined;
+  if (instructions.length > MAX_REPO_MEMORY_INSTRUCTIONS_CHARS) {
     throw new Error(`REPO_MEMORY_INSTRUCTIONS must be at most ${MAX_REPO_MEMORY_INSTRUCTIONS_CHARS} characters`);
   }
-  return trimmed;
+  return instructions;
 }
 
 export function buildSystemPrompt(instructions?: string): string {
@@ -432,15 +337,13 @@ export function buildSystemPrompt(instructions?: string): string {
 }
 
 function buildUserPrompt(args: ProposeRepoMemoryArgs, existing: ParsedMemoryFile[]): string {
-  const existingBlock =
-    existing.length === 0
-      ? '(none)'
-      : existing
-          .map(file => {
-            const stale = file.stale ? ' (stale)' : '';
-            return `### ${file.name}${stale}\npaths: ${file.paths.join(', ')}\n${file.title ? `title: ${file.title}\n` : ''}${file.body}`;
-          })
-          .join('\n\n');
+  const existingBlock = existing
+    .map(file => {
+      const stale = file.stale ? ' (stale)' : '';
+      const title = file.title ? `title: ${file.title}\n` : '';
+      return `### ${file.name}${stale}\npaths: ${file.paths.join(', ')}\n${title}${file.body}`;
+    })
+    .join('\n\n');
   return [
     '## Spec',
     truncateHeadTail(args.spec, 4_000) || '(empty)',
@@ -455,7 +358,7 @@ function buildUserPrompt(args: ProposeRepoMemoryArgs, existing: ParsedMemoryFile
     truncateHeadTail(args.memoryCandidates ?? '', 8_000) || '(none)',
     '',
     '## Existing memory files',
-    existingBlock,
+    existingBlock || '(none)',
   ].join('\n');
 }
 
@@ -470,8 +373,6 @@ async function completeMemories(
   const instructions = parseRepoMemoryInstructions(env);
   const fetchImpl = deps.fetchImpl ?? fetch;
   const auth = deps.llmAuth ?? createLlmAuthProvider(llm, { fetchImpl });
-  const base = llm.baseUrl.replace(/\/+$/, '');
-  const url = `${base}/chat/completions`;
   const payload = JSON.stringify({
     model,
     temperature: 0,
@@ -480,23 +381,14 @@ async function completeMemories(
       { role: 'user', content: buildUserPrompt(args, existing) },
     ],
   });
-  const send = (token: string) =>
-    fetchImpl(url, {
+  const response = await sendWithLlmAuth(auth, token =>
+    fetchImpl(`${llm.baseUrl.replace(/\/+$/, '')}/chat/completions`, {
       method: 'POST',
-      headers: {
-        authorization: `Bearer ${token}`,
-        'content-type': 'application/json',
-      },
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
       body: payload,
       signal: AbortSignal.timeout(90_000),
-    });
-  const token = await auth.getToken();
-  let response = await send(token);
-  if (response.status === 401 && auth.supportsRefresh) {
-    await response.body?.cancel().catch(() => undefined);
-    auth.invalidate(token);
-    response = await send(await auth.getToken());
-  }
+    }),
+  );
   if (!response.ok) {
     throw new Error(`memory LLM failed: ${response.status} ${truncateHeadTail((await response.text()).trim(), 300)}`);
   }
@@ -523,7 +415,8 @@ export async function proposeRepoMemory(
     if (!isAgentBranch(args.branch) || args.branch === args.baseBranch) {
       return { status: 'skipped', reason: 'base-branch' };
     }
-    if (nothingLearned(args)) return { status: 'skipped', reason: 'nothing-learned' };
+    // The coder decides what is worth remembering: no candidate file means nothing was learned.
+    if (!args.memoryCandidates?.trim()) return { status: 'skipped', reason: 'nothing-learned' };
 
     const today = utcDateString(deps.now?.() ?? new Date());
     const existingBlobs = await listMemoryFiles({ repo: args.repo, branch: args.branch }, deps.git ?? {});

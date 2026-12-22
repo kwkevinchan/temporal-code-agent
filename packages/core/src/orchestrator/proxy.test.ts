@@ -2,7 +2,7 @@ import { strict as assert } from 'node:assert';
 import { createServer } from 'node:http';
 import { test } from 'node:test';
 import { WorkspaceError } from '../domain/workspace/types';
-import { OAuthClientCredentialsTokenProvider } from './llmAuth';
+import { OAuthClientCredentialsTokenProvider } from '../adapters/llm-client/llmAuth';
 import { LlmProxy, usageOf } from './proxy';
 
 async function upstream() {

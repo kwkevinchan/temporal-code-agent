@@ -8,7 +8,7 @@ import {
   createTemporalQuotaClient,
   parseDelegationConfig,
 } from './orchestrator/delegationActivities';
-import { bundle } from './orchestrator/git';
+import { bundle } from './adapters/git-cli/gitCli';
 import {
   createGrantVerifierFromEnv,
   type GrantVerifierFromEnvOptions,
@@ -22,15 +22,15 @@ import {
   type TokenExchangeAdapter,
   type TokenExchangeConfig,
 } from './orchestrator/mcp/tokenExchange';
-import { createLlmAuthProvider } from './orchestrator/llmAuth';
+import { createLlmAuthProvider } from './adapters/llm-client/llmAuth';
 import { LlmProxy } from './orchestrator/proxy';
 import {
   authorizeBundleBaseCommit,
   authorizeBundleDownload,
   listGrantedBundleRepos,
   recordBundleDownload,
-  repoAccessEnabled,
-} from './orchestrator/repoAccess';
+} from './adapters/repo-access/repoAccess';
+import { repoAccessEnabled } from './adapters/env-config/repoAllowlistEnv';
 import { createOrchestratorStoresFromEnv } from './infra/storeFactory';
 import { parseWorkspaceConfig, WorkspaceError, WorkspaceService } from './adapters/env-config/workspaceEntry';
 

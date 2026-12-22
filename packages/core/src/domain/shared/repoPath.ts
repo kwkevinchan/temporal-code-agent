@@ -10,6 +10,13 @@
 export const REPO_RE = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/;
 const REPO_SEGMENT_RE = /^[A-Za-z0-9_.-]+$/;
 
+/** Full 40-hex commit id. */
+export const COMMIT_SHA_RE = /^[0-9a-f]{40}$/;
+
+export function isRepoSegment(segment: string): boolean {
+  return segment !== '.' && segment !== '..' && REPO_SEGMENT_RE.test(segment);
+}
+
 /**
  * Validates a repository path: `owner/name` when `exactSegments` is set (for example `2`),
  * otherwise any multi-segment path `group/.../name` with at least 2 segments.
@@ -18,10 +25,15 @@ const REPO_SEGMENT_RE = /^[A-Za-z0-9_.-]+$/;
 export function isRepoPath(repo: string, exactSegments?: number): boolean {
   const parts = repo.split('/');
   const countOk = exactSegments === undefined || parts.length === exactSegments;
-  return parts.length >= 2 && countOk && parts.every(part => part !== '.' && part !== '..' && REPO_SEGMENT_RE.test(part));
+  return parts.length >= 2 && countOk && parts.every(isRepoSegment);
 }
 
 export const BRANCH_RE = /^[A-Za-z0-9_][A-Za-z0-9._/-]{0,99}$/;
+
+export function isValidBranch(branch: string): boolean {
+  return BRANCH_RE.test(branch) && !branch.includes('..');
+}
+
 /** Agent-owned branches that `pushPatch` and `targetBranch` may write. Callers also reject `..`. */
 export const AGENT_BRANCH_RE = /^code-agent\/[A-Za-z0-9._/-]+$/;
 

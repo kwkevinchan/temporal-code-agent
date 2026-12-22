@@ -9,26 +9,27 @@ const BASIC_AUTH_RE = /https?:\/\/[^:@/\s]+:[^@/\s]+@/i;
 
 /** True when `text` looks like it contains a token, key, or embedded password. */
 export function looksLikeSecret(text: string): boolean {
-  JWT_RE.lastIndex = 0;
-  BEARER_RE.lastIndex = 0;
-  LONG_SECRET_RE.lastIndex = 0;
-  return (
-    JWT_RE.test(text) ||
-    BEARER_RE.test(text) ||
-    LONG_SECRET_RE.test(text) ||
-    PEM_KEY_RE.test(text) ||
-    BASIC_AUTH_RE.test(text)
-  );
+  return [JWT_RE, BEARER_RE, LONG_SECRET_RE, PEM_KEY_RE, BASIC_AUTH_RE].some(re => text.search(re) !== -1);
+}
+
+/**
+ * Redacts sensitive tokens and embedded basic-auth credentials in URLs so
+ * secrets never leak into logs, error messages, or workflow results.
+ */
+export function redactSecrets(text: string, secrets: readonly string[] = []): string {
+  let out = text;
+  for (const secret of secrets) {
+    if (secret) out = out.split(secret).join('[REDACTED]');
+  }
+  // Belt-and-braces: scrub any https://user:pass@host credential section.
+  return out.replace(/(https?:\/\/[^:@/\s]+:)[^@/\s]+(@)/gi, '$1[REDACTED]$2');
 }
 
 /** Replace exact secrets, bearer tokens, JWTs, and obvious token prefixes. */
 export function redactText(input: string, secrets: readonly string[]): string {
   let out = input;
-  const seen = new Set<string>();
-  for (const secret of secrets) {
-    if (!secret || secret.length < 6 || seen.has(secret)) continue;
-    seen.add(secret);
-    out = out.split(secret).join('[redacted]');
+  for (const secret of new Set(secrets)) {
+    if (secret && secret.length >= 6) out = out.split(secret).join('[redacted]');
   }
   return out.replace(JWT_RE, '[redacted]').replace(BEARER_RE, 'Bearer [redacted]').replace(LONG_SECRET_RE, '[redacted]');
 }

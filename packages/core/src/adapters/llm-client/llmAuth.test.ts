@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
-import type { LlmOAuthConfig } from '../domain/shared/constants';
+import type { LlmOAuthConfig } from '../../domain/shared/constants';
 import { createLlmAuthProvider, OAuthClientCredentialsTokenProvider } from './llmAuth';
 
 const CLIENT_SECRET = 'oauth-client-secret-do-not-leak';

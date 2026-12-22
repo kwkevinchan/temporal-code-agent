@@ -1,5 +1,7 @@
-import type { LlmConfig, LlmOAuthConfig } from '../domain/shared/constants';
-import { readJwtExp } from './mcp/ticket';
+import type { LlmConfig, LlmOAuthConfig } from '../../domain/shared/constants';
+import { isRecord } from '../../domain/shared/record';
+// TODO(refactor): move with the ticket module in the next commit
+import { readJwtExp } from '../../orchestrator/mcp/ticket';
 
 /** Timeout of one OAuth 2.0 client_credentials token request. */
 export const LLM_OAUTH_TOKEN_TIMEOUT_MS = 10_000;
@@ -49,17 +51,16 @@ type CachedToken = {
 const SAFE_OAUTH_ERROR_RE = /^[A-Za-z0-9_.-]{1,64}$/;
 
 function parseExpiresInSeconds(raw: unknown): number | undefined {
-  if (typeof raw === 'number') {
-    return Number.isFinite(raw) && raw > 0 ? raw : undefined;
-  }
-  if (typeof raw === 'string') {
-    const trimmed = raw.trim();
-    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
-      const parsed = Number(trimmed);
-      if (Number.isFinite(parsed) && parsed > 0) return parsed;
-    }
-  }
-  return undefined;
+  const isNumeric = typeof raw === 'number' || (typeof raw === 'string' && /^\d+(?:\.\d+)?$/.test(raw.trim()));
+  const seconds = isNumeric ? Number(raw) : NaN;
+  return Number.isFinite(seconds) && seconds > 0 ? seconds : undefined;
+}
+
+/** Reads only the short OAuth error code, never `error_description` or the raw body. */
+async function readOAuthErrorCode(response: Response): Promise<string | undefined> {
+  const body: unknown = await response.json().catch(() => undefined);
+  const code = isRecord(body) ? body.error : undefined;
+  return typeof code === 'string' && SAFE_OAUTH_ERROR_RE.test(code) ? code : undefined;
 }
 
 /**
@@ -133,16 +134,7 @@ export class OAuthClientCredentialsTokenProvider implements LlmAuthProvider {
     }
 
     if (!response.ok) {
-      // Read only the short OAuth error code, never error_description or raw body.
-      let code: string | undefined;
-      try {
-        const parsed = (await response.json()) as { error?: unknown } | null;
-        if (parsed && typeof parsed === 'object' && typeof parsed.error === 'string' && SAFE_OAUTH_ERROR_RE.test(parsed.error)) {
-          code = parsed.error;
-        }
-      } catch {
-        code = undefined;
-      }
+      const code = await readOAuthErrorCode(response);
       throw new Error(`LLM OAuth token request failed (HTTP ${response.status}${code ? `: ${code}` : ''})`);
     }
 
@@ -152,42 +144,43 @@ export class OAuthClientCredentialsTokenProvider implements LlmAuthProvider {
     } catch {
       throw new Error('LLM OAuth token response was not valid JSON');
     }
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    if (!isRecord(parsed)) {
       throw new Error('LLM OAuth token response was not a JSON object');
     }
-
-    const record = parsed as Record<string, unknown>;
-    const accessToken = typeof record.access_token === 'string' ? record.access_token.trim() : '';
-    if (!accessToken) {
+    const token = typeof parsed.access_token === 'string' ? parsed.access_token.trim() : '';
+    if (!token) {
       throw new Error('LLM OAuth token response missing access_token');
     }
 
-    let ttlSeconds = parseExpiresInSeconds(record.expires_in);
-    if (ttlSeconds === undefined) {
-      const jwtExp = readJwtExp(accessToken);
-      if (jwtExp !== undefined) {
-        const remaining = jwtExp - Math.floor(startedAt / 1000);
-        if (remaining > 0) ttlSeconds = remaining;
-      }
-    }
-
-    if (ttlSeconds !== undefined) {
-      const ttlMs = ttlSeconds * 1000;
-      const configuredSkewMs = this.config.refreshSkewSeconds * 1000;
-      // Clamp skew to half of the TTL so short-lived tokens are still cached.
-      const effectiveSkewMs = Math.min(configuredSkewMs, Math.floor(ttlMs / 2));
-      const refreshAt = startedAt + ttlMs - effectiveSkewMs;
-      if (refreshAt > startedAt) {
-        this.cached = { token: accessToken, refreshAt };
-      } else {
-        this.cached = undefined;
-      }
-    } else {
-      this.cached = undefined;
-    }
-
-    return accessToken;
+    const ttlMs = 1000 * (parseExpiresInSeconds(parsed.expires_in) ?? secondsUntilJwtExpiry(token, startedAt));
+    // Clamp skew to half of the TTL so short-lived tokens are still cached.
+    const skewMs = Math.min(this.config.refreshSkewSeconds * 1000, Math.floor(ttlMs / 2));
+    const refreshAt = startedAt + ttlMs - skewMs;
+    this.cached = refreshAt > startedAt ? { token, refreshAt } : undefined;
+    return token;
   }
+}
+
+/** Zero when the token is not a JWT, has no `exp`, or is already expired. */
+function secondsUntilJwtExpiry(token: string, nowMs: number): number {
+  const exp = readJwtExp(token);
+  return exp === undefined ? 0 : Math.max(0, exp - Math.floor(nowMs / 1000));
+}
+
+/**
+ * Sends an upstream LLM request. After a 401 it retries once with a new token
+ * when the provider can get one.
+ */
+export async function sendWithLlmAuth(
+  auth: LlmAuthProvider,
+  send: (token: string) => Promise<Response>,
+): Promise<Response> {
+  const token = await auth.getToken();
+  const response = await send(token);
+  if (response.status !== 401 || !auth.supportsRefresh) return response;
+  await response.body?.cancel().catch(() => undefined);
+  auth.invalidate(token);
+  return send(await auth.getToken());
 }
 
 /** Creates an {@link LlmAuthProvider} from a validated {@link LlmConfig}. */

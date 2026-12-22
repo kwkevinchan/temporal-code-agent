@@ -1,14 +1,9 @@
 import { GitHubHost } from './github';
 import { GitLabHost } from './gitlab';
 import { SshGitHost } from './ssh';
-import type { GitHost } from './types';
+import type { GitHost } from '../../usecases/ports/gitHost';
 
-export * from './blockedPaths';
-export * from './github';
-export * from './gitlab';
-export * from './redact';
-export * from './ssh';
-export * from './types';
+export { GitHubHost, GitLabHost, SshGitHost };
 
 /**
  * Selects the `GitHost` implementation from `GIT_HOST` (`github` | `gitlab`).

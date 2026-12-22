@@ -13,10 +13,10 @@ import { FakeSandboxProvider } from '../../adapters/sandbox-fake/fakeProvider';
 import type { WaitRuntime } from '../../wait';
 import { isWorkspaceError, isWorkspaceLostError } from '../../domain/workspace/types';
 import { orchestratorActivities } from '../../orchestrator/activities';
-import { pushPatch } from '../../orchestrator/git';
-import type { GitHost } from '../../orchestrator/gitHost';
+import { pushPatch } from '../../adapters/git-cli/gitCli';
+import type { GitHost } from '../ports/gitHost';
 import { LlmProxy } from '../../orchestrator/proxy';
-import { authorizeBundleBaseCommit } from '../../orchestrator/repoAccess';
+import { authorizeBundleBaseCommit } from '../../adapters/repo-access/repoAccess';
 import { createMemoryOrchestratorStores } from '../../adapters/store-memory/memoryStores';
 import { parseWorkspaceConfig, WorkspaceError, WorkspaceService } from '../../adapters/env-config/workspaceEntry';
 

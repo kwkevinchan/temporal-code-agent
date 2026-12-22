@@ -20,21 +20,17 @@ import {
   applyWriteDecision,
   pendingRepoAccessViews,
   pendingWriteViews,
-  readRepoAccessRecords,
-  readWriteApprovals,
-} from './mcp/writeApproval';
-import type { LlmProxy } from './proxy';
-import { branchLinksFor, countAgentRevisions as countAgentCommits, pushPatch } from './git';
-import { proposeRepoMemory } from './repoMemory';
-import {
-  ensureRunRepoList,
-  isReadable,
   readAddedRepos,
+  readRepoAccessRecords,
   readRepoList,
-  recordAllowedBundleBaseCommit,
-  repoAccessEnabled,
+  readWriteApprovals,
   upsertGrantedRepos,
-} from './repoAccess';
+} from '../domain/security/approvalRecords';
+import type { LlmProxy } from './proxy';
+import { repoAccessEnabled } from '../adapters/env-config/repoAllowlistEnv';
+import type { pushPatch } from '../adapters/git-cli/gitCli';
+import { ensureRunRepoList } from '../adapters/repo-access/repoAccess';
+import { createGitAndMemoryActivities } from '../adapters/temporal-activities/gitAndMemory';
 import { PatchStore } from '../adapters/store-memory/filePatchStore';
 import { MemoryWorkspaceStore } from '../adapters/store-memory/memoryStores';
 import type { PatchStoreBackend, RunStore } from '../domain/ledger/ports';
@@ -53,7 +49,7 @@ export function orchestratorActivities(
   publicUrl: string,
   grantVerifier: GrantVerifier = createDefaultGrantVerifier(),
   patchStore: PatchStoreBackend = new PatchStore(),
-  pushImpl: typeof pushPatch = pushPatch,
+  pushImpl: typeof pushPatch | undefined = undefined,
   discoveryOptions: SandboxDiscoveryOptions = {},
   mcp?: McpRuntime,
   runStore?: RunStore,
@@ -76,6 +72,13 @@ export function orchestratorActivities(
   });
   return {
     ...delegation,
+    ...createGitAndMemoryActivities({
+      publicUrl,
+      patchStore,
+      pushImpl,
+      runStore,
+      llmAuth: proxy?.upstreamAuthProvider,
+    }),
     ...createWorkspaceActivities(workspaces, publicUrl, discoveryOptions),
     verifyGrant: createVerifyGrantActivity({
       grantVerifier,
@@ -144,74 +147,6 @@ export function orchestratorActivities(
       }
       if (!mcp || !args.mcp) return issued;
       return issued;
-    },
-    /** A repo the orchestrator can read with its own credential is handed to the sandbox as a bundle URL. */
-    async sourceFor(args) {
-      if (!isReadable(args.repo)) return {};
-      let query = '';
-      if (args.baseCommit) {
-        if (runStore && args.runId) {
-          await recordAllowedBundleBaseCommit(runStore, args.runId, args.repo, args.branch, args.baseCommit);
-        }
-        query = `?baseCommit=${encodeURIComponent(args.baseCommit)}`;
-      }
-      return {
-        bundleUrl: `${publicUrl.replace(/\/v1\/?$/, '')}/bundle/${args.repo}/${encodeURIComponent(args.branch)}${query}`,
-      };
-    },
-    /** Fetches the patch from the orchestrator store, verifies its SHA-256, applies it, and pushes a new branch. */
-    async pushAndOpenPR(args) {
-      let patch: Buffer;
-      try {
-        patch = await patchStore.readVerified(args.patchRef);
-      } catch (error) {
-        const err = error as NodeJS.ErrnoException;
-        if (err.code === 'ENOENT') {
-          throw ApplicationFailure.nonRetryable(
-            `patch ${args.patchRef.id} 不在 orchestrator 的 patch store（orchestrator 可能重啟過）`,
-            'PatchNotFound',
-          );
-        }
-        const message = err.message;
-        if (/mismatch|invalid patch|missing patchRef|larger than/.test(message)) {
-          throw ApplicationFailure.nonRetryable(message, 'PatchVerificationFailed');
-        }
-        throw error;
-      }
-      // Pushes the branch and opens a PR/MR when GIT_HOST=github|gitlab (SSH fallback returns compareUrl only).
-      const pushed = await pushImpl({
-        repo: args.repo,
-        baseBranch: args.baseBranch,
-        branch: args.branch,
-        patch,
-        title: args.title,
-        ...(args.revise ? { revise: true } : {}),
-      });
-      // Only remove after push succeeds so Temporal activity retries still find the patch.
-      await patchStore.remove(args.patchRef.id).catch(() => {});
-      return pushed;
-    },
-    /**
-     * Links to an existing branch and its open PR/MR, for display while waiting.
-     * Read-only and best effort: a failed lookup returns whatever links are known.
-     */
-    async branchLinks(args) {
-      return branchLinksFor(args);
-    },
-    /** Counts code-agent commits on `targetBranch` that are not on `baseBranch`. */
-    async countAgentRevisions(args) {
-      return countAgentCommits(args);
-    },
-    /**
-     * Distil a successful coder push into `.ai-chat/memory/*.md` on the same
-     * branch. Never fails the run: every error is returned as a status.
-     */
-    async proposeRepoMemory(args) {
-      const result = await proposeRepoMemory(args, proxy ? { llmAuth: proxy.upstreamAuthProvider } : {});
-      if (result.status === 'error') {
-        console.warn(`[repo-memory] proposeRepoMemory failed: ${result.reason ?? 'unknown error'}`);
-      }
-      return result;
     },
     /**
      * Validate the user ticket and, when it is usable, store the ciphertext and
