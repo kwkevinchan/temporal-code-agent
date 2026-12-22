@@ -40,7 +40,8 @@ Documentation on `main` describes unreleased **v0.2.0** behavior (`role` on work
 
 - [Architecture](./architecture.md)
 - [Behavioral and contract specification](./spec.md)
-- Root [README](../README.md#development) for `npm` checks and where new code goes
+- Where new code goes: the section of that name in [Architecture](./architecture.md)
+- Root [README](../README.md#development) for `npm` checks
 
 ## All pages
 

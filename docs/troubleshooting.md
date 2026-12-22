@@ -33,7 +33,7 @@ export GIT_SSH_KEY_FILE="$HOME/.ssh/id_ed25519"
 docker compose -f deploy/docker-compose.yaml up --build
 ```
 
-The GitHub account for that key must be able to read the repository. Compose always clones GitHub over SSH when `GIT_HOST` is unset.
+The key must have no passphrase. On Linux, user id `1000` (the user in the container) must be able to read the file; if it cannot, SSH logs `Permission denied` for the key. The GitHub account for that key must be able to read the repository. Compose always clones GitHub over SSH when `GIT_HOST` is unset.
 
 ## Workflow retries indefinitely on human wait (Kubernetes)
 
@@ -52,7 +52,7 @@ temporal operator search-attribute create \
 
 When `tokenExchange.enabled` is `true`, also create `ReauthPending` as `Bool`.
 
-Or set `upsertSearchAttributes: false` in Helm values (renders `UPSERT_SEARCH_ATTRIBUTES=false`). See [Install on Kubernetes](./install-kubernetes.md#1-register-temporal-search-attributes) and [Upgrading](./upgrading.md#1-required-before-upgrading-register-temporal-search-attributes-or-disable-upserts).
+Or set `upsertSearchAttributes: false` in Helm values (renders `UPSERT_SEARCH_ATTRIBUTES=false`). See [Install on Kubernetes](./install-kubernetes.md#register-search-attributes) and [Upgrading](./upgrading.md#1-required-before-upgrading-register-temporal-search-attributes-or-disable-upserts).
 
 ## First task fails on `v0.1.1` with `main` examples
 

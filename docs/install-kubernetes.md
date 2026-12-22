@@ -23,7 +23,21 @@ Both images are built for `linux/amd64` and `linux/arm64` from a `v*` tag. An em
 - `helm` and `kubectl`
 - The [`temporal` CLI](https://docs.temporal.io/cli) against that Temporal namespace
 
-## 1. Register Temporal search attributes
+## 1. Prepare the Temporal namespace
+
+The `temporal` commands on this page need a network path to the Temporal frontend. The `temporal` CLI uses `localhost:7233` when you set no address. If the frontend is only reachable inside the cluster, forward its port in a second terminal. Replace the service and namespace with yours:
+
+```sh
+kubectl -n temporal port-forward svc/temporal-frontend 7233:7233
+```
+
+If the Temporal namespace does not exist yet, create it. The examples use `code-agent`:
+
+```sh
+temporal operator namespace create --namespace code-agent
+```
+
+### Register search attributes
 
 Register custom search attributes on the Temporal namespace **before** `helm install`. `upsertSearchAttributes` defaults to `true`. If a run enters human wait (or re-login wait) and the attribute is missing, Temporal rejects `UpsertSearchAttributes` and retries the workflow task indefinitely.
 
@@ -156,11 +170,10 @@ The chart sets no egress policy on the orchestrator. With `mcp.enabled`, the orc
 
 ## 8. Run the first task
 
-Start a `researcher` run on the namespace you set in values (`code-agent` in the example). The worker type is `codeAgentWorkflow` on task queue `code-agent`.
+Start a `researcher` run on the namespace you set in values (`code-agent` in the example). The CLI needs the same network path as in [step 1](#1-prepare-the-temporal-namespace). The worker type is `codeAgentWorkflow` on task queue `code-agent`.
 
 ```sh
 temporal workflow start \
-  --address temporal-frontend.temporal:7233 \
   --namespace code-agent \
   --task-queue code-agent \
   --type codeAgentWorkflow \

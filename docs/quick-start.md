@@ -9,6 +9,8 @@ Documentation on `main` describes unreleased **v0.2.0** (`role` on workflow inpu
 - Docker and Docker Compose
 - An OpenAI-compatible LLM endpoint, set as `LLM_BASE_URL`, `LLM_API_KEY`, and `LLM_MODEL` (no vendor defaults; the orchestrator exits if any value is missing)
 - A GitHub SSH private key. Compose leaves `GIT_HOST` unset, so the orchestrator uses SSH (`git@github.com:<owner>/<repo>.git`) even for a public GitHub repository. Pass that key as `GIT_SSH_KEY_FILE`.
+  - The key must have no passphrase, because the orchestrator cannot ask for one.
+  - The orchestrator container runs as user id `1000`. On Linux, that user must be able to read the key file. If your user id is different, use a separate copy of the key that belongs to user id `1000` with mode `600`.
 
 ## Required environment variables
 

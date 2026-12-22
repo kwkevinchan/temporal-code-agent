@@ -8,7 +8,7 @@ Documentation on `main` describes unreleased **v0.2.0** behavior. The latest rel
 
 ## Two ways to start a run
 
-Callers start one of two Temporal workflow types. Both workers poll the orchestrator task queue `code-agent`.
+Callers start one of two Temporal workflow types. Both run on the orchestrator task queue `code-agent`.
 
 **AI Chat uses the delegation path.** Chat starts `delegationWorkflow`. That workflow runs a plan of steps. A coding or research step is `kind: workflow` and calls `codeAgentWorkflow` through `invokeTarget` (a child workflow on `code-agent`). The parent mints a single-use child grant and, when the user ticket is present, a child-bound ticket. Chat does not dispatch `codeAgentWorkflow` itself.
 
