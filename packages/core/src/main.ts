@@ -7,7 +7,7 @@ import {
   createDelegationAddStepHandler,
   createTemporalQuotaClient,
   parseDelegationConfig,
-} from './orchestrator/delegationActivities';
+} from './adapters/temporal-activities/delegation';
 import { bundle } from './adapters/git-cli/gitCli';
 import {
   createGrantVerifierFromEnv,

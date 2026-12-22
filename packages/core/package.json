@@ -60,24 +60,24 @@
       "default": "./dist/adapters/env-config/workspaceEntry.js"
     },
     "./delegation": {
-      "types": "./dist/delegation.d.ts",
-      "default": "./dist/delegation.js"
+      "types": "./dist/adapters/temporal-workflow/delegationEntry.d.ts",
+      "default": "./dist/adapters/temporal-workflow/delegationEntry.js"
     },
     "./delegationTypes": {
-      "types": "./dist/delegationTypes.d.ts",
-      "default": "./dist/delegationTypes.js"
+      "types": "./dist/adapters/temporal-workflow/delegationTypesEntry.d.ts",
+      "default": "./dist/adapters/temporal-workflow/delegationTypesEntry.js"
     },
     "./userQuota": {
-      "types": "./dist/userQuota.d.ts",
-      "default": "./dist/userQuota.js"
+      "types": "./dist/adapters/temporal-workflow/userQuotaEntry.d.ts",
+      "default": "./dist/adapters/temporal-workflow/userQuotaEntry.js"
     },
     "./contractValidator": {
       "types": "./dist/domain/contracts/contractValidator.d.ts",
       "default": "./dist/domain/contracts/contractValidator.js"
     },
     "./delegationActivities": {
-      "types": "./dist/orchestrator/delegationActivities.d.ts",
-      "default": "./dist/orchestrator/delegationActivities.js"
+      "types": "./dist/adapters/temporal-activities/delegation.d.ts",
+      "default": "./dist/adapters/temporal-activities/delegation.js"
     },
     "./main": {
       "types": "./dist/main.d.ts",
@@ -98,11 +98,11 @@
       "ticket": ["dist/adapters/token-exchange/ticket.d.ts"],
       "workspaceTypes": ["dist/domain/workspace/types.d.ts"],
       "workspace": ["dist/adapters/env-config/workspaceEntry.d.ts"],
-      "delegation": ["dist/delegation.d.ts"],
-      "delegationTypes": ["dist/delegationTypes.d.ts"],
-      "userQuota": ["dist/userQuota.d.ts"],
+      "delegation": ["dist/adapters/temporal-workflow/delegationEntry.d.ts"],
+      "delegationTypes": ["dist/adapters/temporal-workflow/delegationTypesEntry.d.ts"],
+      "userQuota": ["dist/adapters/temporal-workflow/userQuotaEntry.d.ts"],
       "contractValidator": ["dist/domain/contracts/contractValidator.d.ts"],
-      "delegationActivities": ["dist/orchestrator/delegationActivities.d.ts"],
+      "delegationActivities": ["dist/adapters/temporal-activities/delegation.d.ts"],
       "main": ["dist/main.d.ts"]
     }
   },

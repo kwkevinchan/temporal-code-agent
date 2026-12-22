@@ -1,5 +1,5 @@
-import { defineQuery, defineSignal, defineUpdate } from '@temporalio/workflow';
-import type { AgentRole } from './domain/shared/constants';
+import type { AgentRole } from '../shared/constants';
+import { isRecord } from '../shared/record';
 
 export const DEFAULT_CIRCUIT_BREAKER_THRESHOLD = 3;
 export const DEFAULT_MAX_STEPS = 10;
@@ -309,74 +309,54 @@ export type UserQuotaState = {
   queue: string[];
 };
 
-// --- Delegation workflow Temporal messages (Updates + Queries + Signals) ---
-
-export const approveStep = defineUpdate<ApproveStepResult, [ApproveStepInput]>('approveStep');
-export const addStep = defineUpdate<AddStepResult, [AddStepInput]>('addStep');
-export const appendMessage = defineUpdate<AppendMessageResult, [AppendMessageInput]>('appendMessage');
-export const stopDelegation = defineUpdate<StopDelegationResult, [StopDelegationInput]>('stopDelegation');
-export const delegationStatus = defineQuery<DelegationStatusSnapshot>('delegationStatus');
-export const quotaSlotGranted = defineSignal<[QuotaSlotGrantedSignal]>('quotaSlotGranted');
-
-// --- Per-user quota workflow Temporal messages (Signals + Queries) ---
-
-export const requestQuotaSlot = defineSignal<[QuotaRequestSignal]>('requestQuotaSlot');
-export const releaseQuotaSlot = defineSignal<[QuotaReleaseSignal]>('releaseQuotaSlot');
-export const cancelQuotaRequest = defineSignal<[QuotaReleaseSignal]>('cancelQuotaRequest');
-export const quotaState = defineQuery<UserQuotaState>('quotaState');
-
 export function quotaWorkflowIdFor(owner: string): string {
   return `${QUOTA_WORKFLOW_PREFIX}${owner.trim().toLowerCase()}`;
 }
 
+/** Fills in the default limits. The defaults are also the hard maximum. */
 export function normalizeDelegationLimits(partial?: Partial<DelegationLimits>): DelegationLimits {
-  const positiveInt = (value: unknown, fallback: number, max: number): number => {
-    if (value === undefined) return fallback;
-    if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
-      throw new Error(`limit must be a positive number (got ${String(value)})`);
-    }
-    return Math.min(Math.floor(value), max);
-  };
-  const stringList = (value: unknown): string[] => {
-    if (value === undefined) return [];
-    if (!Array.isArray(value) || !value.every(item => typeof item === 'string')) {
-      throw new Error('deny list must be an array of strings');
-    }
-    return value.map(item => item.trim()).filter(Boolean);
-  };
+  const given = partial ?? {};
   return {
-    maxSteps: positiveInt(partial?.maxSteps, DEFAULT_MAX_STEPS, DEFAULT_MAX_STEPS),
-    maxToolCalls: positiveInt(partial?.maxToolCalls, DEFAULT_MAX_TOOL_CALLS, DEFAULT_MAX_TOOL_CALLS),
-    maxTokens: positiveInt(partial?.maxTokens, DEFAULT_MAX_TOKENS, DEFAULT_MAX_TOKENS),
-    maxExecutionMs: positiveInt(partial?.maxExecutionMs, DEFAULT_MAX_EXECUTION_MS, DEFAULT_MAX_EXECUTION_MS),
-    approvalTimeoutMs: positiveInt(
-      partial?.approvalTimeoutMs,
-      DEFAULT_APPROVAL_TIMEOUT_MS,
-      DEFAULT_APPROVAL_TIMEOUT_MS,
-    ),
-    circuitBreakerThreshold: positiveInt(
-      partial?.circuitBreakerThreshold,
-      DEFAULT_CIRCUIT_BREAKER_THRESHOLD,
-      DEFAULT_CIRCUIT_BREAKER_THRESHOLD,
-    ),
-    denyEntities: stringList(partial?.denyEntities),
+    maxSteps: clampLimit(given.maxSteps, DEFAULT_MAX_STEPS),
+    maxToolCalls: clampLimit(given.maxToolCalls, DEFAULT_MAX_TOOL_CALLS),
+    maxTokens: clampLimit(given.maxTokens, DEFAULT_MAX_TOKENS),
+    maxExecutionMs: clampLimit(given.maxExecutionMs, DEFAULT_MAX_EXECUTION_MS),
+    approvalTimeoutMs: clampLimit(given.approvalTimeoutMs, DEFAULT_APPROVAL_TIMEOUT_MS),
+    circuitBreakerThreshold: clampLimit(given.circuitBreakerThreshold, DEFAULT_CIRCUIT_BREAKER_THRESHOLD),
+    denyEntities: readDenyList(given.denyEntities),
   };
 }
 
-export function isEntityDenied(entityRef: string | undefined, denyEntities: readonly string[]): boolean {
-  if (!entityRef || denyEntities.length === 0) return false;
-  const normalized = entityRef.trim().toLowerCase();
-  for (const rawPattern of denyEntities) {
-    const pattern = rawPattern.trim().toLowerCase();
-    if (!pattern) continue;
-    if (pattern === '*') return true;
-    if (pattern.endsWith('*')) {
-      if (normalized.startsWith(pattern.slice(0, -1))) return true;
-    } else if (normalized === pattern) {
-      return true;
-    }
+function clampLimit(value: unknown, max: number): number {
+  if (value === undefined) return max;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+    throw new Error(`limit must be a positive number (got ${String(value)})`);
   }
-  return false;
+  return Math.min(Math.floor(value), max);
+}
+
+function readDenyList(value: unknown): string[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || !value.every(item => typeof item === 'string')) {
+    throw new Error('deny list must be an array of strings');
+  }
+  return value.map(item => item.trim()).filter(Boolean);
+}
+
+/** Matches an exact entity ref, or a prefix when the pattern ends with `*`. */
+export function isEntityDenied(entityRef: string | undefined, denyEntities: readonly string[]): boolean {
+  if (!entityRef) return false;
+  const normalized = entityRef.trim().toLowerCase();
+  return denyEntities.some(rawPattern => {
+    const pattern = rawPattern.trim().toLowerCase();
+    if (!pattern) return false;
+    return pattern.endsWith('*') ? normalized.startsWith(pattern.slice(0, -1)) : normalized === pattern;
+  });
+}
+
+/** The trimmed text, or undefined when it is missing or empty. */
+function readText(value: unknown): string | undefined {
+  return (typeof value === 'string' && value.trim()) || undefined;
 }
 
 export function validateStepDefinition(
@@ -384,110 +364,106 @@ export function validateStepDefinition(
   limits: DelegationLimits,
   options: { requireDodAndEntityRef?: boolean } = {},
 ): DelegationStep {
-  if (typeof step !== 'object' || step === null || Array.isArray(step)) {
-    throw new Error('step must be an object');
-  }
-  const rec = step as Record<string, unknown>;
-  const id = typeof rec.id === 'string' ? rec.id.trim() : '';
-  const title = typeof rec.title === 'string' ? rec.title.trim() : '';
+  if (!isRecord(step)) throw new Error('step must be an object');
+  const id = readText(step.id);
+  const title = readText(step.title);
   if (!id) throw new Error('step.id is required');
   if (!title) throw new Error('step.title is required');
 
-  const entityRef = typeof rec.entityRef === 'string' && rec.entityRef.trim() ? rec.entityRef.trim() : undefined;
-  const dod = typeof rec.dod === 'string' && rec.dod.trim() ? rec.dod.trim() : undefined;
-  const selfAdded = rec.selfAdded === true;
+  const entityRef = readText(step.entityRef);
+  const dod = readText(step.dod);
+  const selfAdded = step.selfAdded === true;
+  if (options.requireDodAndEntityRef || selfAdded) {
+    if (!dod) throw new Error(`self-added step "${id}" requires a non-empty Definition of Done (dod)`);
+    if (!entityRef) throw new Error(`self-added step "${id}" requires a target entityRef`);
+  }
+  refuseDeniedEntity(entityRef, limits);
 
-  if ((options.requireDodAndEntityRef || selfAdded) && !dod) {
-    throw new Error(`self-added step "${id}" requires a non-empty Definition of Done (dod)`);
-  }
-  if ((options.requireDodAndEntityRef || selfAdded) && !entityRef) {
-    throw new Error(`self-added step "${id}" requires a target entityRef`);
-  }
-  if (isEntityDenied(entityRef, limits.denyEntities)) {
-    throw new Error(`target entity "${entityRef}" is blocked by the frozen deny list`);
-  }
-
-  if (rec.kind === 'agent') {
-    const instructions = typeof rec.instructions === 'string' ? rec.instructions.trim() : '';
-    if (!instructions) throw new Error(`agent step "${id}" requires non-empty instructions`);
-    const role = rec.role === undefined ? 'coder' : rec.role === 'researcher' || rec.role === 'coder' ? rec.role : null;
-    if (!role) throw new Error(`agent step "${id}" role must be "researcher" or "coder"`);
-    return {
-      kind: 'agent',
-      id,
-      title,
-      instructions,
-      role,
-      ...(entityRef ? { entityRef } : {}),
-      ...(dod ? { dod } : {}),
-      ...(rec.requiresApproval === true ? { requiresApproval: true } : {}),
-      ...(selfAdded ? { selfAdded: true } : {}),
-      ...(typeof rec.repo === 'string' && rec.repo.trim() ? { repo: rec.repo.trim() } : {}),
-      ...(typeof rec.baseBranch === 'string' && rec.baseBranch.trim() ? { baseBranch: rec.baseBranch.trim() } : {}),
-      ...(Array.isArray(rec.verifyCommands)
-        ? { verifyCommands: rec.verifyCommands.filter((v): v is string => typeof v === 'string' && v.trim().length > 0) }
-        : {}),
-      ...(typeof rec.verifyCwd === 'string' && rec.verifyCwd.trim() ? { verifyCwd: rec.verifyCwd.trim() } : {}),
-    };
-  }
-
-  if (rec.kind === 'workflow') {
-    if (!entityRef) throw new Error(`workflow step "${id}" requires entityRef`);
-    const target = rec.target as Record<string, unknown> | undefined;
-    if (!target || typeof target !== 'object' || Array.isArray(target)) {
-      throw new Error(`workflow step "${id}" requires target`);
-    }
-    const targetEntityRef =
-      typeof target.entityRef === 'string' && target.entityRef.trim() ? target.entityRef.trim() : entityRef;
-    if (isEntityDenied(targetEntityRef, limits.denyEntities)) {
-      throw new Error(`target entity "${targetEntityRef}" is blocked by the frozen deny list`);
-    }
-    const workflowType = typeof target.workflowType === 'string' ? target.workflowType.trim() : '';
-    const taskQueue = typeof target.taskQueue === 'string' ? target.taskQueue.trim() : '';
-    if (!workflowType || !taskQueue) {
-      throw new Error(`workflow step "${id}" target requires workflowType and taskQueue`);
-    }
-    const input = rec.input;
-    if (typeof input !== 'object' || input === null || Array.isArray(input)) {
-      throw new Error(`workflow step "${id}" requires an input object`);
-    }
-    return {
-      kind: 'workflow',
-      id,
-      title,
-      entityRef: targetEntityRef,
-      target: {
-        entityRef: targetEntityRef,
-        workflowType,
-        taskQueue,
-        ...(typeof target.operation === 'string' && target.operation.trim() ? { operation: target.operation.trim() } : {}),
-        ...(typeof target.contractVersion === 'string' && target.contractVersion.trim()
-          ? { contractVersion: target.contractVersion.trim() }
-          : {}),
-        ...(target.contract && typeof target.contract === 'object' ? { contract: target.contract as WorkflowContract } : {}),
-        ...(target.passWorkspaceLease === true ? { passWorkspaceLease: true } : {}),
-      },
-      input: input as Record<string, unknown>,
-      ...(dod ? { dod } : {}),
-      ...(rec.requiresApproval === true ? { requiresApproval: true } : {}),
-      ...(selfAdded ? { selfAdded: true } : {}),
-    };
-  }
-
+  const base = {
+    id,
+    title,
+    ...(entityRef ? { entityRef } : {}),
+    ...(dod ? { dod } : {}),
+    ...(step.requiresApproval === true ? { requiresApproval: true } : {}),
+    ...(selfAdded ? { selfAdded: true } : {}),
+  };
+  if (step.kind === 'agent') return readAgentStep(step, base);
+  if (step.kind === 'workflow') return readWorkflowStep(step, base, limits);
   throw new Error(`step "${id}" kind must be "agent" or "workflow"`);
 }
 
-export function resolvePlanExpiresAt(input: Pick<DelegationWorkflowInput, 'createdAt' | 'planExpiresAt'>, nowMs: number): number {
-  const createdAt =
-    typeof input.createdAt === 'number' && Number.isFinite(input.createdAt) ? input.createdAt : nowMs;
-  const maxDeadline = createdAt + DEFAULT_PLAN_TTL_MS;
-  if (input.planExpiresAt === undefined) return maxDeadline;
-  const parsed =
-    typeof input.planExpiresAt === 'number'
-      ? input.planExpiresAt
-      : typeof input.planExpiresAt === 'string'
-        ? Date.parse(input.planExpiresAt)
-        : Number.NaN;
+function refuseDeniedEntity(entityRef: string | undefined, limits: DelegationLimits): void {
+  if (isEntityDenied(entityRef, limits.denyEntities)) {
+    throw new Error(`target entity "${entityRef}" is blocked by the frozen deny list`);
+  }
+}
+
+function readAgentStep(step: JsonObject, base: DelegationStepBase): DelegationAgentStep {
+  const instructions = readText(step.instructions);
+  if (!instructions) throw new Error(`agent step "${base.id}" requires non-empty instructions`);
+  const { role = 'coder', verifyCommands } = step;
+  if (role !== 'researcher' && role !== 'coder') {
+    throw new Error(`agent step "${base.id}" role must be "researcher" or "coder"`);
+  }
+  const repo = readText(step.repo);
+  const baseBranch = readText(step.baseBranch);
+  const verifyCwd = readText(step.verifyCwd);
+  return {
+    ...base,
+    kind: 'agent',
+    instructions,
+    role,
+    ...(repo ? { repo } : {}),
+    ...(baseBranch ? { baseBranch } : {}),
+    ...(Array.isArray(verifyCommands)
+      ? { verifyCommands: verifyCommands.filter((item): item is string => readText(item) !== undefined) }
+      : {}),
+    ...(verifyCwd ? { verifyCwd } : {}),
+  };
+}
+
+function readWorkflowStep(step: JsonObject, base: DelegationStepBase, limits: DelegationLimits): DelegationWorkflowStep {
+  const { id } = base;
+  const { input, target } = step;
+  if (!base.entityRef) throw new Error(`workflow step "${id}" requires entityRef`);
+  if (!isRecord(target)) throw new Error(`workflow step "${id}" requires target`);
+  const entityRef = readText(target.entityRef) ?? base.entityRef;
+  refuseDeniedEntity(entityRef, limits);
+  const workflowType = readText(target.workflowType);
+  const taskQueue = readText(target.taskQueue);
+  if (!workflowType || !taskQueue) {
+    throw new Error(`workflow step "${id}" target requires workflowType and taskQueue`);
+  }
+  if (!isRecord(input)) throw new Error(`workflow step "${id}" requires an input object`);
+  const operation = readText(target.operation);
+  const contractVersion = readText(target.contractVersion);
+  const { contract } = target;
+  return {
+    ...base,
+    kind: 'workflow',
+    entityRef,
+    target: {
+      entityRef,
+      workflowType,
+      taskQueue,
+      ...(operation ? { operation } : {}),
+      ...(contractVersion ? { contractVersion } : {}),
+      ...(contract && typeof contract === 'object' ? { contract: contract as WorkflowContract } : {}),
+      ...(target.passWorkspaceLease === true ? { passWorkspaceLease: true } : {}),
+    },
+    input,
+  };
+}
+
+/** A plan is valid for at most 8 hours after it was created. */
+export function resolvePlanExpiresAt(
+  { createdAt, planExpiresAt }: Pick<DelegationWorkflowInput, 'createdAt' | 'planExpiresAt'>,
+  nowMs: number,
+): number {
+  const created = typeof createdAt === 'number' && Number.isFinite(createdAt) ? createdAt : nowMs;
+  const maxDeadline = created + DEFAULT_PLAN_TTL_MS;
+  if (planExpiresAt === undefined) return maxDeadline;
+  const parsed = typeof planExpiresAt === 'string' ? Date.parse(planExpiresAt) : planExpiresAt;
   if (!Number.isFinite(parsed)) {
     throw new Error('planExpiresAt must be a valid timestamp or ISO-8601 date string');
   }

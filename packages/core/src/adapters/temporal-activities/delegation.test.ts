@@ -3,18 +3,18 @@ import { existsSync, readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { resolveContractOperation, validateJsonSchema } from '../domain/contracts/contractValidator';
-import type { DelegationFinalResult, WorkflowContract } from '../delegationTypes';
+import { resolveContractOperation, validateJsonSchema } from '../../domain/contracts/contractValidator';
+import type { DelegationFinalResult, WorkflowContract } from '../../domain/delegation/types';
 import {
   createDelegationActivities,
   createDelegationAddStepHandler,
   parseDelegationConfig,
-} from './delegationActivities';
-import { McpGateway } from '../adapters/mcp/gateway';
-import { decryptTicket, encryptTicket, readJwtSub } from '../adapters/token-exchange/ticket';
-import { TokenExchangeService, type TokenExchangeAdapter } from '../adapters/token-exchange/tokenExchangeService';
-import { LlmProxy } from '../adapters/http/orchestratorHttpServer';
-import { createMemoryOrchestratorStores } from '../adapters/store-memory/memoryStores';
+} from './delegation';
+import { McpGateway } from '../mcp/gateway';
+import { decryptTicket, encryptTicket, readJwtSub } from '../token-exchange/ticket';
+import { TokenExchangeService, type TokenExchangeAdapter } from '../token-exchange/tokenExchangeService';
+import { LlmProxy } from '../http/orchestratorHttpServer';
+import { createMemoryOrchestratorStores } from '../store-memory/memoryStores';
 
 const KEY = Buffer.alloc(32, 0x42);
 
@@ -355,7 +355,7 @@ test('deliverDelegationResult enforces owner-only identity (run initiator + JWT 
 });
 
 test('runtime JSON Schema contract validator checks code-agent and delegation contracts', () => {
-  const repoRoot = join(__dirname, '..', '..', '..', '..');
+  const repoRoot = join(__dirname, '..', '..', '..', '..', '..');
   const codeAgentContract = JSON.parse(
     readFileSync(join(repoRoot, 'contracts', 'code-agent.contract.json'), 'utf8'),
   ) as WorkflowContract;
@@ -821,7 +821,7 @@ function parseSimpleYamlDoc(text: string): unknown {
 }
 
 test('examples/backstage/entities.yaml contracts stay aligned with contracts/*.contract.json and dist excludes test workflows', () => {
-  const repoRoot = join(__dirname, '..', '..', '..', '..');
+  const repoRoot = join(__dirname, '..', '..', '..', '..', '..');
   const codeAgentJson = JSON.parse(
     readFileSync(join(repoRoot, 'contracts', 'code-agent.contract.json'), 'utf8'),
   ) as Record<string, unknown>;

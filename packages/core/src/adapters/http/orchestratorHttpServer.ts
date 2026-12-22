@@ -3,8 +3,7 @@ import type { RunKeyRecord, RunKeyStore } from '../../domain/ledger/ports';
 import { DEFAULT_MAX_PATCH_BYTES, type PatchRef } from '../../domain/shared/constants';
 import { isRecord } from '../../domain/shared/record';
 import { isWorkspaceId } from '../../domain/workspace/types';
-// TODO(refactor): use the add-step use case in the delegation commit
-import { DelegationStepRequestError, type DelegationAddStepHandler } from '../../orchestrator/delegationActivities';
+import { DelegationStepRequestError, type DelegationAddStepHandler } from '../../usecases/delegation/addStep';
 import { createStaticLlmAuthProvider, type LlmAuthProvider } from '../llm-client/llmAuth';
 import type { McpGateway } from '../mcp/gateway';
 import { MemoryRunKeyStore } from '../store-memory/memoryStores';

@@ -3,26 +3,35 @@ import { ORCHESTRATOR_QUEUE } from './domain/shared/constants';
 import type { CodeAgentResult } from './domain/shared/coderResult';
 import { runCodeAgentWorkflow } from './adapters/temporal-workflow/codeAgentEntry';
 import { waitRuntime } from './adapters/temporal-workflow/workflowBindings';
-import { runDelegationWorkflow, type InvokeTargetFn } from './delegation';
-import type { DelegationFinalResult, DelegationWorkflowInput, UserQuotaState, UserQuotaWorkflowInput } from './delegationTypes';
-import type { OrchestratorActivities } from './orchestrator/activities';
+import { runDelegationWorkflow, type InvokeTargetFn } from './adapters/temporal-workflow/delegationEntry';
+import { userQuotaWorkflow } from './adapters/temporal-workflow/userQuotaEntry';
+import type {
+  DelegationFinalResult,
+  DelegationWorkflowInput,
+  UserQuotaState,
+  UserQuotaWorkflowInput,
+} from './domain/delegation/types';
+import type { OrchestratorActivities } from './usecases/ports/orchestratorActivities';
 import type { SandboxProvider } from './usecases/ports/sandboxProvider';
-import { userQuotaWorkflow } from './userQuota';
 
 export type { CodeAgentResult, DelegationFinalResult, DelegationWorkflowInput, UserQuotaState, UserQuotaWorkflowInput };
-export { humanAnswer, pendingQuestion, pendingReauth, reauth, stopRun } from './adapters/temporal-workflow/messages';
 export {
   addStep,
   appendMessage,
   approveStep,
   cancelQuotaRequest,
   delegationStatus,
+  humanAnswer,
+  pendingQuestion,
+  pendingReauth,
   quotaSlotGranted,
   quotaState,
+  reauth,
   releaseQuotaSlot,
   requestQuotaSlot,
   stopDelegation,
-} from './delegationTypes';
+  stopRun,
+} from './adapters/temporal-workflow/messages';
 export { userQuotaWorkflow };
 
 export type SandboxProviderFactory = (deps: {

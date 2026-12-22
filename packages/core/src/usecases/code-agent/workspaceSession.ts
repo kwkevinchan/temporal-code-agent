@@ -7,7 +7,7 @@ import {
 } from '../../domain/workspace/types';
 import type { LeasedWorkspace, OrchestratorActivities } from '../ports/orchestratorActivities';
 import type { SandboxHandle, SandboxProvider } from '../ports/sandboxProvider';
-import { waitLeaseRenewMs, waitLeaseTtlMs } from '../workspace/leaseMath';
+import { activityLeaseFor, waitLeaseRenewMs, waitLeaseTtlMs } from '../workspace/leaseMath';
 
 export type WorkspaceActivities = Partial<
   Pick<
@@ -161,11 +161,9 @@ export class WorkspaceSession {
     return waitLeaseRenewMs(this.waitTtlMs, this.leaseHeartbeatMs);
   }
 
-  /** What sandbox activities need to renew the lease themselves. */
   activityLease(runKey: string | undefined): WorkspaceActivityLease | undefined {
     const { heartbeatUrl, leaseId, leaseHeartbeatMs } = this;
-    if (!heartbeatUrl || !leaseId || !runKey) return undefined;
-    return { heartbeatUrl, leaseId, runKey, intervalMs: leaseHeartbeatMs };
+    return activityLeaseFor({ heartbeatUrl, leaseId, leaseHeartbeatMs }, runKey);
   }
 
   /** Uploads and commits a chain-end snapshot. A delegated lease leaves that to the parent. */

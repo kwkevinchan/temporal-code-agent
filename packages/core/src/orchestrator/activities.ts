@@ -22,7 +22,7 @@ import {
   createDelegationActivities,
   INTERNAL_CHILD_GRANT_PREFIX,
   type DelegationActivitiesDeps,
-} from './delegationActivities';
+} from '../adapters/temporal-activities/delegation';
 
 export type * from '../usecases/ports/orchestratorActivities';
 

@@ -8,7 +8,7 @@ import {
   upsertSearchAttributes,
 } from '@temporalio/workflow';
 import { WorkflowFailure } from '../../domain/shared/workflowFailure';
-import type { WaitRuntime } from '../../usecases/ports/workflowRuntime';
+import type { DelegationRuntime, WaitRuntime } from '../../usecases/ports/workflowRuntime';
 
 /** Temporal only ends a workflow, or refuses an update, on its own failure types. */
 export function toTemporalFailure(error: unknown): unknown {
@@ -28,21 +28,30 @@ function withTemporalFailures<A extends unknown[], R>(fn: (...args: A) => R): (.
   };
 }
 
+/** Lets use cases register handlers by message name and refuse updates with a `WorkflowFailure`. */
+export function bindSetHandler(register: typeof setHandler = setHandler): DelegationRuntime['setHandler'] {
+  // The SDK types tie a handler to its message definition. Use cases only name the message.
+  const registerByName = register as DelegationRuntime['setHandler'];
+  return (def, handler, options) => {
+    const validator = options?.validator;
+    registerByName(def, withTemporalFailures(handler), validator && { validator: withTemporalFailures(validator) });
+  };
+}
+
+export const setMessageHandler = bindSetHandler();
+
+/** Like Temporal's `condition`, but also returns true for a wait without a timeout. */
+export async function conditionMet(fn: () => boolean, timeoutMs?: number): Promise<boolean> {
+  if (timeoutMs !== undefined) return condition(fn, timeoutMs);
+  await condition(fn);
+  return true;
+}
+
 export const waitRuntime: WaitRuntime = {
   patched,
   upsertSearchAttributes,
-  setHandler: (def, handler, options) => {
-    const register = setHandler as WaitRuntime['setHandler'];
-    const validator = options?.validator;
-    register(def, withTemporalFailures(handler), validator && { validator: withTemporalFailures(validator) });
-  },
-  condition: async (fn, timeout) => {
-    if (timeout === undefined) {
-      await condition(fn);
-      return true;
-    }
-    return condition(fn, timeout);
-  },
+  setHandler: setMessageHandler,
+  condition: conditionMet,
   sleep: ms => sleep(ms),
   log,
 };

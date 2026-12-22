@@ -4,8 +4,7 @@ import type { McpCallLogStore, McpCallOutcome, RepoGrantStore, RunKeyRecord, Run
 import { redactForLog, redactText } from '../../domain/security/redact';
 import { renderToolContent, UNTRUSTED_NOTICE } from '../../domain/security/untrustedWrap';
 import { isRecord } from '../../domain/shared/record';
-// TODO(refactor): use the add-step use case in the delegation commit
-import type { DelegationAddStepHandler } from '../../orchestrator/delegationActivities';
+import type { DelegationAddStepHandler } from '../../usecases/delegation/addStep';
 import type { TokenExchangeAdapter, UpstreamTokenResult } from '../../usecases/ports/tokenExchange';
 import { repoAccessEnabled } from '../env-config/repoAllowlistEnv';
 import { REPO_ACCESS_TOOL, REQUEST_REPO_ACCESS_TOOL, requestRepoAccess } from '../repo-access/repoAccess';

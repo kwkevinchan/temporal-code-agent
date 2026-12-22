@@ -1,7 +1,7 @@
 import { noChangesResult, type CodeAgentResult } from '../../domain/shared/coderResult';
 import type { AgentResult, PatchRef } from '../../domain/shared/constants';
+import { messageOf } from '../../domain/shared/errorMessage';
 import type { PushResult } from '../ports/orchestratorActivities';
-import { messageOf } from './humanWaits';
 import type { CodeAgentRun } from './runState';
 import { pushedSummary, verifyFailedSummary, type Artifact } from './runText';
 

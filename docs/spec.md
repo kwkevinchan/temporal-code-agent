@@ -259,7 +259,7 @@ Execute multi-step plans mixing sandbox `agent` steps and child Temporal `workfl
    - **Guardrail Tests**:
      - [packages/sandbox-sts/src/replay.test.ts](../packages/sandbox-sts/src/replay.test.ts) (`delegation-multistep-full.json`, `delegation-circuit-breaker-and-stop.json`, `delegation-stopped.json`, `user-quota-fifo-queue.json`).
      - [packages/core/test/workflows-and-json-contracts.contract.test.mjs](../packages/core/test/workflows-and-json-contracts.contract.test.mjs) and [packages/core/test/activities.contract.test.mjs](../packages/core/test/activities.contract.test.mjs) (including `deliverDelegationResult rejects non-JWT or sub-less exchanged token with DelegationOwnerMismatch`).
-     - `packages/core/src/delegation.temporal.test.ts` and `packages/core/src/orchestrator/delegationActivities.test.ts`.
+     - `packages/core/src/adapters/temporal-workflow/delegation.temporal.test.ts` and `packages/core/src/adapters/temporal-activities/delegation.test.ts`.
 
 ---
 

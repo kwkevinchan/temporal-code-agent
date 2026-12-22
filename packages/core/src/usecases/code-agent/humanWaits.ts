@@ -1,6 +1,7 @@
 import type { CodeAgentResult } from '../../domain/shared/coderResult';
 import { DEFAULT_WAIT_TICK_MS } from '../../domain/shared/constants';
 import { parseApprovalReply } from '../../domain/security/approvalDecision';
+import { messageOf } from '../../domain/shared/errorMessage';
 import type { WaitRuntime } from '../ports/workflowRuntime';
 import type { CodeAgentRun } from './runState';
 import {
@@ -300,8 +301,4 @@ function decisionFrom(wait: Exclude<SharedWaitOutcome<HumanAnswer>, { status: 's
   if (wait.status === 'timeout') return { decision: 'reject', reason: APPROVAL_TIMEOUT_REASON };
   const { answer, answeredBy } = wait.answer;
   return { ...parseApprovalReply(answer), ...(answeredBy ? { answeredBy } : {}) };
-}
-
-export function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

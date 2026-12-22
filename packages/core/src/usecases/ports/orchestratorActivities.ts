@@ -1,15 +1,10 @@
 import type { PatchRef, RunKey } from '../../domain/shared/constants';
 import type { VerifiedGrant, VerifyGrantInput } from './grantVerifier';
-// TODO(refactor): migrate in subsequent layer commit
-import type { DelegationTarget } from '../../delegationTypes';
-// TODO(refactor): migrate in subsequent layer commit
 import type {
-  AcceptDelegationAuthArgs,
-  DeliverDelegationResultArgs,
-  DeliverDelegationResultOutput,
-  PrepareChildDelegationArgs,
-  PrepareChildDelegationResult,
-} from '../../orchestrator/delegationActivities';
+  DelegationFinalResult,
+  DelegationResultDeliveryConfig,
+  DelegationTarget,
+} from '../../domain/delegation/types';
 import type { TicketTrigger } from './tokenExchange';
 import type { RepoAccessView, WriteApprovalDecision, WriteApprovalView } from '../../domain/security/approvalRecords';
 import type { BundleDownloadStore, RepoGrantStore } from '../../domain/ledger/ports';
@@ -154,6 +149,43 @@ export type LeasedWorkspace = {
   leaseTtlMs: number;
   maxSnapshotBytes: number;
   snapshotUrl?: string;
+};
+
+export type AcceptDelegationAuthArgs = {
+  runId: string;
+  workflowId: string;
+  verified: boolean;
+  owner: string;
+  /** JWE compact ciphertext containing the offline refresh token (never plaintext). */
+  ticket?: string;
+  maxTokens: number;
+  ttlSeconds: number;
+};
+
+export type PrepareChildDelegationArgs = {
+  parentRunId: string;
+  childWorkflowId: string;
+  owner: string;
+  approvedBy?: string;
+  verified: boolean;
+};
+
+export type PrepareChildDelegationResult = {
+  grant?: string;
+  ticket?: string;
+};
+
+export type DeliverDelegationResultArgs = {
+  runId: string;
+  owner: string;
+  delivery: DelegationResultDeliveryConfig;
+  result: DelegationFinalResult;
+};
+
+export type DeliverDelegationResultOutput = {
+  delivered: boolean;
+  statusCode?: number;
+  error?: string;
 };
 
 export interface OrchestratorActivities {

@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { TestWorkflowEnvironment } from '@temporalio/testing';
 import { bundleWorkflowCode, Worker, type WorkflowBundleWithSourceMap } from '@temporalio/worker';
-import { ORCHESTRATOR_QUEUE, type AgentResult, type PrepareInput, type RunAgentInput, type SnapshotWorkspaceInput, type SnapshotWorkspaceResult, type VerifyInput, type VerifyResult } from './domain/shared/constants';
+import { ORCHESTRATOR_QUEUE, type AgentResult, type PrepareInput, type RunAgentInput, type SnapshotWorkspaceInput, type SnapshotWorkspaceResult, type VerifyInput, type VerifyResult } from '../../domain/shared/constants';
 import {
   addStep,
   appendMessage,
@@ -16,21 +16,21 @@ import {
   type DelegationFinalResult,
   type DelegationWorkflowInput,
   type WorkflowContract,
-} from './delegationTypes';
-import { orchestratorActivities } from './orchestrator/activities';
+} from './delegationTypesEntry';
+import { orchestratorActivities } from '../../orchestrator/activities';
 import {
   createDelegationAddStepHandler,
   createTemporalQuotaClient,
   parseDelegationConfig,
-} from './orchestrator/delegationActivities';
-import { withReplayProtection, type GrantVerifier } from './adapters/grant/grantEnv';
-import { McpGateway } from './adapters/mcp/gateway';
-import { encryptTicket } from './adapters/token-exchange/ticket';
-import { TokenExchangeService, type TokenExchangeAdapter } from './adapters/token-exchange/tokenExchangeService';
-import { LlmProxy } from './adapters/http/orchestratorHttpServer';
-import { createMemoryOrchestratorStores } from './adapters/store-memory/memoryStores';
-import { WorkspaceService } from './adapters/env-config/workspaceEntry';
-import type { SandboxHandle } from './usecases/ports/sandboxProvider';
+} from '../temporal-activities/delegation';
+import { withReplayProtection, type GrantVerifier } from '../grant/grantEnv';
+import { McpGateway } from '../mcp/gateway';
+import { encryptTicket } from '../token-exchange/ticket';
+import { TokenExchangeService, type TokenExchangeAdapter } from '../token-exchange/tokenExchangeService';
+import { LlmProxy } from '../http/orchestratorHttpServer';
+import { createMemoryOrchestratorStores } from '../store-memory/memoryStores';
+import { WorkspaceService } from '../env-config/workspaceEntry';
+import type { SandboxHandle } from '../../usecases/ports/sandboxProvider';
 
 const EXCHANGE_KEY = Buffer.alloc(32, 0x55);
 
@@ -99,7 +99,7 @@ let workflowBundle: WorkflowBundleWithSourceMap;
 
 before(async () => {
   workflowBundle = await bundleWorkflowCode({
-    workflowsPath: require.resolve('../test/delegationWorkflows.js'),
+    workflowsPath: require.resolve('../../../test/delegationWorkflows.js'),
   });
 });
 
@@ -1036,7 +1036,7 @@ test('Temporal time-skipping: per-user FIFO quota (max 2 concurrent, cancel whil
 });
 
 test('delegationWorkflow -> real codeAgentWorkflow child handoff: contract validation, replay-protected verifyGrant, acceptTicket, verifyWorkspaceLease, and child toolCalls reporting', async () => {
-  const repoRoot = join(__dirname, '..', '..', '..');
+  const repoRoot = join(__dirname, '..', '..', '..', '..', '..');
   const codeAgentContract = JSON.parse(
     readFileSync(join(repoRoot, 'contracts', 'code-agent.contract.json'), 'utf8'),
   ) as WorkflowContract;

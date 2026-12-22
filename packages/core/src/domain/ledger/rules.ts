@@ -77,3 +77,11 @@ export function asStringRecord(value: unknown): Record<string, unknown> {
 export function normalizeRunTrigger(value: unknown): RunTrigger {
   return value === 'user' || value === 'model' ? value : 'automatic';
 }
+
+/** True when a run row exists and does not have `owner` as its verified initiator. */
+export function hasOtherOwner(
+  record: { verified: boolean; initiator: string | null } | undefined,
+  owner: string,
+): boolean {
+  return record !== undefined && (!record.verified || record.initiator !== owner);
+}
