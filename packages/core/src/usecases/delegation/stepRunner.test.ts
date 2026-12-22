@@ -2,7 +2,7 @@ import { strict as assert } from 'node:assert';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { test } from 'node:test';
 import type { CancelScope, DelegationRuntime } from '../ports/workflowRuntime';
-import type { DelegationDeps } from './delegationRun';
+import { AGENT_STEP_LIMITS_PATCH, type DelegationDeps } from './delegationRun';
 import { runDelegation } from './runDelegation';
 import { BILL_ONCE_PATCH } from './stepRunner';
 
@@ -227,7 +227,7 @@ for (const { name, scenario, now, before, status, reason, steps } of cases) {
     test(`billing ${patched ? 'with' : 'without'} the patch: ${name}`, async () => {
       const { billing, patches, result } = await runOneStep({ ...scenario, patched });
       assert.deepEqual(billing, patched ? now : before);
-      assert.deepEqual(patches, [BILL_ONCE_PATCH]);
+      assert.deepEqual(patches, [AGENT_STEP_LIMITS_PATCH, BILL_ONCE_PATCH]);
       assert.equal(result.status, status);
       assert.equal(result.reason, reason);
       assert.deepEqual(

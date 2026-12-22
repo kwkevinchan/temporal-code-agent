@@ -1,3 +1,4 @@
+import Ajv from 'ajv';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -93,6 +94,25 @@ test('code-agent.contract.json v1.0.0 validates execute inputs and outputs', () 
   });
   assert.equal(invalidOutputResult.valid, false);
   assert.ok(invalidOutputResult.errors.length > 0);
+});
+
+test('code-agent.contract.json requires a repository unless the workspace is scratch', () => {
+  const { inputSchema } = resolveContractOperation(loadContract('code-agent.contract.json'), 'execute');
+  const accepts = new Ajv({ allErrors: true }).compile(inputSchema);
+  const base = { role: 'coder', workspaceKey: 'demo', spec: 'Add a unit test' };
+  const cases = [
+    [{ ...base, repo: 'org/repo', baseBranch: 'main' }, true],
+    [{ ...base, workspace: { scratch: true } }, true],
+    [base, false],
+    [{ ...base, repo: 'org/repo' }, false],
+    [{ ...base, workspace: { scratch: false } }, false],
+    [{ ...base, workspace: {} }, false],
+  ];
+  for (const [input, expected] of cases) {
+    assert.equal(accepts(input), expected, JSON.stringify(input));
+    // The runtime validator ignores `anyOf`, so a running workflow accepts what it accepted before.
+    assert.deepEqual(validateJsonSchema(inputSchema, input), { valid: true });
+  }
 });
 
 test('delegation.contract.json v1.0.0 validates execute inputs and outputs', () => {

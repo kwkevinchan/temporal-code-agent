@@ -84,8 +84,10 @@ function checkNewStep(run: DelegationRun, payload: AddStepInput): void {
   }
 }
 
-function addStep({ plan, steps }: DelegationRun, payload: AddStepInput): AddStepResult {
+function addStep({ limitsCoverAgentStepsOnly, plan, steps }: DelegationRun, payload: AddStepInput): AddStepResult {
   const step = parseSelfAddedStep(payload.step, plan.limits);
+  // A workflow can write outside the sandbox, and nobody saw this step when the plan was confirmed.
+  if (limitsCoverAgentStepsOnly && step.kind === 'workflow') step.requiresApproval = true;
   steps.push(step);
   return { accepted: true, stepId: step.id, totalSteps: steps.length };
 }

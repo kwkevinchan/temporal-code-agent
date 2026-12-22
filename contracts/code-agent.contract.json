@@ -7,6 +7,19 @@
       "inputSchema": {
         "type": "object",
         "required": ["role", "workspaceKey", "spec"],
+        "anyOf": [
+          { "required": ["repo", "baseBranch"] },
+          {
+            "required": ["workspace"],
+            "properties": {
+              "workspace": {
+                "type": "object",
+                "required": ["scratch"],
+                "properties": { "scratch": { "const": true } }
+              }
+            }
+          }
+        ],
         "additionalProperties": false,
         "properties": {
           "role": {
@@ -18,15 +31,18 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 63,
-            "pattern": "^[a-z0-9][a-z0-9-]{0,62}$"
+            "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+            "description": "A short English slug for the task, for example `fix-login-redirect`. Make one up; do not ask the user for it."
           },
           "repo": {
             "type": "string",
-            "minLength": 1
+            "minLength": 1,
+            "description": "Repository to work in, as `owner/name`. Required together with `baseBranch`, unless `workspace.scratch` is true."
           },
           "baseBranch": {
             "type": "string",
-            "minLength": 1
+            "minLength": 1,
+            "description": "Existing branch to start from. The pull or merge request targets it."
           },
           "spec": {
             "type": "string",

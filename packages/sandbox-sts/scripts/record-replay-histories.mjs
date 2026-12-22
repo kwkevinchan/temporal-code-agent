@@ -210,6 +210,17 @@ const REQUIRED_ACTIVITIES_BY_FIXTURE = {
     'revokeDelegationAuth',
     'releaseQuotaSlot',
   ],
+  'delegation-agent-step-limits.json': [
+    'verifyGrant',
+    'createWorkspace',
+    'prepareChildDelegation',
+    'heartbeatWorkspaceLease',
+    'extendDelegationRunExpiry',
+    'runAgent',
+    'revokeRunKey',
+    'snapshotWorkspace',
+    'releaseWorkspaceLease',
+  ],
   'delegation-circuit-breaker-and-stop.json': [
     'verifyGrant',
     'requestQuotaSlot',
@@ -292,7 +303,11 @@ function assertRequiredActivities(filename, plainHistory) {
   return { eventCount: (plainHistory.events ?? []).length, scheduledCount: scheduled.size, requiredCount: required.length };
 }
 
+/** Names on the command line limit what is written: old histories must keep the markers they were recorded with. */
+const ONLY = process.argv.slice(2);
+
 function writeHistory(filename, rawHistory) {
+  if (ONLY.length > 0 && !ONLY.includes(filename)) return;
   const History = temporal.api.history.v1.History;
   const plain = History.toObject(rawHistory, {
     bytes: String,
@@ -1361,6 +1376,69 @@ async function recordAll() {
         assert.equal(result.status, 'stopped');
         assert.equal(result.reason, 'operator requested stop');
         writeHistory('delegation-stopped.json', await handle.fetchHistory());
+      },
+    );
+
+    // 14. delegation-agent-step-limits.json
+    await withWorkers(
+      env,
+      client,
+      workflowBundle,
+      {
+        upsertSearchAttributes: hasSearchAttributes,
+        onRunAgent: (_q, input) => ({
+          summary: 'agent ok',
+          artifacts: [],
+          sessionId: 'ses_replay_001',
+          ...(input.spec.includes('ask first') ? { question: 'Which module?' } : {}),
+        }),
+      },
+      async () => {
+        const childStep = (id, role, spec) => ({
+          id,
+          title: 'Run child codeAgentWorkflow',
+          kind: 'workflow',
+          entityRef: 'component:default/code-agent',
+          dod: 'The child answers',
+          target: {
+            entityRef: 'component:default/code-agent',
+            workflowType: 'codeAgentWorkflow',
+            taskQueue: ORCHESTRATOR_QUEUE,
+          },
+          input: { role, workspaceKey: 'billing', repo: REPO, baseBranch: BASE_BRANCH, spec },
+        });
+        const workflowId = 'wf-rec-14-delegation-limits';
+        const handle = await client.start('delegationWorkflow', {
+          taskQueue: ORCHESTRATOR_QUEUE,
+          workflowId,
+          args: [
+            {
+              delegationId: 'del-limits-14',
+              owner: OWNER,
+              workspaceKey: 'billing',
+              brief: { instructions: 'Wait for a child, then continue' },
+              delegation: { grant: 'grant-14', requestedBy: OWNER, approvedBy: OWNER },
+              quota: { exempt: true },
+              steps: [
+                childStep('step-1', 'coder', 'ask first'),
+                { id: 'step-2', title: 'Continue', kind: 'agent', role: 'researcher', instructions: 'Continue' },
+              ],
+            },
+          ],
+        });
+        const child = client.getHandle(`${workflowId}/step-1-step-1`);
+        while (!(await child.describe().catch(() => undefined))) await new Promise(r => setTimeout(r, 25));
+        await waitForQuery(child, 'pendingQuestion', p => p?.reason === 'agent_question');
+        await handle.executeUpdate('addStep', { args: [{ step: childStep('step-3', 'researcher', 'summarize') }] });
+        // Pass one renewal of the parent's lease while the child waits, then end the child.
+        await env.sleep(11 * 60 * 1000);
+        await child.executeUpdate('stopRun', { args: [{ reason: 'not needed', stoppedBy: OWNER }] });
+        await waitForQuery(handle, 'delegationStatus', s => s?.waitingForApproval?.stepId === 'step-3');
+        await handle.executeUpdate('approveStep', { args: [{ stepId: 'step-3', decision: 'approve' }] });
+        const res = await handle.result();
+        assert.equal(res.status, 'completed');
+        assert.deepEqual(res.steps.map(s => s.status), ['failed', 'completed', 'completed']);
+        writeHistory('delegation-agent-step-limits.json', await handle.fetchHistory());
       },
     );
   } finally {

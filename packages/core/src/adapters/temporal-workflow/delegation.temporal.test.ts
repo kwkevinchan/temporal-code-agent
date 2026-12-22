@@ -727,7 +727,213 @@ test('delegationWorkflow: circuit breaker trips at 3 consecutive failures and re
   });
 });
 
-test('delegationWorkflow: enforces 10-step cap, 100k token budget, 40 tool call budget, and workspace_lost', async () => {
+test('delegationWorkflow: agent steps stop the chain at 100k tokens and at 40 tool calls', async () => {
+  const run = (workflowId: string, options: Parameters<typeof withWorker>[0]) =>
+    withWorker(options, async ({ env, taskQueue }) => {
+      const input: DelegationWorkflowInput = {
+        owner: 'user:default/alice',
+        workspaceKey: 'alice',
+        brief: { instructions: 'budget' },
+        quota: { exempt: true },
+        steps: [
+          { id: 's1', title: 'heavy', kind: 'agent', instructions: 'work' },
+          { id: 's2', title: 'never', kind: 'agent', instructions: 'work' },
+        ],
+      };
+      const result: DelegationFinalResult = await env.client.workflow.execute('delegationWorkflow', {
+        taskQueue,
+        workflowId,
+        args: [input],
+      });
+      return result;
+    });
+  const [tokens, calls] = await Promise.all([
+    run('wf-token-budget-1', { revokeTokensPerCall: 100_000 }),
+    run('wf-tool-budget-1', { toolCallsPerRun: () => 40 }),
+  ]);
+  assert.equal(tokens.status, 'failed');
+  assert.equal(tokens.reason, 'token_budget_exceeded');
+  assert.equal(tokens.steps.length, 1);
+  assert.equal(calls.status, 'failed');
+  assert.equal(calls.reason, 'tool_call_budget_exceeded');
+  assert.equal(calls.steps.length, 1);
+});
+
+/** A step that runs `echoChildWorkflow`. */
+function echoStep(id: string, input: Record<string, unknown> = {}): DelegationWorkflowInput['steps'][number] {
+  const entityRef = 'temporalworkflow:default/echo';
+  const target = { entityRef, workflowType: 'echoChildWorkflow', taskQueue: ORCHESTRATOR_QUEUE };
+  return { id, title: id, kind: 'workflow', entityRef, target, input: { label: id, ...input } };
+}
+
+test('delegationWorkflow: a child workflow does not count toward the limits of the chain', async () => {
+  await withWorker({}, async ({ env, taskQueue }) => {
+    const input: DelegationWorkflowInput = {
+      owner: 'user:default/alice',
+      workspaceKey: 'alice',
+      brief: { instructions: 'child over the limits' },
+      quota: { exempt: true },
+      steps: [
+        echoStep('c1', { usedTokens: 150_000, toolCalls: 60 }),
+        { id: 'a1', title: 'agent', kind: 'agent', instructions: 'work' },
+        echoStep('c2'),
+      ],
+    };
+    const result: DelegationFinalResult = await env.client.workflow.execute('delegationWorkflow', {
+      taskQueue,
+      workflowId: 'wf-child-over-limits',
+      args: [input],
+    });
+    assert.equal(result.status, 'completed');
+    assert.equal(result.steps.length, 3);
+    assert.equal(result.usedTokens, 150_100);
+    assert.equal(result.toolCalls, 61);
+  });
+});
+
+test('delegationWorkflow: a child that ended without doing its work fails its step', async () => {
+  await withWorker({}, async ({ env, taskQueue }) => {
+    const run = async (reason: string): Promise<DelegationFinalResult> =>
+      env.client.workflow.execute('delegationWorkflow', {
+        taskQueue,
+        workflowId: `wf-child-${reason}`,
+        args: [
+          {
+            owner: 'user:default/alice',
+            workspaceKey: 'alice',
+            brief: { instructions: 'child reason' },
+            quota: { exempt: true },
+            steps: [echoStep('c1', { reason, usedTokens: 7 })],
+          } satisfies DelegationWorkflowInput,
+        ],
+      });
+    for (const reason of ['human_answer_timeout', 'stopped', 'revision_limit']) {
+      const result = await run(reason);
+      assert.equal(result.status, 'failed', reason);
+      assert.equal(result.reason, 'step_failed');
+      assert.equal(result.steps[0].status, 'failed');
+      assert.equal(result.steps[0].error, `child workflow ended with ${reason}: echo:c1`);
+      assert.equal(result.usedTokens, 7);
+    }
+    assert.equal((await run('no_changes')).status, 'completed');
+  });
+});
+
+test('Temporal time-skipping: a 10h child leaves the workspace, the offline token and the 2h of the agent steps usable', async () => {
+  const owner = 'user:default/alice';
+  const workflowId = 'wf-10h-child';
+  const maxSeconds: number[] = [];
+  await withWorker(
+    {
+      syncTimeWithTemporal: true,
+      onExec: (_handle, input) => {
+        maxSeconds.push(input.maxSeconds);
+        return { summary: 'agent ok', artifacts: [], sessionId: 'ses_chain_1' };
+      },
+    },
+    async ({ env, eventLog, revokedOfflineTokens, stores, syncClock, taskQueue }) => {
+      const startSeconds = Math.floor((await syncClock()) / 1000);
+      const input: DelegationWorkflowInput = {
+        delegationId: workflowId,
+        owner,
+        workspaceKey: 'alice',
+        brief: { instructions: 'long child' },
+        delegation: {
+          requestedBy: owner,
+          ticket: makeOfflineTicket(workflowId, owner, 'SECRET_10H_RT', startSeconds + 72 * 3600),
+        },
+        resultDelivery: { conversationId: 'conv-10h' },
+        quota: { exempt: true },
+        steps: [
+          echoStep('c1', { sleepMs: 10 * 3600_000 }),
+          { id: 'a1', title: 'agent', kind: 'agent', instructions: 'work' },
+        ],
+      };
+      const handle = await env.client.workflow.start('delegationWorkflow', { taskQueue, workflowId, args: [input] });
+      await env.sleep('9 hours');
+      await syncClock();
+      await stores.sweepExpired();
+      const result = (await handle.result()) as DelegationFinalResult;
+      assert.equal(result.status, 'completed');
+      assert.ok(result.executionMs >= 10 * 3600_000);
+      assert.deepEqual(maxSeconds, [1800]);
+      assert.equal(result.resultDelivered, true);
+      assert.ok(eventLog.includes(`deliverHttp:${workflowId}`));
+      assert.ok(revokedOfflineTokens.length >= 1);
+
+      const { events = [] } = await handle.fetchHistory();
+      // The sweep would remove an expired lease, and a lost lease makes these activities fail.
+      assert.equal(events?.filter(event => event.activityTaskFailedEventAttributes).length, 0);
+      await Worker.runReplayHistory({ workflowBundle }, await handle.fetchHistory(), workflowId);
+    },
+  );
+});
+
+test('Temporal time-skipping: a child on the lease of the chain does not shorten it', async () => {
+  const workflowId = 'wf-shared-lease';
+  const owner = 'user:default/alice';
+  await withWorker({ syncTimeWithTemporal: true }, async ctx => {
+    const { env, taskQueue } = ctx;
+    const entityRef = 'temporalworkflow:default/code-agent';
+    const input: DelegationWorkflowInput = {
+      delegationId: workflowId,
+      owner,
+      workspaceKey: 'alice',
+      brief: { instructions: 'shared lease' },
+      quota: { exempt: true },
+      steps: [
+        { id: 'a1', title: 'agent', kind: 'agent', instructions: 'work' },
+        {
+          id: 'c1',
+          title: 'child',
+          kind: 'workflow',
+          entityRef,
+          target: { entityRef, workflowType: 'slowFinishCodeAgentWorkflow', taskQueue, passWorkspaceLease: true },
+          input: { role: 'researcher', workspaceKey: 'alice', spec: 'look' },
+        },
+        { id: 'a2', title: 'agent', kind: 'agent', requiresApproval: true, instructions: 'finish' },
+      ],
+    };
+    const handle = await env.client.workflow.start('delegationWorkflow', { taskQueue, workflowId, args: [input] });
+    const waiting = async () => (await handle.query(delegationStatus)).waitingForApproval?.stepId === 'a2';
+    while (!(await waiting())) {
+      const { status } = await handle.describe();
+      assert.equal(status.name, 'RUNNING');
+      await env.sleep('30 seconds');
+    }
+    await handle.executeUpdate(approveStep, { args: [{ stepId: 'a2', decision: 'approve', decidedBy: owner }] });
+    const result = (await handle.result()) as DelegationFinalResult;
+    assert.equal(result.status, 'completed', JSON.stringify(result.steps));
+    assert.deepEqual(result.steps.map(step => step.status), ['completed', 'completed', 'completed']);
+    assert.equal(ctx.snapshotsTaken, 1);
+    const { events = [] } = await handle.fetchHistory();
+    assert.equal(events?.filter(event => event.activityTaskFailedEventAttributes).length, 0);
+  });
+});
+
+test('Temporal time-skipping: a child that never ends is cancelled after 23h', async () => {
+  await withWorker({}, async ({ env, taskQueue }) => {
+    const workflowId = 'wf-endless-child';
+    const input: DelegationWorkflowInput = {
+      owner: 'user:default/alice',
+      workspaceKey: 'alice',
+      brief: { instructions: 'endless child' },
+      quota: { exempt: true },
+      steps: [echoStep('c1', { waitForCancel: true }), echoStep('c2')],
+    };
+    const handle = await env.client.workflow.start('delegationWorkflow', { taskQueue, workflowId, args: [input] });
+    await env.sleep('22 hours');
+    assert.equal((await handle.query(delegationStatus)).status, 'running');
+    const result = (await handle.result()) as DelegationFinalResult;
+    assert.equal(result.status, 'timed_out');
+    assert.equal(result.reason, 'execution_timeout');
+    assert.equal(result.steps.length, 1);
+    const child = await env.client.workflow.getHandle(`${workflowId}/step-1-c1`).describe();
+    assert.equal(child.status.name, 'CANCELLED');
+  });
+});
+
+test('delegationWorkflow: enforces 10-step cap and workspace_lost', async () => {
   await withWorker({}, async ctx => {
     // 1. >10 steps rejected immediately.
     await assert.rejects(
@@ -755,49 +961,7 @@ test('delegationWorkflow: enforces 10-step cap, 100k token budget, 40 tool call 
       },
     );
 
-    // 2. Token budget (100,000) stops chain before step 2.
-    const wfTokens = await ctx.env.client.workflow.execute('delegationWorkflow', {
-      taskQueue: ctx.taskQueue,
-      workflowId: 'wf-token-budget-1',
-      args: [
-        {
-          owner: 'user:default/alice',
-          workspaceKey: 'alice',
-          brief: { instructions: 'token budget' },
-          quota: { exempt: true },
-          steps: [
-            { id: 't1', title: 'heavy', kind: 'workflow', entityRef: 'temporalworkflow:default/echo', target: { entityRef: 'temporalworkflow:default/echo', workflowType: 'echoChildWorkflow', taskQueue: ctx.taskQueue }, input: { label: 't1', usedTokens: 100_000 } },
-            { id: 't2', title: 'never', kind: 'workflow', entityRef: 'temporalworkflow:default/echo', target: { entityRef: 'temporalworkflow:default/echo', workflowType: 'echoChildWorkflow', taskQueue: ctx.taskQueue }, input: { label: 't2' } },
-          ],
-        } satisfies DelegationWorkflowInput,
-      ],
-    });
-    assert.equal(wfTokens.status, 'failed');
-    assert.equal(wfTokens.reason, 'token_budget_exceeded');
-    assert.equal(wfTokens.steps.length, 1);
-
-    // 3. Tool call budget (40) stops chain before step 2.
-    const wfCalls = await ctx.env.client.workflow.execute('delegationWorkflow', {
-      taskQueue: ctx.taskQueue,
-      workflowId: 'wf-tool-budget-1',
-      args: [
-        {
-          owner: 'user:default/alice',
-          workspaceKey: 'alice',
-          brief: { instructions: 'tool budget' },
-          quota: { exempt: true },
-          steps: [
-            { id: 'm1', title: 'many tools', kind: 'workflow', entityRef: 'temporalworkflow:default/echo', target: { entityRef: 'temporalworkflow:default/echo', workflowType: 'echoChildWorkflow', taskQueue: ctx.taskQueue }, input: { label: 'm1', toolCalls: 40 } },
-            { id: 'm2', title: 'never', kind: 'workflow', entityRef: 'temporalworkflow:default/echo', target: { entityRef: 'temporalworkflow:default/echo', workflowType: 'echoChildWorkflow', taskQueue: ctx.taskQueue }, input: { label: 'm2' } },
-          ],
-        } satisfies DelegationWorkflowInput,
-      ],
-    });
-    assert.equal(wfCalls.status, 'failed');
-    assert.equal(wfCalls.reason, 'tool_call_budget_exceeded');
-    assert.equal(wfCalls.steps.length, 1);
-
-    // 4. workspace_lost immediately fails chain without retrying and names the step.
+    // 2. workspace_lost immediately fails chain without retrying and names the step.
     const wfLost = await ctx.env.client.workflow.execute('delegationWorkflow', {
       taskQueue: ctx.taskQueue,
       workflowId: 'wf-workspace-lost-1',
@@ -823,89 +987,43 @@ test('delegationWorkflow: enforces 10-step cap, 100k token budget, 40 tool call 
   });
 });
 
-test('Temporal time-skipping: 2h execution timer pauses during 10h approval wait, and fires when active execution exceeds 2h', async () => {
-  await withWorker({}, async ctx => {
-    // Part A: 70m active + 10h approval wait + 40m active = 110m (< 2h) -> MUST COMPLETE!
-    const wfPaused = await ctx.env.client.workflow.start('delegationWorkflow', {
-      taskQueue: ctx.taskQueue,
-      workflowId: 'wf-2h-pause-ok',
-      args: [
-        {
-          owner: 'user:default/alice',
-          workspaceKey: 'alice',
-          brief: { instructions: 'pause timer during approval' },
-          quota: { exempt: true },
-          steps: [
-            {
-              id: 'p1',
-              title: '70m step',
-              kind: 'workflow',
-              entityRef: 'temporalworkflow:default/echo',
-              target: { entityRef: 'temporalworkflow:default/echo', workflowType: 'echoChildWorkflow', taskQueue: ctx.taskQueue },
-              input: { label: 'p1', sleepMs: 70 * 60_000 },
-            },
-            {
-              id: 'p2',
-              title: 'approved 40m step',
-              kind: 'workflow',
-              requiresApproval: true,
-              entityRef: 'temporalworkflow:default/echo',
-              target: { entityRef: 'temporalworkflow:default/echo', workflowType: 'echoChildWorkflow', taskQueue: ctx.taskQueue },
-              input: { label: 'p2', sleepMs: 40 * 60_000 },
-            },
-          ],
-        } satisfies DelegationWorkflowInput,
+test('Temporal time-skipping: 2h execution timer pauses during 10h approval wait, and fires when agent steps exceed 2h', async () => {
+  await withWorker({}, async ({ env, taskQueue }) => {
+    const input = (firstMinutes: number, secondMinutes: number, requiresApproval: boolean): DelegationWorkflowInput => ({
+      owner: 'user:default/alice',
+      workspaceKey: 'alice',
+      brief: { instructions: 'execution time' },
+      quota: { exempt: true },
+      steps: [
+        { id: 's1', title: 'first', kind: 'agent', instructions: `takes ${firstMinutes} minutes` },
+        { id: 's2', title: 'second', kind: 'agent', instructions: `takes ${secondMinutes} minutes`, requiresApproval },
       ],
     });
 
-    // Advance 75m so p1 finishes and p2 enters approval wait.
-    await ctx.env.sleep('75 minutes');
-    const waitingSnap = await wfPaused.query(delegationStatus);
-    assert.equal(waitingSnap.waitingForApproval?.stepId, 'p2');
-
-    // Wait 10 HOURS in approval wait — 2h execution timer MUST stay paused!
-    await ctx.env.sleep('10 hours');
-    const stillWaiting = await wfPaused.query(delegationStatus);
-    assert.equal(stillWaiting.status, 'waiting_approval');
-
-    await wfPaused.executeUpdate(approveStep, { args: [{ stepId: 'p2', decision: 'approve' }] });
-    const pausedResult = (await wfPaused.result()) as DelegationFinalResult;
+    // 70m + 10h approval wait + 40m = 110m of execution.
+    const paused = await env.client.workflow.start('delegationWorkflow', {
+      taskQueue,
+      workflowId: 'wf-2h-pause-ok',
+      args: [input(70, 40, true)],
+    });
+    await env.sleep('75 minutes');
+    assert.equal((await paused.query(delegationStatus)).waitingForApproval?.stepId, 's2');
+    await env.sleep('10 hours');
+    assert.equal((await paused.query(delegationStatus)).status, 'waiting_approval');
+    await paused.executeUpdate(approveStep, { args: [{ stepId: 's2', decision: 'approve' }] });
+    const pausedResult = (await paused.result()) as DelegationFinalResult;
     assert.equal(pausedResult.status, 'completed');
     assert.equal(pausedResult.steps.length, 2);
 
-    // Part B: 70m active + 60m active = 130m (> 2h) -> MUST TIME OUT with execution_timeout!
-    const exceededResult = (await ctx.env.client.workflow.execute('delegationWorkflow', {
-      taskQueue: ctx.taskQueue,
+    // 70m + 60m = 130m of execution.
+    const exceeded: DelegationFinalResult = await env.client.workflow.execute('delegationWorkflow', {
+      taskQueue,
       workflowId: 'wf-2h-exceeded',
-      args: [
-        {
-          owner: 'user:default/alice',
-          workspaceKey: 'alice',
-          brief: { instructions: 'exceed 2h active time' },
-          quota: { exempt: true },
-          steps: [
-            {
-              id: 'e1',
-              title: '70m step',
-              kind: 'workflow',
-              entityRef: 'temporalworkflow:default/echo',
-              target: { entityRef: 'temporalworkflow:default/echo', workflowType: 'echoChildWorkflow', taskQueue: ctx.taskQueue },
-              input: { label: 'e1', sleepMs: 70 * 60_000 },
-            },
-            {
-              id: 'e2',
-              title: '60m step',
-              kind: 'workflow',
-              entityRef: 'temporalworkflow:default/echo',
-              target: { entityRef: 'temporalworkflow:default/echo', workflowType: 'echoChildWorkflow', taskQueue: ctx.taskQueue },
-              input: { label: 'e2', waitForCancel: true },
-            },
-          ],
-        } satisfies DelegationWorkflowInput,
-      ],
-    })) as DelegationFinalResult;
-    assert.equal(exceededResult.status, 'timed_out');
-    assert.equal(exceededResult.reason, 'execution_timeout');
+      args: [input(70, 60, false)],
+    });
+    assert.equal(exceeded.status, 'timed_out');
+    assert.equal(exceeded.reason, 'execution_timeout');
+    assert.equal(exceeded.steps.length, 2);
   });
 });
 
@@ -1318,8 +1436,8 @@ test('Temporal: DELEGATION_MAX_CONCURRENT_PER_USER env var takes effect when quo
   });
 });
 
-test('Temporal: interleaved child + agent token accounting accumulates both without undercounting and trips budget', async () => {
-  await withWorker({ revokeTokensSequence: [30_000, 15_000] }, async ctx => {
+test('Temporal: interleaved child + agent token accounting reports both, and the agent steps trip the budget', async () => {
+  await withWorker({ revokeTokensSequence: [70_000, 35_000] }, async ctx => {
     const result = (await ctx.env.client.workflow.execute('delegationWorkflow', {
       taskQueue: ctx.taskQueue,
       workflowId: 'wf-interleaved-tokens',
@@ -1340,14 +1458,14 @@ test('Temporal: interleaved child + agent token accounting accumulates both with
               input: { label: 'c1', usedTokens: 60_000 },
             },
             {
-              id: 'agent-30k',
-              title: 'Agent uses 30k',
+              id: 'agent-70k',
+              title: 'Agent uses 70k',
               kind: 'agent',
               instructions: 'step 2',
             },
             {
-              id: 'agent-15k',
-              title: 'Agent uses 15k (trips 100k)',
+              id: 'agent-35k',
+              title: 'Agent uses 35k (trips 100k)',
               kind: 'agent',
               instructions: 'step 3',
             },
@@ -1366,9 +1484,9 @@ test('Temporal: interleaved child + agent token accounting accumulates both with
     assert.equal(result.reason, 'token_budget_exceeded');
     assert.equal(result.steps.length, 3);
     assert.equal(result.steps[0].usedTokens, 60_000);
-    assert.equal(result.steps[1].usedTokens, 30_000);
-    assert.equal(result.steps[2].usedTokens, 15_000);
-    assert.equal(result.usedTokens, 105_000);
+    assert.equal(result.steps[1].usedTokens, 70_000);
+    assert.equal(result.steps[2].usedTokens, 35_000);
+    assert.equal(result.usedTokens, 165_000);
   });
 });
 
@@ -1724,7 +1842,7 @@ test('Temporal: agent self-added kind:workflow steps resolve target from confirm
     },
     async ctx => {
       proxyUrlRef = ctx.proxyBaseUrl!;
-      const result = (await ctx.env.client.workflow.execute('delegationWorkflow', {
+      const handle = await ctx.env.client.workflow.start('delegationWorkflow', {
         taskQueue: ctx.taskQueue,
         workflowId: 'wf-agent-workflow-target-guard',
         args: [
@@ -1756,7 +1874,13 @@ test('Temporal: agent self-added kind:workflow steps resolve target from confirm
             ],
           } satisfies DelegationWorkflowInput,
         ],
-      })) as DelegationFinalResult;
+      });
+      // Nobody saw the added workflow step when the plan was confirmed, so it waits for approval.
+      while ((await handle.query(delegationStatus)).waitingForApproval?.stepId !== 's3-added-echo') {
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      await handle.executeUpdate(approveStep, { args: [{ stepId: 's3-added-echo', decision: 'approve' }] });
+      const result = (await handle.result()) as DelegationFinalResult;
 
       assert.equal(result.status, 'completed');
       assert.equal(spoofedRejected, true);
@@ -1893,7 +2017,7 @@ test('Temporal: a stop during billing does not run the billing twice, and the hi
         ['revokeRunKey', 'runToolCallCount', 'issueRunKey'],
       );
       assert.equal(events.filter(event => event.activityTaskCancelRequestedEventAttributes).length, 0);
-      assert.equal(events.filter(event => event.markerRecordedEventAttributes).length, 1);
+      assert.equal(events.filter(event => event.markerRecordedEventAttributes).length, 2);
       await Worker.runReplayHistory({ workflowBundle }, history, workflowId);
     },
   );

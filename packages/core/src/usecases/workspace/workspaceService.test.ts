@@ -130,6 +130,16 @@ test('WorkspaceService enforces ownership, busy leases, parent verifyLease, repo
   assert.equal(renewed.expiresAt, clock + 120_000);
   assert.equal(renewed.sandboxQueue, 'agent-sandbox-0');
 
+  // A sandbox renewal, or one by a child on its parent's lease, never shortens a longer TTL. The owner may.
+  const target = { workspaceId: created.workspace.id, owner: 'user:default/alice', leaseId: created.lease.leaseId };
+  const longExpiry = (await service.heartbeatLease({ ...target, leaseTtlMs: 25 * 60_000 })).expiresAt;
+  assert.equal(longExpiry, clock + 25 * 60_000);
+  assert.equal((await service.keepLeaseAlive(target)).expiresAt, longExpiry);
+  assert.equal((await service.heartbeatLease({ ...target, keepLonger: true })).expiresAt, longExpiry);
+  assert.equal((await service.heartbeatLease(target)).expiresAt, clock + 120_000);
+  clock += 60_000;
+  assert.equal((await service.keepLeaseAlive(target)).expiresAt, clock + 120_000);
+
   // 6. Save first snapshot, then attempt oversized snapshot -> snapshot_too_large preserves previous snapshot.
   const snap1Bytes = Buffer.from('gzip-snapshot-v1');
   const afterSnap1 = await service.saveSnapshotBlob({
@@ -711,7 +721,7 @@ test('long 5-minute exec renews workspace lease via sandbox HTTP heartbeat endpo
       },
       heartbeat: async ({ runId, workspaceId, leaseId }) => {
         const owner = await resolveOwner(runId);
-        return service.heartbeatLease({ workspaceId, owner, leaseId });
+        return service.keepLeaseAlive({ workspaceId, owner, leaseId });
       },
     },
   });
@@ -1272,7 +1282,7 @@ test('WORKSPACE_SNAPSHOT_MAX_BYTES > MAX_PATCH_BYTES works end-to-end and proxy 
       },
       heartbeat: async ({ runId, workspaceId, leaseId }) => {
         const owner = await resolveOwner(runId);
-        return service.heartbeatLease({ workspaceId, owner, leaseId });
+        return service.keepLeaseAlive({ workspaceId, owner, leaseId });
       },
     },
   });

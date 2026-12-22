@@ -1,18 +1,25 @@
 import type { DelegationAgentStep, DelegationStep, DelegationStepOutcome, DelegationWorkflowStep } from '../../domain/delegation/types';
 import type { AgentResult } from '../../domain/shared/constants';
+import { messageOf } from '../../domain/shared/errorMessage';
 import { isRecord } from '../../domain/shared/record';
 import type { CancelScope } from '../ports/workflowRuntime';
-import { RUN_KEY_TTL_SECONDS, stepOutcome, type DelegationRun } from './delegationRun';
+import { renewDuringWait, RUN_KEY_TTL_SECONDS, stepOutcome, type DelegationRun } from './delegationRun';
 import { agentStepSpec } from './stepSpec';
 
 const AGENT_STEP_MAX_SECONDS = 1800;
+
+/** Ends a child that never finishes. The sandbox deletes a worktree that was idle for 24 hours. */
+const WORKFLOW_STEP_MAX_MS = 23 * 60 * 60_000;
+
+/** Child results that return normally although the child did not do its work. */
+const UNFINISHED_REASONS = ['human_answer_timeout', 'stopped', 'revision_limit'];
 
 /** Replay marker. A step that was already billed without it keeps the order of `billAgentStep`. */
 export const BILL_ONCE_PATCH = 'delegation-bill-once';
 
 export type StepAttempt = { outcome: DelegationStepOutcome } | { error: unknown; timedOut: boolean; durationMs: number };
 
-/** Runs one step, and cancels it when the execution time of the chain is used up. */
+/** Runs one step, and cancels it when its time is used up. */
 export async function runStep(run: DelegationRun, step: DelegationStep, index: number): Promise<StepAttempt> {
   const { runtime, usage } = run;
   const startedAt = runtime.now();
@@ -21,8 +28,9 @@ export async function runStep(run: DelegationRun, step: DelegationStep, index: n
   const stepScope = runtime.createScope();
   const timerScope = runtime.createScope();
   run.activeStep = stepScope;
+  const ownTimeLimit = run.limitsCoverAgentStepsOnly && step.kind === 'workflow';
   const timer = timerScope.run(async () => {
-    await runtime.sleep(usage.remainingExecutionMs);
+    await runtime.sleep(ownTimeLimit ? WORKFLOW_STEP_MAX_MS : usage.remainingExecutionMs);
     timedOut = true;
     stepScope.cancel();
   });
@@ -44,7 +52,7 @@ export async function runStep(run: DelegationRun, step: DelegationStep, index: n
   }
   timerScope.cancel();
   await timer.catch(() => {});
-  usage.executionMs += elapsedMs();
+  usage.add(step.kind, { executionMs: elapsedMs() });
   run.activeStep = undefined;
   return 'outcome' in attempt ? attempt : { ...attempt, timedOut, durationMs: elapsedMs() };
 }
@@ -185,11 +193,48 @@ async function runWorkflowStep(run: DelegationRun, step: DelegationWorkflowStep,
   if ((run.input.delegation || run.verified) && input.delegation === undefined) {
     input.delegation = await childDelegation(run, workflowId);
   }
-  const output = await run.deps.invokeTarget(target, input, { workflowId });
+  const invoke = () => run.deps.invokeTarget(target, input, { workflowId });
+  const output = await (run.limitsCoverAgentStepsOnly ? keepAliveDuring(run, invoke) : invoke());
   const { summary, usedTokens, toolCalls } = readChildUsage(output);
-  run.usage.tokens += usedTokens;
-  run.usage.toolCalls += toolCalls;
+  run.usage.add('workflow', { tokens: usedTokens, toolCalls });
+  const reason = isRecord(output) ? output.reason : undefined;
+  if (run.limitsCoverAgentStepsOnly && typeof reason === 'string' && UNFINISHED_REASONS.includes(reason)) {
+    throw new Error(`child workflow ended with ${reason}${summary ? `: ${summary}` : ''}`);
+  }
   return { ...(summary ? { summary } : {}), output, usedTokens, toolCalls };
+}
+
+/** Renews the workspace lease and the run row while a child runs, then restores the normal lease TTL. */
+async function keepAliveDuring<T>(run: DelegationRun, work: () => Promise<T>): Promise<T> {
+  const { delegationId, runtime, workspace } = run;
+  const { leaseTtlMs, renewMs } = workspace.waitLease(WORKFLOW_STEP_MAX_MS);
+  const endsAt = runtime.now() + WORKFLOW_STEP_MAX_MS;
+  const renew = () =>
+    renewDuringWait(run, 'a workflow step', { leaseTtlMs, remainingMs: Math.max(0, endsAt - runtime.now()) });
+  await renew();
+  const renewalScope = runtime.createScope();
+  const renewals = renewalScope.run(async () => {
+    while (true) {
+      await runtime.sleep(renewMs);
+      await renew();
+    }
+  });
+  // Handled at once, because a cancellation can end the renewals before the child.
+  const ended = renewals.catch(() => {});
+  try {
+    return await work();
+  } finally {
+    renewalScope.cancel();
+    await ended;
+    // The child may have finished its work, so a failed renewal must not fail the step.
+    await workspace.heartbeat().catch(error =>
+      runtime.log.warn('workspace lease renewal after a workflow step failed', {
+        delegationId,
+        workspaceId: workspace.id,
+        error: messageOf(error),
+      }),
+    );
+  }
 }
 
 /** Lets the child work in the sandbox of the chain, under the lease of the chain. */

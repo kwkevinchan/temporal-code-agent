@@ -206,7 +206,7 @@ function workspaceRoutes(workspaces: WorkspaceService, runs: RunStore): ProxyOpt
       return latest?.archive;
     },
     heartbeat: async ({ runId, workspaceId, leaseId }) =>
-      workspaces.heartbeatLease({ workspaceId, owner: await ownerOf(runId), leaseId }),
+      workspaces.keepLeaseAlive({ workspaceId, owner: await ownerOf(runId), leaseId }),
   };
 }
 
