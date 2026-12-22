@@ -10,7 +10,6 @@ import {
   AUTOMATIC_RUN_MESSAGE,
   loadCoreTokenExchangeConfig,
   NO_USER_AUTH_MESSAGE,
-  NOT_SUPPORTED_MESSAGE,
   TokenExchangeService,
   type TokenExchangeAdapter,
 } from './tokenExchange';
@@ -415,12 +414,11 @@ export class McpGateway {
 
   /**
    * Why this upstream cannot be called before any token work, or undefined when a header
-   * may still be minted. Automatic runs have no user identity. A second exchange is not served.
+   * may still be minted. Automatic runs have no user identity.
    */
   private policyBlock(upstream: McpUpstreamConfig, ctx: McpRunAuthContext): string | undefined {
     const provider = this.providers.get(upstream.name);
     if (!provider?.needsUser) return undefined;
-    if (!provider.supported) return NOT_SUPPORTED_MESSAGE(upstream.name);
     if (!ctx.verified || !ctx.initiator) {
       return AUTOMATIC_RUN_MESSAGE(upstream.name);
     }

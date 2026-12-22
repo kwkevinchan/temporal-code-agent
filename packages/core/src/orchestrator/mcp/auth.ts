@@ -26,11 +26,6 @@ export interface UpstreamAuthProvider {
   readonly type: McpAuthConfig['type'];
   /** Auth types that act as the run's initiator cannot serve runs without a user identity. */
   readonly needsUser: boolean;
-  /**
-   * False when this upstream cannot be called yet (the second token exchange).
-   * Callers return the not-supported error and do not ask for headers.
-   */
-  readonly supported: boolean;
   headers(ctx: McpRunAuthContext): Promise<AuthHeadersResult>;
   secrets(): readonly string[];
 }
@@ -76,7 +71,7 @@ export function createAuthProvider(
 ): UpstreamAuthProvider {
   const exchange = options.exchange;
   if (auth.type === 'none') {
-    return { type: 'none', needsUser: false, supported: true, headers: async () => ({ ok: true, headers: {} }), secrets: () => [] };
+    return { type: 'none', needsUser: false, headers: async () => ({ ok: true, headers: {} }), secrets: () => [] };
   }
   if (auth.type === 'token-exchange') {
     if (!exchange) {
@@ -98,7 +93,6 @@ export function createAuthProvider(
     return {
       type: 'token-exchange',
       needsUser: true,
-      supported: true,
       headers: ctx =>
         exchange.authorizationHeader(ctx.runId, {
           name: options.upstreamName ?? 'upstream',
@@ -116,7 +110,6 @@ export function createAuthProvider(
   return {
     type: 'static',
     needsUser: false,
-    supported: true,
     headers: async () => ({ ok: true, headers: { Authorization: `Bearer ${token}` } }),
     secrets: () => [token],
   };

@@ -216,10 +216,6 @@ export const REQUEST_REPO_ACCESS_TOOL = {
   },
 } as const;
 
-export function referenceRelativePath(workspaceKey: string, taskId: string, repo: string): string {
-  return `refs/${workspaceKey}/${taskId}/${repo.replace(/\//g, '__')}`;
-}
-
 /** Redact, trim, and cap a request reason. Empty becomes undefined. */
 export function truncateReason(raw: string, secrets: readonly string[]): string | undefined {
   const redacted = redactText(raw, secrets).trim();
