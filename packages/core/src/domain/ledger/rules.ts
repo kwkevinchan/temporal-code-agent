@@ -1,4 +1,4 @@
-import type { McpCallOutcome, RunTrigger } from './ports';
+import type { McpCallOutcome, RepoGrantDecision, RunTrigger } from './ports';
 
 /**
  * Which logged rows consume the per-run budget.
@@ -76,6 +76,11 @@ export function asStringRecord(value: unknown): Record<string, unknown> {
 /** Normalizes a persisted trigger string to the `RunTrigger` union. */
 export function normalizeRunTrigger(value: unknown): RunTrigger {
   return value === 'user' || value === 'model' ? value : 'automatic';
+}
+
+/** Reads a persisted decision. Only the exact value `granted` is a grant, so an unknown value never gives access. */
+export function normalizeRepoGrantDecision(value: unknown): RepoGrantDecision {
+  return value === 'granted' ? 'granted' : 'rejected';
 }
 
 /** True when a run row exists and does not have `owner` as its verified initiator. */

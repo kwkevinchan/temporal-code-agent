@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { ApplicationFailure } from '@temporalio/activity';
 import { AGENT_COMMITTER_EMAIL, AGENT_COMMITTER_NAME } from '../../domain/shared/constants';
-import { countAgentRevisions, pushPatch } from '../git-cli/gitCli';
+import { bundle, commitMemoryFiles, countAgentRevisions, listMemoryFiles, pushPatch } from '../git-cli/gitCli';
 import { createGitHostFromEnv, GitHubHost, GitLabHost, SshGitHost } from './index';
 import { findBlockedPaths } from '../../domain/security/blockedPaths';
 import { redactSecrets } from '../../domain/security/redact';
@@ -1022,5 +1022,46 @@ test('host.validateRepo enforces provider depth limits even when GIT_ALLOWED_REP
     else process.env.GIT_WRITABLE_REPOS = prevWritable;
     if (prevReadable === undefined) delete process.env.GIT_READABLE_REPOS;
     else process.env.GIT_READABLE_REPOS = prevReadable;
+  }
+});
+
+test('only a bundle can skip the readable allowlist', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'git-skip-readable-'));
+  const names = ['GIT_ALLOWED_REPOS', 'GIT_WRITABLE_REPOS', 'GIT_READABLE_REPOS'];
+  const previous = names.map(name => process.env[name]);
+  for (const name of names) delete process.env[name];
+  process.env.GIT_ALLOWED_REPOS = 'octo/listed';
+  try {
+    const { bareDir } = initBareAndSeedRepo(root);
+    const { host } = trackingSshHost(bareDir);
+    const repo = 'octo/unlisted';
+    const branch = 'code-agent/skip';
+    const options = { host, dir: join(root, 'orch'), skipReadableCheck: true };
+
+    assert.ok((await bundle(repo, 'main', options)).length > 0);
+    await assert.rejects(bundle(repo, 'main', { ...options, skipReadableCheck: false }), /repo not allowed/);
+    const refusing = { ...options, host: { ...host, validateRepo: () => false } };
+    await assert.rejects(bundle(repo, 'main', refusing), /repo not allowed/);
+    await assert.rejects(bundle(repo, '../main', options), /bad branch/);
+
+    const others = {
+      pushPatch: () => pushPatch({ repo, baseBranch: 'main', branch, patch: '', title: 't' }, options),
+      countAgentRevisions: () => countAgentRevisions({ repo, baseBranch: 'main', targetBranch: branch }, options),
+      listMemoryFiles: () => listMemoryFiles({ repo, branch: 'main' }, options),
+      commitMemoryFiles: () =>
+        commitMemoryFiles(
+          { repo, baseBranch: 'main', branch, title: 't', files: [{ name: 'a.md', content: 'x' }] },
+          options,
+        ),
+    };
+    for (const [name, call] of Object.entries(others)) {
+      await assert.rejects(call(), /repo not allowed/, name);
+    }
+  } finally {
+    names.forEach((name, i) => {
+      if (previous[i] === undefined) delete process.env[name];
+      else process.env[name] = previous[i];
+    });
+    await rm(root, { recursive: true, force: true });
   }
 });

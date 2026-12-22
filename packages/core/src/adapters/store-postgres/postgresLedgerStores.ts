@@ -37,6 +37,7 @@ import {
   isJtiRetryAllowed,
   limitRejection,
   nextExtendedExpiry,
+  normalizeRepoGrantDecision,
   normalizeRunTrigger,
   normalizeUpstreams,
 } from '../../domain/ledger/rules';
@@ -372,6 +373,11 @@ export class PostgresRunStore extends ExpiringTableStore implements RunStore {
 const GRANT_COLUMNS = `id::text, run_id AS "runId", repo, branch, requester, initiator, approver, decision, reason,
   created_at AS "createdAt"`;
 
+const grantFromRow = (row: Row<RepoGrantRecord, 'createdAt'>): RepoGrantRecord => ({
+  ...withCreatedAt<RepoGrantRecord>(row),
+  decision: normalizeRepoGrantDecision(row.decision),
+});
+
 export class PostgresRepoGrantStore extends ExpiringTableStore implements RepoGrantStore {
   constructor(pool: Pool, now: () => number = Date.now) {
     super(pool, 'orchestrator_repo_grants', now);
@@ -396,7 +402,7 @@ export class PostgresRepoGrantStore extends ExpiringTableStore implements RepoGr
         new Date(input.expiresAt),
       ],
     );
-    return withCreatedAt<RepoGrantRecord>(res.rows[0]);
+    return grantFromRow(res.rows[0]);
   }
 
   async listRepoGrantsByRun(runId: string): Promise<RepoGrantRecord[]> {
@@ -404,7 +410,7 @@ export class PostgresRepoGrantStore extends ExpiringTableStore implements RepoGr
       `SELECT ${GRANT_COLUMNS} FROM orchestrator_repo_grants WHERE run_id = $1 ORDER BY orchestrator_repo_grants.id`,
       [runId],
     );
-    return res.rows.map(row => withCreatedAt<RepoGrantRecord>(row));
+    return res.rows.map(grantFromRow);
   }
 }
 
