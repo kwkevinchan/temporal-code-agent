@@ -1,44 +1,29 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import {
-  DEFAULT_TOMBSTONE_TTL_MS,
-  assertValidWorkspaceId,
-  buildNewWorkspaceRecord,
   copyWorkspace,
-  expireWorkspaceRecord,
   isTombstonePurgeableAt,
   isWorkspaceExpiredAt,
-  resolveActiveOrTombstone,
-  transitionClaimLease,
-  transitionDestroyWorkspace,
-  transitionHeartbeatLease,
-  transitionReleaseLease,
-  transitionSaveSnapshot,
-  transitionVerifyLease,
+  toTombstone,
+  DEFAULT_TOMBSTONE_TTL_MS,
 } from '../../domain/workspace/rules';
-import {
-  WorkspaceError,
-  type WorkspaceLease,
-  type WorkspaceRecord,
-} from '../../domain/workspace/types';
+import type { WorkspaceRecord } from '../../domain/workspace/types';
 import {
   MCP_CALL_RETENTION_MS,
+  type BundleDownloadDraft,
   type BundleDownloadRecord,
   type BundleDownloadStore,
-  type ClaimWorkspaceLeaseStoreInput,
-  type CreateWorkspaceStoreInput,
-  type DestroyWorkspaceStoreInput,
-  type HeartbeatWorkspaceLeaseStoreInput,
   type JtiStore,
   type McpCallDraft,
   type McpCallLogRecord,
   type McpCallLogStore,
+  type McpCallResult,
   type McpCallUsage,
+  type McpReserveRequest,
   type McpReserveResult,
   type McpRunRecord,
   type McpRunRegister,
   type McpRunStore,
   type OrchestratorStores,
-  type ReleaseWorkspaceLeaseStoreInput,
   type RepoGrantDraft,
   type RepoGrantRecord,
   type RepoGrantStore,
@@ -49,18 +34,17 @@ import {
   type RunRegister,
   type RunStore,
   type RunWaitState,
-  type SaveWorkspaceSnapshotStoreInput,
-  type VerifyWorkspaceLeaseStoreInput,
-  type WorkspaceStore,
   type WorkspaceSweepResult,
 } from '../../domain/ledger/ports';
 import {
-  applyAccumulateUsage,
+  addUsageOnce,
   callCountsTowardLimit,
   isJtiRetryAllowed,
   limitRejection,
   nextExtendedExpiry,
 } from '../../domain/ledger/rules';
+import { sweepStores } from '../../domain/ledger/sweep';
+import { BaseWorkspaceStore, type LockedWorkspace } from './baseWorkspaceStore';
 import { PatchStore, type PatchStoreOptions } from './filePatchStore';
 
 function dropExpired<T>(entries: Map<string, T>, expiresAt: (entry: T) => number, nowMs: number): number {
@@ -92,14 +76,6 @@ function createKeyedMutex() {
   };
 }
 
-function randomWorkspaceId(): string {
-  return `ws-${randomBytes(16).toString('hex')}`;
-}
-
-function randomLeaseId(): string {
-  return `lease-${randomBytes(16).toString('hex')}`;
-}
-
 export class MemoryRunKeyStore implements RunKeyStore {
   private readonly runs = new Map<string, RunKeyRecord>();
 
@@ -107,14 +83,7 @@ export class MemoryRunKeyStore implements RunKeyStore {
 
   async issue(runId: string, ttlMs: number, maxTokens: number): Promise<string> {
     const key = `rk-${randomBytes(24).toString('base64url')}`;
-    this.runs.set(runId, {
-      runId,
-      key,
-      expiresAt: this.now() + ttlMs,
-      maxTokens,
-      used: 0,
-      revoked: false,
-    });
+    this.runs.set(runId, { runId, key, expiresAt: this.now() + ttlMs, maxTokens, used: 0, revoked: false });
     return key;
   }
 
@@ -148,19 +117,13 @@ export class MemoryRunKeyStore implements RunKeyStore {
   }
 }
 
-type UsedJtiEntry = {
-  expiresAtMs: number;
-  runKey: string;
-};
-
 export class MemoryJtiStore implements JtiStore {
-  private readonly usedJtis = new Map<string, UsedJtiEntry>();
+  private readonly usedJtis = new Map<string, { expiresAtMs: number; runKey: string }>();
 
   constructor(private readonly now: () => number = Date.now) {}
 
   async consume(jti: string, expiresAtMs: number, runKey: string): Promise<boolean> {
-    const nowMs = this.now();
-    await this.sweepExpired(nowMs);
+    await this.sweepExpired();
     const existing = this.usedJtis.get(jti);
     if (existing) return isJtiRetryAllowed(existing.runKey, runKey);
     this.usedJtis.set(jti, { expiresAtMs, runKey });
@@ -186,16 +149,10 @@ export class MemoryMcpRunStore implements McpRunStore {
 
   constructor(private readonly now: () => number = Date.now) {}
 
-  async register(input: McpRunRegister): Promise<McpRunRecord> {
+  async register({ ttlMs, ...input }: McpRunRegister): Promise<McpRunRecord> {
     const existing = this.runs.get(input.runId);
     if (existing) return copyMcpRun(existing);
-    const record: McpRunRecord = {
-      runId: input.runId,
-      initiator: input.initiator,
-      verified: input.verified,
-      upstreams: [...input.upstreams],
-      expiresAt: this.now() + input.ttlMs,
-    };
+    const record = { ...input, upstreams: [...input.upstreams], expiresAt: this.now() + ttlMs };
     this.runs.set(input.runId, record);
     return copyMcpRun(record);
   }
@@ -223,21 +180,17 @@ export class MemoryRunStore implements RunStore {
     this.extended.push(listener);
   }
 
-  async register(input: RunRegister): Promise<RunRecord> {
+  async register({ ttlMs, ...input }: RunRegister): Promise<RunRecord> {
     const existing = this.runs.get(input.runId);
     if (existing) return copyRun(existing);
     const record: RunRecord = {
-      runId: input.runId,
-      trigger: input.trigger,
-      initiator: input.initiator,
-      verified: input.verified,
+      ...input,
       upstreams: [...input.upstreams],
-      maxTokens: input.maxTokens,
       usedTokens: 0,
       accumulatedKey: null,
       waiting: false,
       waitReason: null,
-      expiresAt: this.now() + input.ttlMs,
+      expiresAt: this.now() + ttlMs,
       extra: {},
     };
     this.runs.set(input.runId, record);
@@ -261,24 +214,15 @@ export class MemoryRunStore implements RunStore {
   async accumulateUsage(runId: string, key: string, used: number): Promise<{ usedTokens: number } | undefined> {
     const record = this.runs.get(runId);
     if (!record) return undefined;
-    const next = applyAccumulateUsage(record, key, used);
-    if (next.changed) {
-      record.usedTokens = next.usedTokens;
-      record.accumulatedKey = next.accumulatedKey;
-    }
+    Object.assign(record, addUsageOnce(record, key, used));
     return { usedTokens: record.usedTokens };
   }
 
   async setWaiting(runId: string, waiting: RunWaitState | null): Promise<void> {
     const record = this.runs.get(runId);
     if (!record) return;
-    if (waiting === null) {
-      record.waiting = false;
-      record.waitReason = null;
-      return;
-    }
-    record.waiting = waiting.waiting;
-    record.waitReason = waiting.reason;
+    record.waiting = waiting?.waiting ?? false;
+    record.waitReason = waiting?.reason ?? null;
   }
 
   async lockRun<T>(
@@ -303,112 +247,61 @@ export class MemoryRunStore implements RunStore {
   }
 }
 
-type StoredGrant = RepoGrantRecord & { expiresAt: number };
-type StoredDownload = BundleDownloadRecord & { expiresAt: number };
+type AuditRow<Draft> = Draft & { id: string; createdAt: number };
 
-function publicGrant(row: StoredGrant): RepoGrantRecord {
-  return {
-    id: row.id,
-    runId: row.runId,
-    repo: row.repo,
-    branch: row.branch,
-    requester: row.requester,
-    initiator: row.initiator,
-    approver: row.approver,
-    decision: row.decision,
-    reason: row.reason,
-    createdAt: row.createdAt,
-  };
-}
-
-function publicDownload(row: StoredDownload): BundleDownloadRecord {
-  return {
-    id: row.id,
-    runId: row.runId,
-    repo: row.repo,
-    branch: row.branch,
-    createdAt: row.createdAt,
-  };
-}
-
-export class MemoryRepoGrantStore implements RepoGrantStore {
-  private readonly rows: StoredGrant[] = [];
+/** Append-only audit rows that belong to a run and expire with it. */
+class MemoryRunAuditRows<Draft extends { runId: string }> {
+  private rows: Array<{ row: AuditRow<Draft>; expiresAt: number }> = [];
   private nextId = 1;
 
   constructor(private readonly now: () => number = Date.now) {}
 
   alignExpiry(runId: string, expiresAt: number): void {
-    for (const row of this.rows) {
-      if (row.runId === runId && row.expiresAt < expiresAt) row.expiresAt = expiresAt;
+    for (const entry of this.rows) {
+      if (entry.row.runId === runId) entry.expiresAt = Math.max(entry.expiresAt, expiresAt);
     }
   }
 
-  async record(input: RepoGrantDraft): Promise<RepoGrantRecord> {
-    const row: StoredGrant = {
-      id: String(this.nextId++),
-      runId: input.runId,
-      repo: input.repo,
-      branch: input.branch,
-      requester: input.requester,
-      initiator: input.initiator,
-      approver: input.approver,
-      decision: input.decision,
-      reason: input.reason,
-      createdAt: this.now(),
-      expiresAt: input.expiresAt,
-    };
-    this.rows.push(row);
-    return publicGrant(row);
+  protected append(draft: Draft, expiresAt: number): AuditRow<Draft> {
+    const row = { ...draft, id: String(this.nextId++), createdAt: this.now() };
+    this.rows.push({ row, expiresAt });
+    return { ...row };
+  }
+
+  protected listByRun(runId: string): Array<AuditRow<Draft>> {
+    return this.rows.filter(({ row }) => row.runId === runId).map(({ row }) => ({ ...row }));
+  }
+
+  async sweepExpired(nowMs = this.now()): Promise<number> {
+    const before = this.rows.length;
+    this.rows = this.rows.filter(entry => entry.expiresAt > nowMs);
+    return before - this.rows.length;
+  }
+}
+
+export class MemoryRepoGrantStore
+  extends MemoryRunAuditRows<Omit<RepoGrantDraft, 'expiresAt'>>
+  implements RepoGrantStore
+{
+  async record({ expiresAt, ...grant }: RepoGrantDraft): Promise<RepoGrantRecord> {
+    return this.append(grant, expiresAt);
   }
 
   async listRepoGrantsByRun(runId: string): Promise<RepoGrantRecord[]> {
-    return this.rows.filter(row => row.runId === runId).map(publicGrant);
-  }
-
-  async sweepExpired(nowMs = this.now()): Promise<number> {
-    const before = this.rows.length;
-    const kept = this.rows.filter(row => row.expiresAt > nowMs);
-    this.rows.length = 0;
-    this.rows.push(...kept);
-    return before - this.rows.length;
+    return this.listByRun(runId);
   }
 }
 
-export class MemoryBundleDownloadStore implements BundleDownloadStore {
-  private readonly rows: StoredDownload[] = [];
-  private nextId = 1;
-
-  constructor(private readonly now: () => number = Date.now) {}
-
-  alignExpiry(runId: string, expiresAt: number): void {
-    for (const row of this.rows) {
-      if (row.runId === runId && row.expiresAt < expiresAt) row.expiresAt = expiresAt;
-    }
-  }
-
-  async record(input: { runId: string; repo: string; branch: string; expiresAt: number }): Promise<BundleDownloadRecord> {
-    const row: StoredDownload = {
-      id: String(this.nextId++),
-      runId: input.runId,
-      repo: input.repo,
-      branch: input.branch,
-      createdAt: this.now(),
-      expiresAt: input.expiresAt,
-    };
-    this.rows.push(row);
-    return publicDownload(row);
+export class MemoryBundleDownloadStore
+  extends MemoryRunAuditRows<Omit<BundleDownloadDraft, 'expiresAt'>>
+  implements BundleDownloadStore
+{
+  async record({ expiresAt, ...download }: BundleDownloadDraft): Promise<BundleDownloadRecord> {
+    return this.append(download, expiresAt);
   }
 
   async listBundleDownloadsByRun(runId: string): Promise<BundleDownloadRecord[]> {
-    return this.rows.filter(row => row.runId === runId).map(publicDownload);
-  }
-
-  async sweepExpired(nowMs = this.now()): Promise<number> {
-    const before = this.rows.length;
-    const kept = this.rows.filter(row => row.expiresAt > nowMs);
-    this.rows.length = 0;
-    this.rows.push(...kept);
-    return before - this.rows.length;
+    return this.listByRun(runId);
   }
 }
 
@@ -420,51 +313,34 @@ export class MemoryMcpCallLogStore implements McpCallLogStore {
   constructor(private readonly now: () => number = Date.now) {}
 
   async append(entry: McpCallDraft): Promise<McpCallLogRecord> {
-    return this.insert({ ...entry, createdAt: this.now() });
+    return this.insert(entry);
   }
 
-  async reserveOrReject(args: {
-    runId: string;
-    initiator: string | null;
-    upstream: string | null;
-    tool: string;
-    params: unknown;
-    maxCalls: number;
-    maxBytes: number;
-    runMaxCalls?: number;
-    runMaxBytes?: number;
-  }): Promise<McpReserveResult> {
-    return this.lock(args.runId, async () => {
-      const runUsage = this.usageOf(args.runId);
-      const upstreamUsage = args.upstream === null ? runUsage : this.usageOf(args.runId, args.upstream);
-      const rejection = limitRejection(runUsage, upstreamUsage, args);
+  async reserveOrReject(request: McpReserveRequest): Promise<McpReserveResult> {
+    const { runId, initiator, upstream, tool, params } = request;
+    return this.lock(runId, async () => {
+      const runUsage = this.usageOf(runId);
+      const upstreamUsage = upstream === null ? runUsage : this.usageOf(runId, upstream);
+      const rejection = limitRejection(runUsage, upstreamUsage, request);
       const row = this.insert({
-        runId: args.runId,
-        initiator: args.initiator,
-        upstream: args.upstream,
-        tool: args.tool,
-        params: args.params,
+        runId,
+        initiator,
+        upstream,
+        tool,
+        params,
         resultCount: 0,
         bytes: 0,
         durationMs: 0,
         outcome: rejection ? 'over_limit' : 'pending',
-        createdAt: this.now(),
       });
-      if (rejection) return { ok: false as const, ...rejection };
-      return { ok: true as const, id: row.id };
+      return rejection ? { ok: false, ...rejection } : { ok: true, id: row.id };
     });
   }
 
-  async finalize(
-    id: string,
-    patch: { outcome: McpCallDraft['outcome']; bytes: number; durationMs: number; resultCount: number },
-  ): Promise<void> {
+  async finalize(id: string, { outcome, bytes, durationMs, resultCount }: McpCallResult): Promise<void> {
     const row = this.rows.get(id);
     if (!row) throw new Error(`mcp call ${id} not found`);
-    row.outcome = patch.outcome;
-    row.bytes = patch.bytes;
-    row.durationMs = patch.durationMs;
-    row.resultCount = patch.resultCount;
+    Object.assign(row, { outcome, bytes, durationMs, resultCount });
   }
 
   async usage(runId: string): Promise<McpCallUsage> {
@@ -476,69 +352,50 @@ export class MemoryMcpCallLogStore implements McpCallLogStore {
   }
 
   async sweepExpired(nowMs = this.now()): Promise<number> {
-    const cutoff = nowMs - MCP_CALL_RETENTION_MS;
-    return dropExpired(this.rows, row => row.createdAt, cutoff);
+    return dropExpired(this.rows, row => row.createdAt, nowMs - MCP_CALL_RETENTION_MS);
   }
 
   private usageOf(runId: string, upstream?: string): McpCallUsage {
     let calls = 0;
     let bytes = 0;
     for (const row of this.rows.values()) {
-      if (
-        row.runId !== runId ||
-        (upstream !== undefined && row.upstream !== upstream) ||
-        !callCountsTowardLimit(row.outcome, row.bytes)
-      ) {
-        continue;
-      }
+      if (row.runId !== runId || (upstream !== undefined && row.upstream !== upstream)) continue;
+      if (!callCountsTowardLimit(row.outcome, row.bytes)) continue;
       calls += 1;
       bytes += row.bytes;
     }
     return { calls, bytes };
   }
 
-  private insert(entry: Omit<McpCallLogRecord, 'id'>): McpCallLogRecord {
-    const row: McpCallLogRecord = { ...entry, id: String(this.nextId++) };
+  private insert(entry: Omit<McpCallLogRecord, 'id' | 'createdAt'>): McpCallLogRecord {
+    const row = { ...entry, id: String(this.nextId++), createdAt: this.now() };
     this.rows.set(row.id, row);
     return { ...row };
   }
 }
 
-export class MemoryWorkspaceStore implements WorkspaceStore {
+export class MemoryWorkspaceStore extends BaseWorkspaceStore {
   private readonly workspaces = new Map<string, WorkspaceRecord>();
   private readonly lock = createKeyedMutex();
 
-  constructor(private readonly now: () => number = Date.now) {}
-
-  async create(input: CreateWorkspaceStoreInput): Promise<{ workspace: WorkspaceRecord; lease?: WorkspaceLease }> {
-    const created = buildNewWorkspaceRecord({
-      id: randomWorkspaceId(),
-      owner: input.owner,
-      repo: input.repo,
-      baseBranch: input.baseBranch,
-      idleTtlMs: input.idleTtlMs,
-      maxLifetimeMs: input.maxLifetimeMs,
-      initialLease: input.initialLease
-        ? { ...input.initialLease, leaseId: randomLeaseId() }
-        : undefined,
-      nowMs: this.now(),
-    });
-    this.workspaces.set(created.workspace.id, created.workspace);
-    return {
-      workspace: copyWorkspace(created.workspace),
-      ...(created.lease ? { lease: { ...created.lease } } : {}),
-    };
+  constructor(now: () => number = Date.now) {
+    super(now);
   }
 
-  async inspect(
-    workspaceId: string,
-    owner: string,
-    tombstoneTtlMs = DEFAULT_TOMBSTONE_TTL_MS,
-  ): Promise<WorkspaceRecord> {
-    assertValidWorkspaceId(workspaceId);
+  protected async insert(record: WorkspaceRecord): Promise<WorkspaceRecord> {
+    this.workspaces.set(record.id, copyWorkspace(record));
+    return copyWorkspace(record);
+  }
+
+  protected withLock<T>(workspaceId: string, fn: (row: LockedWorkspace) => Promise<T>): Promise<T> {
     return this.lock(workspaceId, async () => {
-      const record = this.resolveOwned(workspaceId, owner, this.now(), tombstoneTtlMs);
-      return copyWorkspace(record);
+      const stored = this.workspaces.get(workspaceId);
+      return fn({
+        record: stored && copyWorkspace(stored),
+        nowMs: this.now(),
+        save: record => this.insert(record),
+        remove: async () => void this.workspaces.delete(workspaceId),
+      });
     });
   }
 
@@ -547,182 +404,32 @@ export class MemoryWorkspaceStore implements WorkspaceStore {
     options: { includeTombstones?: boolean; tombstoneTtlMs?: number } = {},
   ): Promise<WorkspaceRecord[]> {
     const nowMs = this.now();
-    const tombstoneTtlMs = options.tombstoneTtlMs ?? DEFAULT_TOMBSTONE_TTL_MS;
-    const out: WorkspaceRecord[] = [];
-    for (const [id, record] of this.workspaces) {
-      if (record.owner !== owner) continue;
-      if (record.status === 'active' && isWorkspaceExpiredAt(record, nowMs)) {
-        const expired = expireWorkspaceRecord(record, nowMs, tombstoneTtlMs);
-        this.workspaces.set(id, expired);
-        if (options.includeTombstones) out.push(copyWorkspace(expired));
-        continue;
-      }
-      if (isTombstonePurgeableAt(record, nowMs)) {
-        this.workspaces.delete(id);
-        continue;
-      }
-      if (!options.includeTombstones && record.status !== 'active') continue;
-      out.push(copyWorkspace(record));
-    }
-    out.sort((a, b) => b.lastActivityAt - a.lastActivityAt);
-    return out;
-  }
-
-  async claimLease(
-    input: ClaimWorkspaceLeaseStoreInput,
-  ): Promise<{ workspace: WorkspaceRecord; lease: WorkspaceLease }> {
-    assertValidWorkspaceId(input.workspaceId);
-    return this.lock(input.workspaceId, async () => {
-      const nowMs = this.now();
-      const record = this.resolveOwned(input.workspaceId, input.owner, nowMs, input.tombstoneTtlMs);
-      const next = transitionClaimLease(record, {
-        holder: input.holder,
-        leaseId: randomLeaseId(),
-        leaseTtlMs: input.leaseTtlMs,
-        idleTtlMs: input.idleTtlMs,
-        sandboxQueue: input.sandboxQueue,
-        worktreePath: input.worktreePath,
-        nowMs,
-      });
-      this.workspaces.set(input.workspaceId, next.workspace);
-      return { workspace: copyWorkspace(next.workspace), lease: { ...next.lease } };
-    });
-  }
-
-  async verifyLease(
-    input: VerifyWorkspaceLeaseStoreInput,
-  ): Promise<{ workspace: WorkspaceRecord; lease: WorkspaceLease }> {
-    assertValidWorkspaceId(input.workspaceId);
-    return this.lock(input.workspaceId, async () => {
-      const nowMs = this.now();
-      const record = this.resolveOwned(input.workspaceId, input.owner, nowMs, input.tombstoneTtlMs);
-      return transitionVerifyLease(record, {
-        leaseId: input.leaseId,
-        expectedWorktreePath: input.expectedWorktreePath,
-        expectedSandboxQueue: input.expectedSandboxQueue,
-        nowMs,
-      });
-    });
-  }
-
-  async heartbeatLease(input: HeartbeatWorkspaceLeaseStoreInput): Promise<WorkspaceLease> {
-    assertValidWorkspaceId(input.workspaceId);
-    return this.lock(input.workspaceId, async () => {
-      const nowMs = this.now();
-      const record = this.resolveOwned(input.workspaceId, input.owner, nowMs, input.tombstoneTtlMs);
-      const next = transitionHeartbeatLease(record, {
-        leaseId: input.leaseId,
-        leaseTtlMs: input.leaseTtlMs,
-        idleTtlMs: input.idleTtlMs,
-        sandboxQueue: input.sandboxQueue,
-        worktreePath: input.worktreePath,
-        nowMs,
-      });
-      this.workspaces.set(input.workspaceId, next.workspace);
-      return { ...next.lease };
-    });
-  }
-
-  async saveSnapshot(
-    input: SaveWorkspaceSnapshotStoreInput,
-  ): Promise<{ workspace: WorkspaceRecord; previousSnapshotId?: string }> {
-    assertValidWorkspaceId(input.workspaceId);
-    return this.lock(input.workspaceId, async () => {
-      const nowMs = this.now();
-      const record = this.resolveOwned(input.workspaceId, input.owner, nowMs, DEFAULT_TOMBSTONE_TTL_MS);
-      const next = transitionSaveSnapshot(record, {
-        leaseId: input.leaseId,
-        snapshot: input.snapshot,
-        repo: input.repo,
-        baseBranch: input.baseBranch,
-        nowMs,
-      });
-      this.workspaces.set(input.workspaceId, next.workspace);
-      return {
-        workspace: copyWorkspace(next.workspace),
-        ...(next.previousSnapshotId ? { previousSnapshotId: next.previousSnapshotId } : {}),
-      };
-    });
-  }
-
-  async releaseLease(input: ReleaseWorkspaceLeaseStoreInput): Promise<WorkspaceRecord> {
-    assertValidWorkspaceId(input.workspaceId);
-    return this.lock(input.workspaceId, async () => {
-      const nowMs = this.now();
-      const record = this.resolveOwned(input.workspaceId, input.owner, nowMs, DEFAULT_TOMBSTONE_TTL_MS);
-      const next = transitionReleaseLease(record, {
-        leaseId: input.leaseId,
-        idleTtlMs: input.idleTtlMs,
-        nowMs,
-      });
-      if (next.changed) this.workspaces.set(input.workspaceId, next.workspace);
-      return copyWorkspace(next.workspace);
-    });
-  }
-
-  async destroy(
-    input: DestroyWorkspaceStoreInput,
-  ): Promise<{ workspace: WorkspaceRecord; removedSnapshotId?: string }> {
-    assertValidWorkspaceId(input.workspaceId);
-    return this.lock(input.workspaceId, async () => {
-      const nowMs = this.now();
-      const record = this.resolveOwned(input.workspaceId, input.owner, nowMs, input.tombstoneTtlMs);
-      const next = transitionDestroyWorkspace(record, {
-        tombstoneTtlMs: input.tombstoneTtlMs,
-        force: input.force,
-        nowMs,
-      });
-      if (next.changed) this.workspaces.set(input.workspaceId, next.workspace);
-      return {
-        workspace: copyWorkspace(next.workspace),
-        ...(next.removedSnapshotId ? { removedSnapshotId: next.removedSnapshotId } : {}),
-      };
-    });
+    this.expireAndPurge(options.tombstoneTtlMs ?? DEFAULT_TOMBSTONE_TTL_MS, nowMs, owner);
+    return [...this.workspaces.values()]
+      .filter(record => record.owner === owner && (options.includeTombstones || record.status === 'active'))
+      .map(copyWorkspace)
+      .sort((a, b) => b.lastActivityAt - a.lastActivityAt);
   }
 
   async sweepWorkspaces(tombstoneTtlMs: number, nowMs = this.now()): Promise<WorkspaceSweepResult> {
-    let expired = 0;
-    let purgedTombstones = 0;
-    const expiredSnapshotIds: string[] = [];
+    return this.expireAndPurge(tombstoneTtlMs, nowMs);
+  }
+
+  /** Limited to one owner's workspaces when `owner` is set. */
+  private expireAndPurge(tombstoneTtlMs: number, nowMs: number, owner?: string): WorkspaceSweepResult {
+    const result: WorkspaceSweepResult = { expired: 0, purgedTombstones: 0, expiredSnapshotIds: [] };
     for (const [id, record] of this.workspaces) {
-      if (record.status === 'active' && isWorkspaceExpiredAt(record, nowMs)) {
-        if (record.latestSnapshot) expiredSnapshotIds.push(record.latestSnapshot.patchRef.id);
-        this.workspaces.set(id, expireWorkspaceRecord(record, nowMs, tombstoneTtlMs));
-        expired += 1;
+      if (owner !== undefined && record.owner !== owner) continue;
+      if (isWorkspaceExpiredAt(record, nowMs)) {
+        if (record.latestSnapshot) result.expiredSnapshotIds.push(record.latestSnapshot.patchRef.id);
+        this.workspaces.set(id, toTombstone(record, 'expired', tombstoneTtlMs, nowMs));
+        result.expired += 1;
       } else if (isTombstonePurgeableAt(record, nowMs)) {
         this.workspaces.delete(id);
-        purgedTombstones += 1;
+        result.purgedTombstones += 1;
       }
     }
-    return { expired, purgedTombstones, expiredSnapshotIds };
-  }
-
-  async sweepExpired(nowMs = this.now()): Promise<number> {
-    const res = await this.sweepWorkspaces(DEFAULT_TOMBSTONE_TTL_MS, nowMs);
-    return res.expired + res.purgedTombstones;
-  }
-
-  private resolveOwned(
-    workspaceId: string,
-    owner: string,
-    nowMs: number,
-    tombstoneTtlMs: number,
-  ): WorkspaceRecord {
-    const resolved = resolveActiveOrTombstone(
-      this.workspaces.get(workspaceId),
-      workspaceId,
-      owner,
-      nowMs,
-      tombstoneTtlMs,
-    );
-    if (resolved.status === 'purge') {
-      this.workspaces.delete(workspaceId);
-      throw new WorkspaceError('workspace_not_found', `workspace ${workspaceId} not found`);
-    }
-    if (resolved.transitioned) {
-      this.workspaces.set(workspaceId, resolved.record);
-    }
-    return resolved.record;
+    return result;
   }
 }
 
@@ -730,56 +437,30 @@ export function createMemoryOrchestratorStores(
   options: { now?: () => number; patchStore?: PatchStoreOptions } = {},
 ): OrchestratorStores {
   const now = options.now ?? Date.now;
-  const runKeys = new MemoryRunKeyStore(now);
   const patches = new PatchStore({ now, ...options.patchStore });
-  const jtis = new MemoryJtiStore(now);
-  const mcpRuns = new MemoryMcpRunStore(now);
-  const mcpCalls = new MemoryMcpCallLogStore(now);
   const runs = new MemoryRunStore(now);
   const repoGrants = new MemoryRepoGrantStore(now);
   const bundleDownloads = new MemoryBundleDownloadStore(now);
-  const workspaces = new MemoryWorkspaceStore(now);
   runs.onExtended((runId, expiresAt) => {
     repoGrants.alignExpiry(runId, expiresAt);
     bundleDownloads.alignExpiry(runId, expiresAt);
   });
-
-  return {
-    kind: 'memory',
-    runKeys,
+  const stores = {
+    runKeys: new MemoryRunKeyStore(now),
     patches,
-    jtis,
-    mcpRuns,
-    mcpCalls,
+    jtis: new MemoryJtiStore(now),
+    mcpRuns: new MemoryMcpRunStore(now),
+    mcpCalls: new MemoryMcpCallLogStore(now),
     runs,
     repoGrants,
     bundleDownloads,
-    workspaces,
-    async sweepExpired(nowMs = now()) {
-      const wsSweep = await workspaces.sweepWorkspaces(DEFAULT_TOMBSTONE_TTL_MS, nowMs);
-      await Promise.all(wsSweep.expiredSnapshotIds.map(id => patches.remove(id).catch(() => {})));
-      const [rk, p, j, mcp, calls, runRows, grants, downloads] = await Promise.all([
-        runKeys.sweepExpired(nowMs),
-        patches.sweep(undefined, nowMs).then(r => r.length),
-        jtis.sweepExpired(nowMs),
-        mcpRuns.sweepExpired(nowMs),
-        mcpCalls.sweepExpired(nowMs),
-        runs.sweepExpired(nowMs),
-        repoGrants.sweepExpired(nowMs),
-        bundleDownloads.sweepExpired(nowMs),
-      ]);
-      return {
-        runKeys: rk,
-        patches: p,
-        jtis: j,
-        mcpRuns: mcp,
-        mcpCalls: calls,
-        runs: runRows,
-        repoGrants: grants,
-        bundleDownloads: downloads,
-        workspaces: wsSweep.expired + wsSweep.purgedTombstones,
-      };
-    },
+    workspaces: new MemoryWorkspaceStore(now),
+  };
+  const sweepPatches = async (nowMs: number) => (await patches.sweep(undefined, nowMs)).length;
+  return {
+    kind: 'memory',
+    ...stores,
+    sweepExpired: (nowMs = now()) => sweepStores(stores, sweepPatches, nowMs),
     async close() {},
   };
 }

@@ -9,48 +9,96 @@ import {
 
 export const DEFAULT_TOMBSTONE_TTL_MS = DEFAULT_WORKSPACE_TOMBSTONE_DAYS * 24 * 3600_000;
 
-export function copySnapshot(snap: WorkspaceSnapshotMeta | null): WorkspaceSnapshotMeta | null {
-  if (!snap) return null;
-  return { ...snap, patchRef: { ...snap.patchRef } };
-}
+/** Sandbox location a lease may be bound to. */
+export type LeaseBinding = {
+  sandboxQueue?: string;
+  worktreePath?: string;
+};
 
-export function copyLease(lease: WorkspaceLease | null): WorkspaceLease | null {
-  return lease ? { ...lease } : null;
-}
+export type NewLeaseInput = LeaseBinding & {
+  holder: string;
+  leaseTtlMs: number;
+};
 
+export type NewWorkspaceInput = {
+  owner: string;
+  repo?: string;
+  baseBranch?: string;
+  idleTtlMs: number;
+  maxLifetimeMs: number;
+  /** When set, atomically creates the workspace with an active lease for this holder. */
+  initialLease?: NewLeaseInput;
+};
+
+export type ClaimLeaseInput = NewLeaseInput & { idleTtlMs: number };
+
+export type VerifyLeaseInput = {
+  leaseId: string;
+  /** When set, verifies that the active lease is bound to this exact worktree path. */
+  expectedWorktreePath?: string;
+  /** When set, verifies that the active lease is bound to this exact sandbox queue. */
+  expectedSandboxQueue?: string;
+};
+
+export type HeartbeatLeaseInput = LeaseBinding & {
+  leaseId: string;
+  leaseTtlMs: number;
+  idleTtlMs: number;
+};
+
+export type SaveSnapshotInput = {
+  leaseId: string;
+  snapshot: WorkspaceSnapshotMeta;
+  repo?: string;
+  baseBranch?: string;
+};
+
+export type ReleaseLeaseInput = { leaseId: string; idleTtlMs: number };
+
+export type DestroyWorkspaceInput = { tombstoneTtlMs: number; force?: boolean };
+
+/** Deep copy, so callers can never mutate a stored record. */
 export function copyWorkspace(record: WorkspaceRecord): WorkspaceRecord {
+  const { lease, latestSnapshot } = record;
   return {
     ...record,
-    lease: copyLease(record.lease),
-    latestSnapshot: copySnapshot(record.latestSnapshot),
+    lease: lease && { ...lease },
+    latestSnapshot: latestSnapshot && { ...latestSnapshot, patchRef: { ...latestSnapshot.patchRef } },
   };
 }
 
+export function workspaceNotFound(workspaceId: string): WorkspaceError {
+  return new WorkspaceError('workspace_not_found', `workspace ${workspaceId} not found`);
+}
+
 export function assertValidWorkspaceId(workspaceId: string): void {
-  if (!isWorkspaceId(workspaceId)) {
-    throw new WorkspaceError('workspace_not_found', `workspace ${workspaceId} not found`);
-  }
+  if (!isWorkspaceId(workspaceId)) throw workspaceNotFound(workspaceId);
+}
+
+function hasLiveLease(record: WorkspaceRecord, nowMs: number): boolean {
+  return record.lease !== null && record.lease.expiresAt > nowMs;
 }
 
 export function isWorkspaceExpiredAt(record: WorkspaceRecord, nowMs: number): boolean {
   if (record.status !== 'active') return false;
   if (nowMs >= record.hardExpiresAt) return true;
-  const hasLiveLease = record.lease !== null && record.lease.expiresAt > nowMs;
-  return !hasLiveLease && nowMs >= record.idleExpiresAt;
+  return !hasLiveLease(record, nowMs) && nowMs >= record.idleExpiresAt;
 }
 
 export function isTombstonePurgeableAt(record: WorkspaceRecord, nowMs: number): boolean {
   return record.status !== 'active' && record.tombstoneUntil !== undefined && record.tombstoneUntil <= nowMs;
 }
 
-export function expireWorkspaceRecord(
+/** Ends a workspace: drops its lease and snapshot, and keeps a tombstone for `tombstoneTtlMs`. */
+export function toTombstone(
   record: WorkspaceRecord,
-  nowMs: number,
+  status: 'expired' | 'destroyed',
   tombstoneTtlMs: number,
+  nowMs: number,
 ): WorkspaceRecord {
   return {
     ...record,
-    status: 'expired',
+    status,
     lease: null,
     latestSnapshot: null,
     updatedAt: nowMs,
@@ -58,35 +106,7 @@ export function expireWorkspaceRecord(
   };
 }
 
-/**
- * Enforces owner isolation and resolves lazy expiry / tombstone purge.
- * Cross-owner or missing lookups always throw `workspace_not_found` so callers
- * cannot probe other users' workspace ids.
- */
-export function resolveActiveOrTombstone(
-  record: WorkspaceRecord | undefined,
-  workspaceId: string,
-  owner: string,
-  nowMs: number,
-  tombstoneTtlMs: number,
-): { status: 'purge' } | { status: 'ok'; record: WorkspaceRecord; transitioned: boolean } {
-  if (!record || record.owner !== owner) {
-    throw new WorkspaceError('workspace_not_found', `workspace ${workspaceId} not found`);
-  }
-  if (record.status === 'active' && isWorkspaceExpiredAt(record, nowMs)) {
-    return {
-      status: 'ok',
-      record: expireWorkspaceRecord(record, nowMs, tombstoneTtlMs),
-      transitioned: true,
-    };
-  }
-  if (isTombstonePurgeableAt(record, nowMs)) {
-    return { status: 'purge' };
-  }
-  return { status: 'ok', record, transitioned: false };
-}
-
-export function assertWorkspaceActive(record: WorkspaceRecord): void {
+function assertActive(record: WorkspaceRecord): void {
   if (record.status === 'expired') {
     throw new WorkspaceError('workspace_expired', `workspace ${record.id} has expired`);
   }
@@ -95,7 +115,9 @@ export function assertWorkspaceActive(record: WorkspaceRecord): void {
   }
 }
 
-function assertLeaseHeld(record: WorkspaceRecord, leaseId: string, nowMs: number): WorkspaceLease {
+/** Returns the active lease `leaseId` of an active workspace, or throws. */
+function requireHeldLease(record: WorkspaceRecord, leaseId: string, nowMs: number): WorkspaceLease {
+  assertActive(record);
   if (!record.lease || record.lease.leaseId !== leaseId || record.lease.expiresAt <= nowMs) {
     throw new WorkspaceError(
       'workspace_lease_lost',
@@ -105,126 +127,89 @@ function assertLeaseHeld(record: WorkspaceRecord, leaseId: string, nowMs: number
   return record.lease;
 }
 
-export type NewWorkspaceInput = {
-  id: string;
-  owner: string;
-  repo?: string;
-  baseBranch?: string;
-  idleTtlMs: number;
-  maxLifetimeMs: number;
-  initialLease?: {
-    leaseId: string;
-    holder: string;
-    leaseTtlMs: number;
-    sandboxQueue?: string;
-    worktreePath?: string;
+/** `ttlMs` from now, but never past the workspace's hard lifetime. */
+function cappedExpiry(nowMs: number, ttlMs: number, hardExpiresAt: number): number {
+  return Math.min(nowMs + ttlMs, hardExpiresAt);
+}
+
+function grantLease(
+  leaseId: string,
+  input: NewLeaseInput,
+  hardExpiresAt: number,
+  nowMs: number,
+  current?: WorkspaceLease,
+): WorkspaceLease {
+  return {
+    ...(current ?? { leaseId, holder: input.holder }),
+    expiresAt: cappedExpiry(nowMs, input.leaseTtlMs, hardExpiresAt),
+    heartbeatAt: nowMs,
+    ...(input.sandboxQueue ? { sandboxQueue: input.sandboxQueue } : {}),
+    ...(input.worktreePath ? { worktreePath: input.worktreePath } : {}),
   };
-  nowMs: number;
-};
+}
 
-export function buildNewWorkspaceRecord(
+/** Applies a lease change and slides the idle expiry. */
+function withLease(
+  record: WorkspaceRecord,
+  lease: WorkspaceLease | null,
+  idleTtlMs: number,
+  nowMs: number,
+): WorkspaceRecord {
+  return {
+    ...record,
+    lease,
+    lastActivityAt: nowMs,
+    updatedAt: nowMs,
+    idleExpiresAt: cappedExpiry(nowMs, idleTtlMs, record.hardExpiresAt),
+  };
+}
+
+export function newWorkspace(
   input: NewWorkspaceInput,
-): { workspace: WorkspaceRecord; lease?: WorkspaceLease } {
+  ids: { workspaceId: string; leaseId: string },
+  nowMs: number,
+): WorkspaceRecord {
   const owner = input.owner.trim();
-  if (!owner) {
-    throw new WorkspaceError('workspace_not_found', 'workspace owner is required');
-  }
-  const hardExpiresAt = input.nowMs + input.maxLifetimeMs;
-  const idleExpiresAt = Math.min(input.nowMs + input.idleTtlMs, hardExpiresAt);
-  const lease: WorkspaceLease | null = input.initialLease
-    ? {
-        leaseId: input.initialLease.leaseId,
-        holder: input.initialLease.holder,
-        expiresAt: Math.min(input.nowMs + input.initialLease.leaseTtlMs, hardExpiresAt),
-        heartbeatAt: input.nowMs,
-        ...(input.initialLease.sandboxQueue ? { sandboxQueue: input.initialLease.sandboxQueue } : {}),
-        ...(input.initialLease.worktreePath ? { worktreePath: input.initialLease.worktreePath } : {}),
-      }
-    : null;
-
-  const workspace: WorkspaceRecord = {
-    id: input.id,
+  if (!owner) throw new WorkspaceError('workspace_not_found', 'workspace owner is required');
+  const hardExpiresAt = nowMs + input.maxLifetimeMs;
+  return {
+    id: ids.workspaceId,
     owner,
     status: 'active',
     ...(input.repo ? { repo: input.repo } : {}),
     ...(input.baseBranch ? { baseBranch: input.baseBranch } : {}),
-    createdAt: input.nowMs,
-    updatedAt: input.nowMs,
-    lastActivityAt: input.nowMs,
-    idleExpiresAt,
+    createdAt: nowMs,
+    updatedAt: nowMs,
+    lastActivityAt: nowMs,
+    idleExpiresAt: cappedExpiry(nowMs, input.idleTtlMs, hardExpiresAt),
     hardExpiresAt,
-    lease,
+    lease: input.initialLease ? grantLease(ids.leaseId, input.initialLease, hardExpiresAt, nowMs) : null,
     latestSnapshot: null,
   };
-  return {
-    workspace,
-    ...(lease ? { lease: { ...lease } } : {}),
-  };
 }
 
-export function transitionClaimLease(
+/** Claims a free workspace. The current holder may claim again and keeps its lease id. */
+export function claimLease(
   record: WorkspaceRecord,
-  input: {
-    holder: string;
-    leaseId: string;
-    leaseTtlMs: number;
-    idleTtlMs: number;
-    sandboxQueue?: string;
-    worktreePath?: string;
-    nowMs: number;
-  },
-): { workspace: WorkspaceRecord; lease: WorkspaceLease } {
-  assertWorkspaceActive(record);
-  const current = record.lease;
-  let nextLease: WorkspaceLease;
-
-  if (current && current.expiresAt > input.nowMs) {
-    if (current.holder !== input.holder) {
-      throw new WorkspaceError(
-        'workspace_busy',
-        `workspace ${record.id} is currently leased by another execution`,
-      );
-    }
-    // Idempotent retry by the same holder: extend existing lease.
-    nextLease = {
-      ...current,
-      expiresAt: Math.min(input.nowMs + input.leaseTtlMs, record.hardExpiresAt),
-      heartbeatAt: input.nowMs,
-      ...(input.sandboxQueue ? { sandboxQueue: input.sandboxQueue } : {}),
-      ...(input.worktreePath ? { worktreePath: input.worktreePath } : {}),
-    };
-  } else {
-    nextLease = {
-      leaseId: input.leaseId,
-      holder: input.holder,
-      expiresAt: Math.min(input.nowMs + input.leaseTtlMs, record.hardExpiresAt),
-      heartbeatAt: input.nowMs,
-      ...(input.sandboxQueue ? { sandboxQueue: input.sandboxQueue } : {}),
-      ...(input.worktreePath ? { worktreePath: input.worktreePath } : {}),
-    };
+  input: ClaimLeaseInput,
+  newLeaseId: string,
+  nowMs: number,
+): WorkspaceRecord {
+  assertActive(record);
+  const current = hasLiveLease(record, nowMs) ? record.lease! : undefined;
+  if (current && current.holder !== input.holder) {
+    throw new WorkspaceError(
+      'workspace_busy',
+      `workspace ${record.id} is currently leased by another execution`,
+    );
   }
-
-  const workspace: WorkspaceRecord = {
-    ...record,
-    lease: nextLease,
-    lastActivityAt: input.nowMs,
-    updatedAt: input.nowMs,
-    idleExpiresAt: Math.min(input.nowMs + input.idleTtlMs, record.hardExpiresAt),
-  };
-  return { workspace, lease: { ...nextLease } };
+  const lease = grantLease(newLeaseId, input, record.hardExpiresAt, nowMs, current);
+  return withLease(record, lease, input.idleTtlMs, nowMs);
 }
 
-export function transitionVerifyLease(
-  record: WorkspaceRecord,
-  input: {
-    leaseId: string;
-    expectedWorktreePath?: string;
-    expectedSandboxQueue?: string;
-    nowMs: number;
-  },
-): { workspace: WorkspaceRecord; lease: WorkspaceLease } {
-  assertWorkspaceActive(record);
-  const lease = assertLeaseHeld(record, input.leaseId, input.nowMs);
+/** Checks a lease handed down by a parent run. Never changes the record. */
+export function verifyLease(record: WorkspaceRecord, input: VerifyLeaseInput, nowMs: number): WorkspaceRecord {
+  const lease = requireHeldLease(record, input.leaseId, nowMs);
   if (input.expectedWorktreePath !== undefined && lease.worktreePath !== input.expectedWorktreePath) {
     throw new WorkspaceError(
       'workspace_lease_lost',
@@ -237,119 +222,61 @@ export function transitionVerifyLease(
       `sandbox queue does not match active lease binding on workspace ${record.id}`,
     );
   }
-  return { workspace: copyWorkspace(record), lease: { ...lease } };
+  return record;
 }
 
-export function transitionHeartbeatLease(
+export function heartbeatLease(
   record: WorkspaceRecord,
-  input: {
-    leaseId: string;
-    leaseTtlMs: number;
-    idleTtlMs: number;
-    sandboxQueue?: string;
-    worktreePath?: string;
-    nowMs: number;
-  },
-): { workspace: WorkspaceRecord; lease: WorkspaceLease } {
-  assertWorkspaceActive(record);
-  const current = assertLeaseHeld(record, input.leaseId, input.nowMs);
-  const nextLease: WorkspaceLease = {
-    ...current,
-    expiresAt: Math.min(input.nowMs + input.leaseTtlMs, record.hardExpiresAt),
-    heartbeatAt: input.nowMs,
+  input: HeartbeatLeaseInput,
+  nowMs: number,
+): WorkspaceRecord {
+  const lease: WorkspaceLease = {
+    ...requireHeldLease(record, input.leaseId, nowMs),
+    expiresAt: cappedExpiry(nowMs, input.leaseTtlMs, record.hardExpiresAt),
+    heartbeatAt: nowMs,
     ...(input.sandboxQueue !== undefined ? { sandboxQueue: input.sandboxQueue } : {}),
     ...(input.worktreePath !== undefined ? { worktreePath: input.worktreePath } : {}),
   };
-  const workspace: WorkspaceRecord = {
-    ...record,
-    lease: nextLease,
-    lastActivityAt: input.nowMs,
-    updatedAt: input.nowMs,
-    idleExpiresAt: Math.min(input.nowMs + input.idleTtlMs, record.hardExpiresAt),
-  };
-  return { workspace, lease: { ...nextLease } };
+  return withLease(record, lease, input.idleTtlMs, nowMs);
 }
 
-export function transitionSaveSnapshot(
-  record: WorkspaceRecord,
-  input: {
-    leaseId: string;
-    snapshot: WorkspaceSnapshotMeta;
-    repo?: string;
-    baseBranch?: string;
-    nowMs: number;
-  },
-): { workspace: WorkspaceRecord; previousSnapshotId?: string } {
-  assertWorkspaceActive(record);
-  assertLeaseHeld(record, input.leaseId, input.nowMs);
-  const previousSnapshotId = record.latestSnapshot?.patchRef.id;
-  const workspace: WorkspaceRecord = {
+/** Records the chain-end snapshot. Counts as activity but does not slide the idle expiry. */
+export function saveSnapshot(record: WorkspaceRecord, input: SaveSnapshotInput, nowMs: number): WorkspaceRecord {
+  requireHeldLease(record, input.leaseId, nowMs);
+  return {
     ...record,
-    latestSnapshot: copySnapshot(input.snapshot),
+    latestSnapshot: input.snapshot,
     ...(input.repo !== undefined ? { repo: input.repo } : {}),
     ...(input.baseBranch !== undefined ? { baseBranch: input.baseBranch } : {}),
-    lastActivityAt: input.nowMs,
-    updatedAt: input.nowMs,
-  };
-  return {
-    workspace,
-    ...(previousSnapshotId && previousSnapshotId !== input.snapshot.patchRef.id
-      ? { previousSnapshotId }
-      : {}),
+    lastActivityAt: nowMs,
+    updatedAt: nowMs,
   };
 }
 
-export function transitionReleaseLease(
-  record: WorkspaceRecord,
-  input: { leaseId: string; idleTtlMs: number; nowMs: number },
-): { workspace: WorkspaceRecord; changed: boolean } {
-  if (!record.lease) {
-    return { workspace: copyWorkspace(record), changed: false };
-  }
-  if (record.lease.leaseId !== input.leaseId && record.lease.expiresAt > input.nowMs) {
+/** Releasing an already released lease, or one that has expired, is allowed. */
+export function releaseLease(record: WorkspaceRecord, input: ReleaseLeaseInput, nowMs: number): WorkspaceRecord {
+  if (!record.lease) return record;
+  if (record.lease.leaseId !== input.leaseId && hasLiveLease(record, nowMs)) {
     throw new WorkspaceError(
       'workspace_lease_lost',
       `lease ${input.leaseId} does not match current lease on workspace ${record.id}`,
     );
   }
-  const workspace: WorkspaceRecord = {
-    ...record,
-    lease: null,
-    lastActivityAt: input.nowMs,
-    updatedAt: input.nowMs,
-    idleExpiresAt:
-      record.status === 'active'
-        ? Math.min(input.nowMs + input.idleTtlMs, record.hardExpiresAt)
-        : record.idleExpiresAt,
-  };
-  return { workspace, changed: true };
+  const released = withLease(record, null, input.idleTtlMs, nowMs);
+  return record.status === 'active' ? released : { ...released, idleExpiresAt: record.idleExpiresAt };
 }
 
-export function transitionDestroyWorkspace(
+export function destroyWorkspace(
   record: WorkspaceRecord,
-  input: { tombstoneTtlMs: number; force?: boolean; nowMs: number },
-): { workspace: WorkspaceRecord; changed: boolean; removedSnapshotId?: string } {
-  if (record.status === 'destroyed') {
-    return { workspace: copyWorkspace(record), changed: false };
-  }
-  if (record.status === 'active' && record.lease && record.lease.expiresAt > input.nowMs && !input.force) {
+  input: DestroyWorkspaceInput,
+  nowMs: number,
+): WorkspaceRecord {
+  if (record.status === 'destroyed') return record;
+  if (record.status === 'active' && hasLiveLease(record, nowMs) && !input.force) {
     throw new WorkspaceError(
       'workspace_busy',
       `workspace ${record.id} is currently in use and cannot be destroyed`,
     );
   }
-  const removedSnapshotId = record.latestSnapshot?.patchRef.id;
-  const workspace: WorkspaceRecord = {
-    ...record,
-    status: 'destroyed',
-    lease: null,
-    latestSnapshot: null,
-    updatedAt: input.nowMs,
-    tombstoneUntil: input.nowMs + input.tombstoneTtlMs,
-  };
-  return {
-    workspace,
-    changed: true,
-    ...(removedSnapshotId ? { removedSnapshotId } : {}),
-  };
+  return toTombstone(record, 'destroyed', input.tombstoneTtlMs, nowMs);
 }

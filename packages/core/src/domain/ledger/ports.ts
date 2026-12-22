@@ -1,17 +1,14 @@
 import type { PatchRef } from '../shared/constants';
 import type {
-  WorkspaceLease,
-  WorkspaceRecord,
-  WorkspaceSnapshotMeta,
-  WorkspaceStatus,
-} from '../workspace/types';
-
-export type {
-  WorkspaceLease,
-  WorkspaceRecord,
-  WorkspaceSnapshotMeta,
-  WorkspaceStatus,
-};
+  ClaimLeaseInput,
+  DestroyWorkspaceInput,
+  HeartbeatLeaseInput,
+  NewWorkspaceInput,
+  ReleaseLeaseInput,
+  SaveSnapshotInput,
+  VerifyLeaseInput,
+} from '../workspace/rules';
+import type { WorkspaceLease, WorkspaceRecord } from '../workspace/types';
 
 /**
  * How a run was started, which decides whether it carries a user identity.
@@ -249,16 +246,24 @@ export type McpReserveResult =
   | { ok: true; id: string }
   | { ok: false; reason: 'calls' | 'bytes'; scope: 'run' | 'upstream' };
 
-export type McpCallDraft = {
-  runId: string;
-  initiator: string | null;
-  upstream: string | null;
-  tool: string;
-  params: unknown;
+type McpCallRequest = Pick<McpCallLogRecord, 'runId' | 'initiator' | 'upstream' | 'tool' | 'params'>;
+
+export type McpCallResult = {
   resultCount: number;
   bytes: number;
   durationMs: number;
   outcome: Exclude<McpCallOutcome, 'pending'>;
+};
+
+export type McpCallDraft = McpCallRequest & McpCallResult;
+
+export type McpReserveRequest = McpCallRequest & {
+  /** Limits on this upstream's usage within the run. */
+  maxCalls: number;
+  maxBytes: number;
+  /** Limits on the whole run across all upstreams. Not checked when omitted. */
+  runMaxCalls?: number;
+  runMaxBytes?: number;
 };
 
 /**
@@ -274,28 +279,8 @@ export interface McpCallLogStore extends ExpiringStore {
    * already spent, insert `over_limit` with bytes 0 and return ok: false.
    * Postgres takes `pg_advisory_xact_lock(hashtextextended(run_id, 0))`.
    */
-  reserveOrReject(args: {
-    runId: string;
-    initiator: string | null;
-    upstream: string | null;
-    tool: string;
-    params: unknown;
-    /** Limits on this upstream's usage within the run. */
-    maxCalls: number;
-    maxBytes: number;
-    /** Limits on the whole run across all upstreams. Not checked when omitted. */
-    runMaxCalls?: number;
-    runMaxBytes?: number;
-  }): Promise<McpReserveResult>;
-  finalize(
-    id: string,
-    patch: {
-      outcome: Exclude<McpCallOutcome, 'pending'>;
-      bytes: number;
-      durationMs: number;
-      resultCount: number;
-    },
-  ): Promise<void>;
+  reserveOrReject(request: McpReserveRequest): Promise<McpReserveResult>;
+  finalize(id: string, result: McpCallResult): Promise<void>;
   usage(runId: string): Promise<McpCallUsage>;
   listByRun(runId: string): Promise<McpCallLogRecord[]>;
 }
@@ -319,17 +304,7 @@ export type RepoGrantRecord = {
   createdAt: number;
 };
 
-export type RepoGrantDraft = {
-  runId: string;
-  repo: string;
-  branch: string;
-  requester: RepoGrantRequester;
-  initiator: string | null;
-  approver: string;
-  decision: RepoGrantDecision;
-  reason: string | null;
-  expiresAt: number;
-};
+export type RepoGrantDraft = Omit<RepoGrantRecord, 'id' | 'createdAt'> & { expiresAt: number };
 
 export interface RepoGrantStore extends ExpiringStore {
   record(input: RepoGrantDraft): Promise<RepoGrantRecord>;
@@ -345,81 +320,15 @@ export type BundleDownloadRecord = {
   createdAt: number;
 };
 
+export type BundleDownloadDraft = Omit<BundleDownloadRecord, 'id' | 'createdAt'> & { expiresAt: number };
+
 export interface BundleDownloadStore extends ExpiringStore {
-  record(input: { runId: string; repo: string; branch: string; expiresAt: number }): Promise<BundleDownloadRecord>;
+  record(input: BundleDownloadDraft): Promise<BundleDownloadRecord>;
   listBundleDownloadsByRun(runId: string): Promise<BundleDownloadRecord[]>;
 }
 
-export type CreateWorkspaceStoreInput = {
-  owner: string;
-  repo?: string;
-  baseBranch?: string;
-  idleTtlMs: number;
-  maxLifetimeMs: number;
-  /** When set, atomically creates the workspace with an active lease for this holder. */
-  initialLease?: {
-    holder: string;
-    leaseTtlMs: number;
-    sandboxQueue?: string;
-    worktreePath?: string;
-  };
-};
-
-export type ClaimWorkspaceLeaseStoreInput = {
-  workspaceId: string;
-  owner: string;
-  holder: string;
-  leaseTtlMs: number;
-  idleTtlMs: number;
-  tombstoneTtlMs: number;
-  sandboxQueue?: string;
-  worktreePath?: string;
-};
-
-export type VerifyWorkspaceLeaseStoreInput = {
-  workspaceId: string;
-  owner: string;
-  leaseId: string;
-  tombstoneTtlMs: number;
-  /** When set, verifies that the active lease is bound to this exact worktree path. */
-  expectedWorktreePath?: string;
-  /** When set, verifies that the active lease is bound to this exact sandbox queue. */
-  expectedSandboxQueue?: string;
-};
-
-export type HeartbeatWorkspaceLeaseStoreInput = {
-  workspaceId: string;
-  owner: string;
-  leaseId: string;
-  leaseTtlMs: number;
-  idleTtlMs: number;
-  tombstoneTtlMs: number;
-  sandboxQueue?: string;
-  worktreePath?: string;
-};
-
-export type SaveWorkspaceSnapshotStoreInput = {
-  workspaceId: string;
-  owner: string;
-  leaseId: string;
-  snapshot: WorkspaceSnapshotMeta;
-  repo?: string;
-  baseBranch?: string;
-};
-
-export type ReleaseWorkspaceLeaseStoreInput = {
-  workspaceId: string;
-  owner: string;
-  leaseId: string;
-  idleTtlMs: number;
-};
-
-export type DestroyWorkspaceStoreInput = {
-  workspaceId: string;
-  owner: string;
-  tombstoneTtlMs: number;
-  force?: boolean;
-};
+/** Selects one workspace on behalf of its owner. */
+export type WorkspaceTarget = { workspaceId: string; owner: string };
 
 export type WorkspaceSweepResult = {
   /** Active workspaces transitioned to expired tombstones. */
@@ -439,7 +348,7 @@ export type WorkspaceSweepResult = {
  * cannot probe other users' workspace ids.
  */
 export interface WorkspaceStore extends ExpiringStore {
-  create(input: CreateWorkspaceStoreInput): Promise<{ workspace: WorkspaceRecord; lease?: WorkspaceLease }>;
+  create(input: NewWorkspaceInput): Promise<{ workspace: WorkspaceRecord; lease?: WorkspaceLease }>;
   /** Returns the workspace (including expired/destroyed tombstones) for its owner, or throws `workspace_not_found`. */
   inspect(workspaceId: string, owner: string, tombstoneTtlMs?: number): Promise<WorkspaceRecord>;
   /** Lists workspaces owned by `owner`. By default excludes tombstones unless `includeTombstones` is true. */
@@ -448,20 +357,20 @@ export interface WorkspaceStore extends ExpiringStore {
     options?: { includeTombstones?: boolean; tombstoneTtlMs?: number },
   ): Promise<WorkspaceRecord[]>;
   /** Atomically claims (or idempotently renews for the same holder) a lease on an active workspace. */
-  claimLease(input: ClaimWorkspaceLeaseStoreInput): Promise<{ workspace: WorkspaceRecord; lease: WorkspaceLease }>;
+  claimLease(input: WorkspaceTarget & ClaimLeaseInput & { tombstoneTtlMs: number }): Promise<{ workspace: WorkspaceRecord; lease: WorkspaceLease }>;
   /** Verifies an existing parent-delegated lease without claiming a new one. */
-  verifyLease(input: VerifyWorkspaceLeaseStoreInput): Promise<{ workspace: WorkspaceRecord; lease: WorkspaceLease }>;
+  verifyLease(input: WorkspaceTarget & VerifyLeaseInput & { tombstoneTtlMs: number }): Promise<{ workspace: WorkspaceRecord; lease: WorkspaceLease }>;
   /** Extends an active lease and slides idle expiry (capped by hardExpiresAt). */
-  heartbeatLease(input: HeartbeatWorkspaceLeaseStoreInput): Promise<WorkspaceLease>;
+  heartbeatLease(input: WorkspaceTarget & HeartbeatLeaseInput & { tombstoneTtlMs: number }): Promise<WorkspaceLease>;
   /** Commits a new chain-end snapshot metadata pointer; returns the previous snapshot patch id if replaced. */
   saveSnapshot(
-    input: SaveWorkspaceSnapshotStoreInput,
+    input: WorkspaceTarget & SaveSnapshotInput,
   ): Promise<{ workspace: WorkspaceRecord; previousSnapshotId?: string }>;
   /** Releases a held lease; idempotent if already released. */
-  releaseLease(input: ReleaseWorkspaceLeaseStoreInput): Promise<WorkspaceRecord>;
+  releaseLease(input: WorkspaceTarget & ReleaseLeaseInput): Promise<WorkspaceRecord>;
   /** Marks a workspace destroyed with tombstone retention; returns removed snapshot patch id if any. */
   destroy(
-    input: DestroyWorkspaceStoreInput,
+    input: WorkspaceTarget & DestroyWorkspaceInput,
   ): Promise<{ workspace: WorkspaceRecord; removedSnapshotId?: string }>;
   /** Transitions expired active workspaces to tombstones and purges tombstones past `tombstoneUntil`. */
   sweepWorkspaces(tombstoneTtlMs: number, nowMs?: number): Promise<WorkspaceSweepResult>;

@@ -50,18 +50,16 @@ export function nextExtendedExpiry(currentExpiresAt: number, ttlMs: number, nowM
 }
 
 /**
- * Idempotently accumulates token usage from one revoked key onto a run total.
- * Repeating the same `key` is a no-op so activity retries never double-count.
+ * Adds the token usage of one revoked key to a run total. Repeating the same
+ * `key` changes nothing, so activity retries never double-count.
  */
-export function applyAccumulateUsage(
+export function addUsageOnce(
   current: { usedTokens: number; accumulatedKey: string | null },
   key: string,
   used: number,
-): { usedTokens: number; accumulatedKey: string; changed: boolean } {
-  if (current.accumulatedKey === key) {
-    return { usedTokens: current.usedTokens, accumulatedKey: key, changed: false };
-  }
-  return { usedTokens: current.usedTokens + used, accumulatedKey: key, changed: true };
+): { usedTokens: number; accumulatedKey: string } {
+  const alreadyCounted = current.accumulatedKey === key;
+  return { usedTokens: current.usedTokens + (alreadyCounted ? 0 : used), accumulatedKey: key };
 }
 
 /** Sanitizes a JSONB/unknown upstreams array down to strings only. */
