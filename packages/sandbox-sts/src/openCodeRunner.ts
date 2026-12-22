@@ -62,14 +62,15 @@ export type OpenCodeConfig = {
   share: 'disabled';
   model: string;
   permission: Record<string, PermissionValue>;
-  provider: {
-    orchestrator: {
+  provider: Record<
+    string,
+    {
       npm: string;
       name: string;
-      options: { baseURL: string; apiKey: string };
-      models: { model: { name: string } };
-    };
-  };
+      options: { name: string; baseURL: string; apiKey: string };
+      models: { model: { name: string; options?: { reasoningEffort: string } } };
+    }
+  >;
   mcp?: {
     'code-agent': {
       type: 'remote';
@@ -150,15 +151,20 @@ export function promptFor(
 
 export function buildOpenCodeConfig(
   input: Pick<AgentRunInput, 'role' | 'llmBaseUrl' | 'runKey' | 'mcpUrl' | 'refsDir'>,
-  options: { extraBashAllow?: readonly string[] } = {},
+  options: { extraBashAllow?: readonly string[]; reasoningEffort?: string } = {},
 ): OpenCodeConfig {
   const writes = input.role === 'coder';
   const extraAllow = options.extraBashAllow ?? parseExtraBashAllow(process.env.SANDBOX_BASH_EXTRA_ALLOW);
+  const reasoningEffort = (options.reasoningEffort ?? process.env.AGENT_REASONING_EFFORT)?.trim();
+  // OpenCode passes model options under the provider ID. The provider package reads them only under
+  // its own name or `openaiCompatible`. The ID is also part of the system prompt, so it changes only
+  // when there is an option to pass.
+  const providerId = reasoningEffort ? 'openaiCompatible' : 'orchestrator';
   const config: OpenCodeConfig = {
     $schema: 'https://opencode.ai/config.json',
     autoupdate: false,
     share: 'disabled',
-    model: 'orchestrator/model',
+    model: `${providerId}/model`,
     permission: {
       ...TOOL_RULES,
       ...(input.mcpUrl ? MCP_TOOL_RULES : {}),
@@ -166,11 +172,13 @@ export function buildOpenCodeConfig(
       ...(input.refsDir ? referencePermissions(input.refsDir, writes, extraAllow) : {}),
     },
     provider: {
-      orchestrator: {
+      [providerId]: {
         npm: '@ai-sdk/openai-compatible',
         name: 'orchestrator proxy',
-        options: { baseURL: input.llmBaseUrl, apiKey: '{env:LLM_RUN_KEY}' },
-        models: { model: { name: 'model' } },
+        // The provider package returns the signatures of Gemini tool calls only under the name `google`.
+        // Other models do not send signatures, so the name changes nothing for them.
+        options: { name: 'google', baseURL: input.llmBaseUrl, apiKey: '{env:LLM_RUN_KEY}' },
+        models: { model: { name: 'model', ...(reasoningEffort ? { options: { reasoningEffort } } : {}) } },
       },
     },
   };
@@ -205,13 +213,14 @@ export class OpenCodeRunner implements AgentRunner {
       throw ApplicationFailure.retryable('sandbox worker shutting down', 'SandboxShutdown');
     }
 
+    const config = buildOpenCodeConfig(input);
     const env = {
       ...openCodeEnv(),
-      OPENCODE_CONFIG_CONTENT: JSON.stringify(buildOpenCodeConfig(input)),
+      OPENCODE_CONFIG_CONTENT: JSON.stringify(config),
       LLM_RUN_KEY: input.runKey,
     };
 
-    const args = ['run', '--format', 'json', '--model', 'orchestrator/model', '--dir', input.workdir];
+    const args = ['run', '--format', 'json', '--model', config.model, '--dir', input.workdir];
     // Resume across paths/pods strictly via `-s <sessionId>` (never `--continue`, which matches cwd).
     if (input.sessionId) {
       args.push('-s', input.sessionId);

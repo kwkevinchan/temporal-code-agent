@@ -76,6 +76,7 @@ Scope and conventions:
 | `AGENT_RUNNER` | `sandbox` | `opencode` | Not set by chart | Selects the sandbox `AgentRunner` implementation (currently only `opencode` is supported). | `v0.0.1` |
 | `AGENT_PROMPT_RESEARCHER` | `sandbox` | Built-in researcher prompt | `sandbox.prompts.researcher` | Optional custom role prompt that **replaces the entire built-in researcher prompt** (not appended). See [Custom Role Prompts](#custom-role-prompts). | `v0.2.0` |
 | `AGENT_PROMPT_CODER` | `sandbox` | Built-in coder prompt | `sandbox.prompts.coder` | Optional custom role prompt that **replaces the entire built-in coder prompt** (not appended). See [Custom Role Prompts](#custom-role-prompts). | `v0.2.0` |
+| `AGENT_REASONING_EFFORT` | `sandbox` | Unset (not sent) | Not set by chart | Value of `reasoning_effort` in every OpenCode model request, for example `low`. It is not validated; use a value that the upstream model accepts. | `v0.2.0` |
 | `WORKSPACE_IDLE_TTL_DAYS` | `orchestrator` | `7` | Not set by chart | Days of inactivity before an active workspace transitions to an `expired` tombstone. See [Workspaces](./workspaces.md). | `v0.2.0` |
 | `WORKSPACE_MAX_LIFETIME_DAYS` | `orchestrator` | `30` | Not set by chart | Admin hard maximum lifetime in days from workspace creation regardless of heartbeats. See [Workspaces](./workspaces.md). | `v0.2.0` |
 | `WORKSPACE_TOMBSTONE_DAYS` | `orchestrator` | `30` | Not set by chart | Days to retain `expired` or `destroyed` workspace tombstones before purging them. See [Workspaces](./workspaces.md). | `v0.2.0` |
