@@ -2,6 +2,8 @@
 
 The orchestrator can expose `POST /mcp` (stateless MCP Streamable HTTP, protocol `2025-06-18`) on the same proxy listener as `/v1`. Each sandbox sees a single remote MCP server whose tools are namespaced as `<upstream>__<tool>`. The sandbox authenticates with its short-lived per-run bearer key; that key is never forwarded upstream, and sandboxes never hold upstream credentials.
 
+Some upstream tools describe their input with a JSON Schema that refers back to an ancestor schema. Those cycles are rewritten before the tool is published to the agent: the schema the agent sees has no `$ref` left, and each nested position that would have looped is described with a short "Nested value ..." text. A schema with no cycle is published unchanged. Arguments from `tools/call` are forwarded to the upstream unchanged and checked there.
+
 ## Activation and URLs
 
 The `/mcp` endpoint is disabled unless at least one of the following is configured:

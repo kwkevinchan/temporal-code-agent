@@ -4,6 +4,7 @@ import type { McpCallLogStore, McpCallOutcome, RepoGrantStore, RunKeyRecord, Run
 import { redactForLog, redactText } from '../../domain/security/redact';
 import { renderToolContent, UNTRUSTED_NOTICE } from '../../domain/security/untrustedWrap';
 import { isRecord } from '../../domain/shared/record';
+import { rewriteCyclicInputSchema } from '../../domain/shared/rewriteCyclicInputSchema';
 import type { DelegationAddStepHandler } from '../../usecases/delegation/addStep';
 import type { TokenExchangeAdapter, UpstreamTokenResult } from '../../usecases/ports/tokenExchange';
 import { repoAccessEnabled } from '../env-config/repoAllowlistEnv';
@@ -232,7 +233,8 @@ export class McpGateway {
       {
         name: prefixToolName(upstream.name, tool.name),
         ...(tool.description ? { description: tool.description } : {}),
-        inputSchema: tool.inputSchema ?? { type: 'object' },
+        // Cyclic refs are rewritten for the agent. tools/call still forwards the raw arguments.
+        inputSchema: tool.inputSchema == null ? { type: 'object' } : rewriteCyclicInputSchema(tool.inputSchema),
       },
     ];
   }
