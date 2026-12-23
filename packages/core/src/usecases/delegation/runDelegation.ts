@@ -1,4 +1,4 @@
-import { readDelegationPlan } from '../../domain/delegation/plan';
+import { PLAN_TOO_LONG, applyCeilings, readDelegationPlan } from '../../domain/delegation/plan';
 import {
   DEFAULT_PLAN_TTL_MS,
   type DelegationFinalResult,
@@ -51,6 +51,8 @@ export async function runDelegation(
       await finalizeDelegationChain(run);
       throw error;
     }
+    // An invalid plan fails the workflow, like every other error in the plan: nothing started yet.
+    if (failureTypeOf(error) === PLAN_TOO_LONG) throw error;
     run.ending = { status: 'failed', reason: failureTypeOf(error) ?? messageOf(error) };
   }
   return finalizeDelegationChain(run);
@@ -69,6 +71,7 @@ async function verifyOwner(run: DelegationRun): Promise<void> {
     runId,
   });
   run.verified = verified.verified === true;
+  applyCeilings(plan, input, verified.delegationCeilings);
   if (verified.verified && verified.requestedBy && verified.requestedBy !== owner) {
     throw new WorkflowFailure(
       `verified grant requestedBy "${verified.requestedBy}" does not match owner "${owner}"`,
@@ -76,7 +79,7 @@ async function verifyOwner(run: DelegationRun): Promise<void> {
     );
   }
   if (!ticket) return;
-  const longestRunMs = DEFAULT_PLAN_TTL_MS + limits.maxExecutionMs + limits.approvalTimeoutMs;
+  const longestRunMs = DEFAULT_PLAN_TTL_MS + run.executionExpiryMs + limits.approvalTimeoutMs;
   const { accepted } = await deps.orchestrator.acceptDelegationAuth({
     runId,
     workflowId,
@@ -111,7 +114,7 @@ async function waitForQuota(run: DelegationRun): Promise<Ending | undefined> {
   if (run.stopped) return run.stopped;
   if (!run.quotaGranted) return PLAN_EXPIRED;
   run.status = 'running';
-  await run.extendRunExpiry(limits.maxExecutionMs + limits.approvalTimeoutMs);
+  await run.extendRunExpiry(run.executionExpiryMs + limits.approvalTimeoutMs);
   return undefined;
 }
 
@@ -151,6 +154,8 @@ async function approveStep(run: DelegationRun, step: DelegationStep): Promise<'a
 /** Runs one step and records its outcome. A failed step ends the chain only for the reasons below. */
 async function executeStep(run: DelegationRun, step: DelegationStep, index: number): Promise<Ending | undefined> {
   const { outcomes, plan, runtime, usage } = run;
+  // A longer execution time than the record covers: renew the record for each step.
+  if (plan.limits.maxExecutionMs > run.executionExpiryMs) await run.extendRunExpiry(run.executionExpiryMs);
   const attempt = await runStep(run, step, index);
   if ('outcome' in attempt) {
     outcomes.push(attempt.outcome);

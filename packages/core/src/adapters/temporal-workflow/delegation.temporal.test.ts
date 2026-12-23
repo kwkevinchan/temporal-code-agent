@@ -281,6 +281,7 @@ async function withWorker<T>(
       quotaClient,
       jtiStore: stores.jtis,
       now: nowFn,
+      env: { ...process.env, ...options.envConfig },
       config: parseDelegationConfig({
         DELEGATION_BACKSTAGE_BASE_URL: 'http://backstage.test:7007',
         ...(options.envConfig ?? {}),
@@ -1433,6 +1434,44 @@ test('Temporal: DELEGATION_MAX_CONCURRENT_PER_USER env var takes effect when quo
       await h.executeUpdate(approveStep, { args: [{ stepId: 's1', decision: 'approve' }] });
       assert.equal(((await h.result()) as DelegationFinalResult).status, 'completed');
     }
+  });
+});
+
+test('Temporal: configured ceilings let a chain go past the built-in limits', async () => {
+  const run = (ctx: Parameters<Parameters<typeof withWorker>[1]>[0], workflowId: string, count: number) =>
+    ctx.env.client.workflow.execute('delegationWorkflow', {
+      taskQueue: ctx.taskQueue,
+      workflowId,
+      args: [
+        {
+          owner: 'user:default/alice',
+          workspaceKey: 'alice',
+          brief: { instructions: 'long chain' },
+          quota: { exempt: true },
+          limits: { maxTokens: 'unlimited', maxExecutionMs: 'unlimited', maxSteps: 'unlimited' },
+          steps: Array.from({ length: count }, (_, i) => ({
+            id: `s${i}`,
+            title: `Step ${i}`,
+            kind: 'agent' as const,
+            instructions: 'work',
+          })),
+        } satisfies DelegationWorkflowInput,
+      ],
+    }) as Promise<DelegationFinalResult>;
+
+  const envConfig = {
+    DELEGATION_MAX_STEPS: '11',
+    DELEGATION_MAX_TOKENS: 'unlimited',
+    DELEGATION_MAX_EXECUTION_SECONDS: 'unlimited',
+  };
+  await withWorker({ envConfig, revokeTokensSequence: Array(11).fill(400_000) }, async ctx => {
+    const result = await run(ctx, 'wf-ceilings-raised', 11);
+    assert.equal(result.status, 'completed');
+    assert.equal(result.steps.length, 11);
+    assert.equal(result.usedTokens, 4_400_000);
+    await assert.rejects(run(ctx, 'wf-ceilings-steps', 12), (error: Error & { cause?: Error }) =>
+      /12 steps, exceeding maxSteps \(11\)/.test(String(error.cause?.message)),
+    );
   });
 });
 

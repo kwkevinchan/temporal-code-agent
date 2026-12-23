@@ -1,6 +1,7 @@
 import type { PatchRef, RunKey } from '../../domain/shared/constants';
 import type { VerifiedGrant, VerifyGrantInput } from './grantVerifier';
 import type {
+  DelegationCeilings,
   DelegationFinalResult,
   DelegationResultDeliveryConfig,
   DelegationTarget,
@@ -18,6 +19,12 @@ import type {
   VerifyWorkspaceLeaseArgs,
 } from '../workspace/workspaceService';
 import type { WorkspaceLease, WorkspaceRecord } from '../../domain/workspace/types';
+
+/** Settings that a workflow gets with its first activity result. Each one is missing when it has its default. */
+export type VerifyGrantSettings = {
+  upsertSearchAttributes?: boolean;
+  delegationCeilings?: DelegationCeilings;
+};
 
 export type PushResult = {
   branchUrl: string;
@@ -208,7 +215,7 @@ export interface OrchestratorActivities {
   isWorkflowRunning(args: { workflowId: string }): Promise<{ running: boolean }>;
 
   // Core run activities
-  verifyGrant(args: VerifyGrantInput): Promise<VerifiedGrant & { upsertSearchAttributes?: boolean }>;
+  verifyGrant(args: VerifyGrantInput): Promise<VerifiedGrant & VerifyGrantSettings>;
   issueRunKey(args: IssueRunKeyArgs): Promise<RunKey>;
   discoverSandboxes(): Promise<string[]>;
   sourceFor(args: {

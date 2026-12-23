@@ -178,9 +178,9 @@ Run-level MCP context (`trigger`, `initiator`, `verified`, `upstreams`, `extra.t
 
 | Limit | Built-in default | Hard ceiling | Scope |
 |---|---|---|---|
-| `maxCallsPerRun` | `30` | `10000` | Document-level caps total calls across all upstreams; upstream-level caps calls to that upstream. |
+| `maxCallsPerRun` | `30` | `10000` or `unlimited` | Document-level caps total calls across all upstreams; upstream-level caps calls to that upstream. |
 | `maxResponseBytes` | `16384` (16 KiB) | `8388608` (8 MiB) | Maximum upstream response payload for a single `tools/call`. |
-| `maxRunBytes` | `262144` (256 KiB) | `33554432` (32 MiB) | Cumulative response bytes per run (document-wide and/or per upstream). |
+| `maxRunBytes` | `262144` (256 KiB) | `33554432` (32 MiB) or `unlimited` | Cumulative response bytes per run (document-wide and/or per upstream). |
 | `timeoutMs` | `10000` (10 s) | `120000` (120 s) | Per-call upstream HTTP timeout. |
 
 - Call and byte usage are summed from `orchestrator_mcp_calls`, so revoking and reissuing a run key does not reset quotas.

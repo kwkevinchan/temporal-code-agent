@@ -29,6 +29,9 @@ export const MCP_LIMIT_CEILINGS: McpLimits = {
   timeoutMs: 120_000,
 };
 
+/** The run totals only count. The other limits protect the memory and the sockets of the process. */
+export const UNLIMITED_LIMIT_KEYS: readonly (keyof McpLimits)[] = ['maxCallsPerRun', 'maxRunBytes'];
+
 export const DEFAULT_MAX_MCP_REQUEST_BYTES = 1024 * 1024;
 
 export const MCP_PROTOCOL_VERSION = '2025-06-18';

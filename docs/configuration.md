@@ -90,6 +90,10 @@ Scope and conventions:
 | `DELEGATION_RESULT_PLUGIN_ID` | `orchestrator` | `ai-chat` | Not set by chart | Backstage plugin ID hosting the delegation result-delivery action. See [Delegation](./delegation.md#result-delivery). | `v0.2.0` | [Delegation and quota workflows](./delegation.md) |
 | `DELEGATION_RESULT_ACTION_ID` | `orchestrator` | `deliver-delegation-result` | Not set by chart | Backstage action ID invoked by `deliverDelegationResult` (must declare `destructive: false` for write-scoped delegation tokens). See [Delegation](./delegation.md#result-delivery). | `v0.2.0` | [Delegation and quota workflows](./delegation.md) |
 | `DELEGATION_MAX_CONCURRENT_PER_USER` | `orchestrator` | `2` | Not set by chart | Default maximum concurrent active delegation chains per user enforced by `userQuotaWorkflow` (integer `1`–`20`). See [Delegation](./delegation.md). | `v0.2.0` | [Delegation and quota workflows](./delegation.md) |
+| `DELEGATION_MAX_STEPS` | `orchestrator` | `10` | `delegation.maxSteps` | Most steps in a delegation: a positive integer or `unlimited`. Also the default for a plan without this limit. See [Budgets](./delegation.md#budgets). | `v0.2.0` | [Delegation and quota workflows](./delegation.md) |
+| `DELEGATION_MAX_TOOL_CALLS` | `orchestrator` | `40` | `delegation.maxToolCalls` | Most tool calls of the agent steps in a delegation: a positive integer or `unlimited`. Also the default for a plan without this limit. See [Budgets](./delegation.md#budgets). | `v0.2.0` | [Delegation and quota workflows](./delegation.md) |
+| `DELEGATION_MAX_TOKENS` | `orchestrator` | `500000` | `delegation.maxTokens` | Most tokens of the agent steps in a delegation: a positive integer or `unlimited`. Also the default for a plan without this limit. See [Budgets](./delegation.md#budgets). | `v0.2.0` | [Delegation and quota workflows](./delegation.md) |
+| `DELEGATION_MAX_EXECUTION_SECONDS` | `orchestrator` | `7200` | `delegation.maxExecutionSeconds` | Longest execution time of the agent steps in a delegation, in seconds: a positive integer or `unlimited`. Also the default for a plan without this limit. See [Budgets](./delegation.md#budgets). | `v0.2.0` | [Delegation and quota workflows](./delegation.md) |
 
 ## Helm Chart Values Mapping
 
@@ -124,6 +128,7 @@ The table below maps [`charts/temporal-code-agent/values.yaml`](../charts/tempor
 | `grant.existingSecret` | `""` | Populates `ASYNC_TASK_GRANT_SECRET` and optional `ASYNC_TASK_GRANT_AUDIENCE` from `secretKeyRef` when non-empty. |
 | `grant.allowUnverifiedRuns` | `false` | Sets `ALLOW_UNVERIFIED_RUNS` (`"true"` or `"false"`). |
 | `upsertSearchAttributes` | `true` | Renders `UPSERT_SEARCH_ATTRIBUTES="false"` when set to `false` (omitted when `true`, which defaults to on). |
+| `delegation.maxSteps`, `delegation.maxToolCalls`, `delegation.maxTokens`, `delegation.maxExecutionSeconds` | `""`, `""`, `""`, `""` | Set `DELEGATION_MAX_STEPS`, `DELEGATION_MAX_TOOL_CALLS`, `DELEGATION_MAX_TOKENS`, and `DELEGATION_MAX_EXECUTION_SECONDS` on `orchestrator` when non-empty. |
 | `orchestrator.replicas` | `1` | Orchestrator Deployment replica count (`> 1` requires `store.type=postgres`). |
 | `orchestrator.extraEnv` | `[]` | Extra Kubernetes `env` entries appended to the orchestrator container. |
 | `orchestrator.resources`, `orchestrator.nodeSelector`, `orchestrator.affinity` | `{}` | Pod resources, node selector, and affinity for `orchestrator`. |

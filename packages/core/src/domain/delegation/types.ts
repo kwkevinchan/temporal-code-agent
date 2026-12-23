@@ -6,6 +6,14 @@ export const DEFAULT_MAX_STEPS = 10;
 export const DEFAULT_MAX_TOOL_CALLS = 40;
 export const DEFAULT_MAX_TOKENS = 500_000;
 export const DEFAULT_MAX_EXECUTION_MS = 2 * 60 * 60 * 1000;
+
+/** Accepted instead of a number for every budget of a delegation, in the input and in the settings. */
+export const UNLIMITED = 'unlimited';
+/** The run counters are 32-bit integers, so an unlimited count ends here. */
+const MAX_COUNT = 2_147_483_647;
+/** An unlimited duration ends after one year, which Temporal timers and run records can hold. */
+const MAX_DURATION_MS = 365 * 24 * 60 * 60 * 1000;
+
 export const DEFAULT_APPROVAL_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 export const DEFAULT_PLAN_TTL_MS = 8 * 60 * 60 * 1000;
 export const DEFAULT_MAX_CONCURRENT_PER_USER = 2;
@@ -103,6 +111,16 @@ export type DelegationLimits = {
   denyEntities: string[];
 };
 
+export type DelegationBudget = 'maxSteps' | 'maxToolCalls' | 'maxTokens' | 'maxExecutionMs';
+export type BudgetValue = number | typeof UNLIMITED;
+
+/** Limits as a caller gives them. `normalizeDelegationLimits` turns them into numbers. */
+export type DelegationLimitsInput = Partial<Omit<DelegationLimits, DelegationBudget>> &
+  Partial<Record<DelegationBudget, BudgetValue>>;
+
+/** Budget ceilings that the operator configured. A missing one keeps its default. */
+export type DelegationCeilings = Partial<Record<DelegationBudget, BudgetValue>>;
+
 export type DelegationAuthInput = {
   requestedBy?: string;
   approvedBy?: string;
@@ -144,7 +162,7 @@ export type DelegationWorkflowInput = {
   };
   steps: DelegationStep[];
   /** Limits and deny lists frozen at confirmation time. */
-  limits?: Partial<DelegationLimits>;
+  limits?: DelegationLimitsInput;
   /** Plan expiration deadline (ISO string or epoch ms); clamped to at most 8 hours from `createdAt`. */
   planExpiresAt?: string | number;
   /** Plan creation timestamp (epoch ms); defaults to workflow start time. */
@@ -313,18 +331,30 @@ export function quotaWorkflowIdFor(owner: string): string {
   return `${QUOTA_WORKFLOW_PREFIX}${owner.trim().toLowerCase()}`;
 }
 
-/** Fills in the default limits. The defaults are also the hard maximum. */
-export function normalizeDelegationLimits(partial?: Partial<DelegationLimits>): DelegationLimits {
+/**
+ * Fills in missing limits and applies the ceilings. A ceiling is also the default of its limit.
+ * Without `ceilings`, the built-in values apply.
+ */
+export function normalizeDelegationLimits(
+  partial?: DelegationLimitsInput,
+  ceilings: DelegationCeilings = {},
+): DelegationLimits {
   const given = partial ?? {};
+  const budget = (name: DelegationBudget, fallback: number, max: number) =>
+    clampLimit(given[name] === UNLIMITED ? max : given[name], toNumber(ceilings[name] ?? fallback, max));
   return {
-    maxSteps: clampLimit(given.maxSteps, DEFAULT_MAX_STEPS),
-    maxToolCalls: clampLimit(given.maxToolCalls, DEFAULT_MAX_TOOL_CALLS),
-    maxTokens: clampLimit(given.maxTokens, DEFAULT_MAX_TOKENS),
-    maxExecutionMs: clampLimit(given.maxExecutionMs, DEFAULT_MAX_EXECUTION_MS),
+    maxSteps: budget('maxSteps', DEFAULT_MAX_STEPS, MAX_COUNT),
+    maxToolCalls: budget('maxToolCalls', DEFAULT_MAX_TOOL_CALLS, MAX_COUNT),
+    maxTokens: budget('maxTokens', DEFAULT_MAX_TOKENS, MAX_COUNT),
+    maxExecutionMs: budget('maxExecutionMs', DEFAULT_MAX_EXECUTION_MS, MAX_DURATION_MS),
     approvalTimeoutMs: clampLimit(given.approvalTimeoutMs, DEFAULT_APPROVAL_TIMEOUT_MS),
     circuitBreakerThreshold: clampLimit(given.circuitBreakerThreshold, DEFAULT_CIRCUIT_BREAKER_THRESHOLD),
     denyEntities: readDenyList(given.denyEntities),
   };
+}
+
+function toNumber(value: BudgetValue, max: number): number {
+  return value === UNLIMITED ? max : Math.min(value, max);
 }
 
 function clampLimit(value: unknown, max: number): number {

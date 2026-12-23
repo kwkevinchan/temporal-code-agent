@@ -4,6 +4,8 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { resolveContractOperation, validateJsonSchema } from '../../domain/contracts/contractValidator';
+import { parseDelegationCeilings } from '../env-config/delegationEnv';
+import { normalizeDelegationLimits } from '../../domain/delegation/types';
 import type { DelegationFinalResult, WorkflowContract } from '../../domain/delegation/types';
 import {
   createDelegationActivities,
@@ -419,6 +421,33 @@ test('parseDelegationConfig validates URLs and concurrency bounds', () => {
 
   assert.throws(() => parseDelegationConfig({ DELEGATION_BACKSTAGE_BASE_URL: 'ftp://bad' }), /http\(s\) URL/);
   assert.throws(() => parseDelegationConfig({ DELEGATION_MAX_CONCURRENT_PER_USER: '0' }), /integer between 1 and 20/);
+});
+
+test('parseDelegationCeilings reads positive integers and "unlimited"', () => {
+  assert.equal(parseDelegationCeilings({}), undefined);
+  assert.equal(parseDelegationCeilings({ DELEGATION_MAX_TOKENS: ' ' }), undefined);
+  assert.deepEqual(
+    parseDelegationCeilings({ DELEGATION_MAX_TOKENS: '2000000', DELEGATION_MAX_EXECUTION_SECONDS: '60' }),
+    { maxTokens: 2_000_000, maxExecutionMs: 60_000 },
+  );
+  assert.deepEqual(parseDelegationCeilings({ DELEGATION_MAX_STEPS: 'unlimited' }), { maxSteps: 'unlimited' });
+  for (const bad of ['0', '-1', '1.5', 'none']) {
+    assert.throws(() => parseDelegationCeilings({ DELEGATION_MAX_TOOL_CALLS: bad }), /DELEGATION_MAX_TOOL_CALLS must be/);
+  }
+});
+
+test('normalizeDelegationLimits: a ceiling is also the default, and "unlimited" stops at the ceiling', () => {
+  const defaults = normalizeDelegationLimits();
+  assert.equal(defaults.maxTokens, 500_000);
+  assert.deepEqual(normalizeDelegationLimits({ maxTokens: 'unlimited', maxSteps: 'unlimited' }), defaults);
+
+  const raised = { maxTokens: 'unlimited', maxExecutionMs: 'unlimited', maxToolCalls: 100 } as const;
+  const limits = normalizeDelegationLimits({ maxToolCalls: 'unlimited' }, raised);
+  assert.equal(limits.maxTokens, 2_147_483_647);
+  assert.equal(limits.maxExecutionMs, 365 * 24 * 60 * 60 * 1000);
+  assert.equal(limits.maxToolCalls, 100);
+  assert.equal(limits.maxSteps, 10);
+  assert.equal(normalizeDelegationLimits({ maxTokens: 700_000 }, raised).maxTokens, 700_000);
 });
 
 test('deliverDelegationResult rejects backstageBaseUrl / backstageAuthUrl overrides from workflow input', async () => {

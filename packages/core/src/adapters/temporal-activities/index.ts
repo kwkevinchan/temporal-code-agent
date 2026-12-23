@@ -58,6 +58,7 @@ export function orchestratorActivities(
       grantVerifier,
       internalChildGrantPrefix: INTERNAL_CHILD_GRANT_PREFIX,
       verifyInternalChildGrant: _verifyInternalChildGrant,
+      env: delegationDeps?.env,
     }),
     ...createRunKeyActivities({
       proxy,

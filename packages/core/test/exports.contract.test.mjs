@@ -166,6 +166,7 @@ const EXPECTED_PUBLIC_EXPORTS = {
     'DEFAULT_PLAN_TTL_MS',
     'DELEGATION_WORKFLOW_TYPE',
     'QUOTA_WORKFLOW_PREFIX',
+    'UNLIMITED',
     'addStep',
     'appendMessage',
     'approveStep',

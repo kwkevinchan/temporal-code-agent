@@ -322,7 +322,6 @@ spec:
             steps:
               type: array
               minItems: 1
-              maxItems: 10
               items:
                 type: object
                 required: [id, title, kind]
@@ -351,21 +350,21 @@ spec:
               additionalProperties: false
               properties:
                 maxSteps:
-                  type: integer
+                  type: [integer, string]
                   minimum: 1
-                  maximum: 10
+                  pattern: '^unlimited$'
                 maxToolCalls:
-                  type: integer
+                  type: [integer, string]
                   minimum: 1
-                  maximum: 40
+                  pattern: '^unlimited$'
                 maxTokens:
-                  type: integer
+                  type: [integer, string]
                   minimum: 1
-                  maximum: 500000
+                  pattern: '^unlimited$'
                 maxExecutionMs:
-                  type: integer
+                  type: [integer, string]
                   minimum: 1
-                  maximum: 7200000
+                  pattern: '^unlimited$'
                 approvalTimeoutMs:
                   type: integer
                   minimum: 1
