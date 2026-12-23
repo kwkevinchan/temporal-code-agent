@@ -25,6 +25,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Changed
 
 - Count only `agent` steps toward the token, tool-call and execution-time limits of a delegation. A `workflow` step has the limits of its own workflow and may run for up to 23 hours, with the workspace lease and the run record renewed. Reported totals still include child workflows. Running delegations keep the old rules (`patched()` marker `delegation-agent-step-limits`).
+- Raise the default and the hard ceiling of the token limit of a delegation from `100,000` to `500,000` (`maxTokens`). One model call of an agent step can use more than 10,000 tokens, so the old limit ended before the limit of 40 tool calls.
+- A delegation whose last step completes is `completed`, also when that step used more tokens or tool calls than the limit. Before, it was `failed` although all the work was done. The limits still stop the chain before the next step.
+- Tell the first agent step of a delegation when no repository is checked out, so that the agent does not search an empty directory.
 - Require approval for every `workflow` step that is added to a running delegation.
 - Describe `role`, `workspaceKey`, `repo` and `baseBranch` in `contracts/code-agent.contract.json`, and require `repo` and `baseBranch` unless `workspace.scratch` is `true`. The runtime check does not change; clients with a full JSON Schema validator can reject an incomplete input earlier.
 - Check the layer direction and the runtime isolation of `packages/core/src` in `scripts/check-boundaries.mjs`.

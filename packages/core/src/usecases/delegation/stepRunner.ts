@@ -101,7 +101,8 @@ async function runAgentAndVerify(
   const { workspaceKey } = plan;
   const { sandboxProvider } = run.deps;
   const handle = await workspace.sandboxForAgent(runKey, step);
-  const spec = agentStepSpec(plan.brief, step, index, run.takeNewMessages());
+  const hasRepository = run.steps.some(s => s.kind === 'agent' && s.repo !== undefined);
+  const spec = agentStepSpec(plan.brief, step, index, run.takeNewMessages(), { hasRepository });
   const { sessionId } = workspace;
   const result = await sandboxProvider.exec(handle, {
     workspaceKey,

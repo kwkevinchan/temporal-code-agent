@@ -2,15 +2,23 @@ import type { AppendedUserMessage, DelegationAgentStep, DelegationBrief } from '
 import { MAX_SPEC_CHARS } from '../../domain/shared/constants';
 import { truncateHeadTail } from '../../domain/shared/truncate';
 
+// Both role prompts talk about the repository in the current directory. Without this, the agent
+// spends several model calls on looking for one.
+const NO_REPOSITORY =
+  'No repository is checked out for this task. Do not look for one in the current directory. ' +
+  'Work with the text of the task and with your tools.';
+
 /** The instructions for one agent step. Only the first step repeats the brief, because all steps share a session. */
 export function agentStepSpec(
   brief: DelegationBrief,
   step: DelegationAgentStep,
   stepIndex: number,
   newMessages: readonly AppendedUserMessage[],
+  { hasRepository }: { hasRepository: boolean },
 ): string {
   const sections = [
     ...(stepIndex === 0 ? briefSections(brief) : []),
+    ...(stepIndex === 0 && !hasRepository ? [NO_REPOSITORY] : []),
     `## Step ${stepIndex + 1}: ${step.title}`,
     step.instructions,
     ...(step.dod ? [`### Definition of Done\n${step.dod}`] : []),

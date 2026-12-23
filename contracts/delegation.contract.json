@@ -79,7 +79,7 @@
             "properties": {
               "maxSteps": { "type": "integer", "minimum": 1, "maximum": 10 },
               "maxToolCalls": { "type": "integer", "minimum": 1, "maximum": 40 },
-              "maxTokens": { "type": "integer", "minimum": 1, "maximum": 100000 },
+              "maxTokens": { "type": "integer", "minimum": 1, "maximum": 500000 },
               "maxExecutionMs": { "type": "integer", "minimum": 1, "maximum": 7200000 },
               "approvalTimeoutMs": { "type": "integer", "minimum": 1, "maximum": 86400000 },
               "circuitBreakerThreshold": { "type": "integer", "minimum": 1, "maximum": 3 },
