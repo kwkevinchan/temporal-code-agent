@@ -1,6 +1,8 @@
 # Verify changes
 
-After a `coder` round edits the worktree, the sandbox runs verify commands. A `researcher` run does not. Commands run in the repository with `sh -lc` and `CI=1`.
+After a `coder` round edits the worktree, the sandbox runs verify commands. A `researcher` run does not. Commands run in the repository with `sh -c` and `CI=1`.
+
+The commands get the `PATH` and `HOME` of the sandbox container, the same as the agent. The shell is not a login shell, so it does not read `/etc/profile` or `~/.profile`. To add a tool to a custom sandbox image, put its directory on `PATH` with `ENV PATH=...` in the Dockerfile.
 
 The workflow tries again until verification passes or the attempt cap is reached. The default and the bound for `maxVerifyAttempts` are in [Workflow input limits and verification](./configuration.md#workflow-input-limits-and-verification). When attempts are exhausted, the run waits for a person. See [Human wait](./revise-and-human-wait.md#human-wait).
 

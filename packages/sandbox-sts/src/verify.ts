@@ -127,7 +127,9 @@ export async function runVerify(
     const remainingMs = Math.max(1000, deadline - Date.now());
     const result = await runProc({
       command: 'sh',
-      args: ['-lc', command],
+      // Not a login shell: /etc/profile and ~/.profile can replace PATH, and then
+      // the commands do not find the tools that the agent used in the same image.
+      args: ['-c', command],
       cwd,
       env: {
         PATH: process.env.PATH ?? '/usr/bin:/bin',
