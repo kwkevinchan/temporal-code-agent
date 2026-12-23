@@ -16,6 +16,9 @@ import { finalizeDelegationChain } from './finalizeChain';
 import { waitForStepApproval } from './stepApprovalWait';
 import { runStep } from './stepRunner';
 
+/** Replay marker, read only when a completed step went over a limit. Without it, the chain fails there. */
+export const FINISHED_CHAIN_COMPLETES_PATCH = 'delegation-finished-chain-completes';
+
 const EXECUTION_TIMEOUT: Ending = { status: 'timed_out', reason: 'execution_timeout' };
 const PLAN_EXPIRED: Ending = { status: 'expired', reason: 'plan_expired' };
 
@@ -147,13 +150,14 @@ async function approveStep(run: DelegationRun, step: DelegationStep): Promise<'a
 
 /** Runs one step and records its outcome. A failed step ends the chain only for the reasons below. */
 async function executeStep(run: DelegationRun, step: DelegationStep, index: number): Promise<Ending | undefined> {
-  const { outcomes, plan, runtime } = run;
+  const { outcomes, plan, runtime, usage } = run;
   const attempt = await runStep(run, step, index);
   if ('outcome' in attempt) {
     outcomes.push(attempt.outcome);
     run.consecutiveFailures = 0;
-    // The budget is checked before the next step. After the last step nothing is left to stop.
-    return undefined;
+    const { overBudget } = usage;
+    // Before the next step, `runSteps` checks the budget again. After the last step nothing is left to stop.
+    return overBudget && !runtime.patched(FINISHED_CHAIN_COMPLETES_PATCH) ? overBudget : undefined;
   }
 
   const { durationMs, error, timedOut } = attempt;

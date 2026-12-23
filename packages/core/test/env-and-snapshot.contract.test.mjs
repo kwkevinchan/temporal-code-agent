@@ -80,7 +80,7 @@ test('environment variable parser defaults match hardcoded literal contract', as
   assert.deepEqual(normalizeDelegationLimits(undefined), {
     maxSteps: 10,
     maxToolCalls: 40,
-    maxTokens: 100_000,
+    maxTokens: 500_000,
     maxExecutionMs: 7_200_000,
     approvalTimeoutMs: 86_400_000,
     circuitBreakerThreshold: 3,

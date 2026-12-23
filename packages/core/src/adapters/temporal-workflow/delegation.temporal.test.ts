@@ -727,7 +727,7 @@ test('delegationWorkflow: circuit breaker trips at 3 consecutive failures and re
   });
 });
 
-test('delegationWorkflow: agent steps stop the chain at 100k tokens and at 40 tool calls', async () => {
+test('delegationWorkflow: agent steps stop the chain at 500k tokens and at 40 tool calls', async () => {
   const run = (workflowId: string, options: Parameters<typeof withWorker>[0]) =>
     withWorker(options, async ({ env, taskQueue }) => {
       const input: DelegationWorkflowInput = {
@@ -748,7 +748,7 @@ test('delegationWorkflow: agent steps stop the chain at 100k tokens and at 40 to
       return result;
     });
   const [tokens, calls] = await Promise.all([
-    run('wf-token-budget-1', { revokeTokensPerCall: 100_000 }),
+    run('wf-token-budget-1', { revokeTokensPerCall: 500_000 }),
     run('wf-tool-budget-1', { toolCallsPerRun: () => 40 }),
   ]);
   assert.equal(tokens.status, 'failed');
@@ -2045,5 +2045,27 @@ test('delegationWorkflow: a chain that finishes its last step over budget is com
     assert.equal(result.usedTokens, 17_886);
     assert.equal(sandboxSpecs.length, 1);
     assert.match(sandboxSpecs[0], /No repository is checked out for this task/);
+  });
+});
+
+test('delegationWorkflow: a limit of 500k tokens reaches the run key of the agent step', async () => {
+  await withWorker({ useRealProxy: true, syncTimeWithTemporal: true }, async ({ env, stores, taskQueue }) => {
+    const handle = await env.client.workflow.start('delegationWorkflow', {
+      taskQueue,
+      workflowId: 'wf-500k-tokens',
+      args: [
+        {
+          owner: 'user:default/alice',
+          workspaceKey: 'alice',
+          brief: { instructions: 'read one status' },
+          quota: { exempt: true },
+          limits: { maxTokens: 500_000 },
+          steps: [{ id: 's1', title: 'read', kind: 'agent', instructions: 'read' }],
+        } satisfies DelegationWorkflowInput,
+      ],
+    });
+    await handle.result();
+    const row = await stores.runs.find(`wf-500k-tokens/${handle.firstExecutionRunId}`);
+    assert.equal(row?.maxTokens, 500_000);
   });
 });

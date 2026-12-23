@@ -4,7 +4,7 @@ import { isRecord } from '../shared/record';
 export const DEFAULT_CIRCUIT_BREAKER_THRESHOLD = 3;
 export const DEFAULT_MAX_STEPS = 10;
 export const DEFAULT_MAX_TOOL_CALLS = 40;
-export const DEFAULT_MAX_TOKENS = 100_000;
+export const DEFAULT_MAX_TOKENS = 500_000;
 export const DEFAULT_MAX_EXECUTION_MS = 2 * 60 * 60 * 1000;
 export const DEFAULT_APPROVAL_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 export const DEFAULT_PLAN_TTL_MS = 8 * 60 * 60 * 1000;
