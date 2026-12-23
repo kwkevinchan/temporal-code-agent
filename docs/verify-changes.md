@@ -4,6 +4,8 @@ After a `coder` round edits the worktree, the sandbox runs verify commands. A `r
 
 The commands get the `PATH` and `HOME` of the sandbox container, the same as the agent. The shell is not a login shell, so it does not read `/etc/profile` or `~/.profile`. To add a tool to a custom sandbox image, put its directory on `PATH` with `ENV PATH=...` in the Dockerfile.
 
+No other variable of the image reaches the commands, even if the Dockerfile sets it with `ENV`. If a command needs one, set it in the command, for example `JAVA_HOME=/opt/java mvn test` or `. /etc/profile.d/java.sh && mvn test`.
+
 The workflow tries again until verification passes or the attempt cap is reached. The default and the bound for `maxVerifyAttempts` are in [Workflow input limits and verification](./configuration.md#workflow-input-limits-and-verification). When attempts are exhausted, the run waits for a person. See [Human wait](./revise-and-human-wait.md#human-wait).
 
 ## Which commands run
