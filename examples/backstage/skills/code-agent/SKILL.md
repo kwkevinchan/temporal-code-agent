@@ -16,7 +16,7 @@ description: 把讀程式、寫程式的工作派給後台的程式 Agent（rese
 
 1. 湊齊 `repo`、`baseBranch`、`spec`。缺任何一項就先問使用者，不要猜（若使用者明確要求無 repo 的 scratch 工作區，可改傳 `"workspace": { "scratch": true }`，此時可不傳 `repo` 與 `baseBranch`）。
 2. 用文字列出 role、repo、baseBranch、spec 摘要，**等使用者確認後**才啟動。
-3. Direct `temporal:start-workflow` works only when `grant.allowUnverifiedRuns` is true. That run has no user identity. AI Chat uses delegation instead. 呼叫 `temporal:start-workflow`：
+3. 直接呼叫 `temporal:start-workflow` 只在 `grant.allowUnverifiedRuns` 為 `true` 時有效，而且那次執行沒有使用者身分；AI Chat 改用委派。呼叫 `temporal:start-workflow`：
    - `entityRef`: `temporalworkflow:default/code-agent`
    - `workflowId`: `<workspaceKey>-<role>-<n>`，例如 `billing-coder-1`；同一個工作區再派一次時 n 加 1。
    - `args`: 直接給 JSON 物件，**不要轉成字串**。
