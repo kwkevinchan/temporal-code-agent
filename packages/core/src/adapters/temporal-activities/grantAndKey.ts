@@ -1,8 +1,9 @@
 import { ApplicationFailure } from '@temporalio/activity';
 import type { McpCallLogStore, RepoGrantStore, RunStore } from '../../domain/ledger/ports';
 import type { GrantVerifier, VerifiedGrant, VerifyGrantInput } from '../../usecases/ports/grantVerifier';
-import type { IssueRunKeyArgs, OrchestratorActivities } from '../../usecases/ports/orchestratorActivities';
+import type { IssueRunKeyArgs, OrchestratorActivities, VerifyGrantSettings } from '../../usecases/ports/orchestratorActivities';
 import { parseUpsertSearchAttributes } from '../env-config/configEntry';
+import { parseDelegationCeilings } from '../env-config/delegationEnv';
 import { repoAccessEnabled } from '../env-config/repoAllowlistEnv';
 import type { LlmProxy } from '../http/orchestratorHttpServer';
 import { resolveRunUpstreams, servableUpstreams, type McpRuntime } from '../mcp/config';
@@ -24,9 +25,10 @@ export type VerifyGrantActivityDeps = {
  */
 export function createVerifyGrantActivity(deps: VerifyGrantActivityDeps) {
   const env = deps.env ?? process.env;
+  const delegationCeilings = parseDelegationCeilings(env);
   return async function verifyGrant(
     args: VerifyGrantInput,
-  ): Promise<VerifiedGrant & { upsertSearchAttributes?: boolean }> {
+  ): Promise<VerifiedGrant & VerifyGrantSettings> {
     const result =
       typeof args.grant === 'string' && args.grant.startsWith(deps.internalChildGrantPrefix)
         ? await deps.verifyInternalChildGrant(args)
@@ -35,10 +37,13 @@ export function createVerifyGrantActivity(deps: VerifyGrantActivityDeps) {
     // Omit when on (the default) so existing histories keep matching. Workflow code
     // cannot catch a failed upsert of an unregistered attribute, so operators turn
     // this off with UPSERT_SEARCH_ATTRIBUTES=false.
-    if (!parseUpsertSearchAttributes(env.UPSERT_SEARCH_ATTRIBUTES)) {
-      return { ...result, upsertSearchAttributes: false };
-    }
-    return result;
+    const upsert = parseUpsertSearchAttributes(env.UPSERT_SEARCH_ATTRIBUTES);
+    if (upsert && !delegationCeilings) return result;
+    return {
+      ...result,
+      ...(upsert ? {} : { upsertSearchAttributes: false }),
+      ...(delegationCeilings ? { delegationCeilings } : {}),
+    };
   };
 }
 

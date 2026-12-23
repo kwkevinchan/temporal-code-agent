@@ -186,6 +186,15 @@ spec:
             - { name: TOKEN_EXCHANGE_REFRESH_INTERVAL, value: {{ . | toString | quote }} }
             {{- end }}
             {{- end }}
+            {{- $delegation := .Values.delegation | default dict }}
+            {{- range $name, $key := dict "DELEGATION_MAX_STEPS" "maxSteps" "DELEGATION_MAX_TOOL_CALLS" "maxToolCalls" "DELEGATION_MAX_TOKENS" "maxTokens" "DELEGATION_MAX_EXECUTION_SECONDS" "maxExecutionSeconds" }}
+            {{- $value := get $delegation $key }}
+            {{- if and (kindIs "string" $value) $value }}
+            - { name: {{ $name }}, value: {{ $value | quote }} }
+            {{- else if and (not (kindIs "string" $value)) (not (kindIs "invalid" $value)) }}
+            - { name: {{ $name }}, value: {{ $value | int64 | toString | quote }} }
+            {{- end }}
+            {{- end }}
             {{- with .Values.orchestrator.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

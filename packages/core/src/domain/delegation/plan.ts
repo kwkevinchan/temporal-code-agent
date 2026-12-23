@@ -6,6 +6,7 @@ import {
   resolvePlanExpiresAt,
   validateStepDefinition,
   type DelegationBrief,
+  type DelegationCeilings,
   type DelegationLimits,
   type DelegationStep,
   type DelegationTarget,
@@ -61,6 +62,22 @@ function invalidInput(message: string): WorkflowFailure {
   return new WorkflowFailure(message, 'InvalidDelegationInput');
 }
 
+export const PLAN_TOO_LONG = 'StepBudgetExceeded';
+
+/**
+ * Applies the ceilings of the operator, which the workflow gets from its first activity, and
+ * checks the number of steps against them.
+ */
+export function applyCeilings(plan: DelegationPlan, input: DelegationWorkflowInput, ceilings?: DelegationCeilings): void {
+  if (ceilings) Object.assign(plan.limits, normalizeDelegationLimits(input.limits, ceilings));
+  const { limits, steps } = plan;
+  if (steps.length <= limits.maxSteps) return;
+  throw new WorkflowFailure(
+    `plan has ${steps.length} steps, exceeding maxSteps (${limits.maxSteps})`,
+    PLAN_TOO_LONG,
+  );
+}
+
 function readLimits(input: DelegationWorkflowInput, nowMs: number): { limits: DelegationLimits; expiresAt: number } {
   try {
     return { limits: normalizeDelegationLimits(input.limits), expiresAt: resolvePlanExpiresAt(input, nowMs) };
@@ -71,12 +88,6 @@ function readLimits(input: DelegationWorkflowInput, nowMs: number): { limits: De
 
 function readSteps(rawSteps: unknown, limits: DelegationLimits): DelegationStep[] {
   if (!Array.isArray(rawSteps) || rawSteps.length === 0) throw invalidInput('steps must be a non-empty array');
-  if (rawSteps.length > limits.maxSteps) {
-    throw new WorkflowFailure(
-      `plan has ${rawSteps.length} steps, exceeding maxSteps (${limits.maxSteps})`,
-      'StepBudgetExceeded',
-    );
-  }
   const steps: DelegationStep[] = [];
   for (const rawStep of rawSteps) {
     const step = parseStep(rawStep, limits, 'InvalidDelegationPlan');

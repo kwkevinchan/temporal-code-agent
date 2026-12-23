@@ -16,7 +16,7 @@ When a child workflow step sets `target.passWorkspaceLease: true`, `delegationWo
 
 ## Governance Rules and Timers
 
-All limits and `denyEntities` are frozen into the plan at confirmation time and re-checked on dynamically added steps. The tool call, token and execution time limits cover `agent` steps only. A `workflow` step has the limits of its own workflow (for `codeAgentWorkflow`, see its token limits and `humanAnswerTimeoutHours`), so a delegation has no total token limit. The default values for steps (`10`), tool calls (`40`), tokens (`500,000`), execution time (`2` hours), approval wait (`24` hours), and consecutive failures (`3`) are also the **hard ceilings** enforced (clamped) by `normalizeDelegationLimits`:
+All limits and `denyEntities` are frozen into the plan at confirmation time and re-checked on dynamically added steps. The tool call, token and execution time limits cover `agent` steps only. A `workflow` step has the limits of its own workflow (for `codeAgentWorkflow`, see its token limits and `humanAnswerTimeoutHours`), so a delegation has no total token limit. The default values below are also the **ceilings** that `normalizeDelegationLimits` enforces (clamps). An operator can change the four budgets (steps, tool calls, tokens, execution time), see [Budgets](#budgets). The ceilings for the approval wait and the consecutive failures are fixed:
 
 | Rule | Default / Ceiling | Behavior |
 |---|---|---|
@@ -85,6 +85,46 @@ orchestrator:
 
 `DELEGATION_BACKSTAGE_AUTH_URL` defaults to `<DELEGATION_BACKSTAGE_BASE_URL>/api/auth/keycloak-bearer/refresh` when the base URL is set and the auth URL is omitted. Omit the auth URL entry unless you need a different address.
 
+## Budgets
+
+| Chart value | Environment variable | Built-in value |
+|---|---|---|
+| `delegation.maxSteps` | `DELEGATION_MAX_STEPS` | `10` |
+| `delegation.maxToolCalls` | `DELEGATION_MAX_TOOL_CALLS` | `40` |
+| `delegation.maxTokens` | `DELEGATION_MAX_TOKENS` | `500000` |
+| `delegation.maxExecutionSeconds` | `DELEGATION_MAX_EXECUTION_SECONDS` | `7200` (2 hours) |
+
+Each value is a positive integer or `unlimited`. It is the ceiling for every plan, and the default for a plan that does not set the limit. `limits` in the workflow input takes the same two forms. There, `unlimited` means "up to the ceiling". A change applies to delegations that start after the orchestrator restarts.
+
+```yaml
+delegation:
+  maxTokens: unlimited
+  maxToolCalls: 200
+mcp:
+  config:
+    limits:
+      maxCallsPerRun: unlimited
+      maxRunBytes: unlimited
+```
+
+**The MCP gateway has its own limits for each run**, and the lower limit wins. The built-in values are 30 calls and 256 KiB of responses. When you raise `maxToolCalls`, also raise `maxCallsPerRun` and `maxRunBytes` for the gateway and for each upstream. See [MCP gateway limits](./mcp-gateway.md#limits).
+
+`unlimited` removes the budget. These limits stay:
+
+| Limit | Value | Reason |
+|---|---|---|
+| Tokens, tool calls, steps | 2,147,483,647 | The counters are 32-bit integers. |
+| Execution time | 365 days | Largest value that the workflow uses for its timer. |
+| One agent step | 30 minutes | Fixed. A long task needs more steps. |
+| One workflow step | 23 hours | Fixed. |
+| Approval wait, plan TTL | 24 hours, 8 hours | Fixed. They limit waiting, not work. |
+| Run record between two steps | 24 hours of execution | The record holds the encrypted ticket of the user. The workflow renews it before each step. |
+| Offline session of the user | Set in the identity provider | When the session ends, the delegation can no longer call tools as the user. |
+| Workflow history | About 50,000 events | Temporal ends a workflow with a longer history. A delegation does not continue as new. |
+| `codeAgentWorkflow` as a workflow step | 200,000 tokens for each attempt | It is a separate workflow with its own limits. |
+
+With `unlimited`, nothing in this service stops the cost of a delegation. Set a spending limit at your model provider.
+
 ## Settings
 
 | Setting | Default | Reference |
@@ -94,5 +134,6 @@ orchestrator:
 | `DELEGATION_RESULT_PLUGIN_ID` | `ai-chat` | [Configuration reference](./configuration.md#environment-variables) |
 | `DELEGATION_RESULT_ACTION_ID` | `deliver-delegation-result` | [Configuration reference](./configuration.md#environment-variables) |
 | `DELEGATION_MAX_CONCURRENT_PER_USER` | `2` | [Configuration reference](./configuration.md#environment-variables) |
+| `DELEGATION_MAX_STEPS`, `DELEGATION_MAX_TOOL_CALLS`, `DELEGATION_MAX_TOKENS`, `DELEGATION_MAX_EXECUTION_SECONDS` | `10`, `40`, `500000`, `7200` | [Budgets](#budgets) |
 
 Back to the [documentation index](./README.md).

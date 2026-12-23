@@ -22,6 +22,8 @@ import { ChainWorkspace } from './chainWorkspace';
 /** Shortest lifetime of a run key, and the margin added when the run row is extended. */
 export const RUN_KEY_TTL_SECONDS = 3600;
 
+const MAX_EXECUTION_EXPIRY_MS = 24 * 60 * 60_000;
+
 /**
  * Replay marker, read once when a delegation starts. With it, the limits of the chain cover agent
  * steps only, and a workflow step has its own time limit. A delegation without it keeps the old rules.
@@ -202,6 +204,14 @@ export class DelegationRun {
     this.workspace = new ChainWorkspace(deps, runtime, { runId, delegationId, owner, workspaceKey });
   }
 
+  /**
+   * How long the run record, which stores the encrypted ticket, must cover execution. Capped, so that
+   * a delegation with a very long or unlimited time does not leave a ticket behind when it is terminated.
+   */
+  get executionExpiryMs(): number {
+    return Math.min(this.plan.limits.maxExecutionMs, MAX_EXECUTION_EXPIRY_MS);
+  }
+
   get stopped(): Ending | undefined {
     const { stopRequested } = this;
     return stopRequested && { status: 'stopped', reason: stopRequested.reason ?? 'stopped_by_user' };
@@ -275,7 +285,7 @@ export async function renewDuringWait(
     workspaceId: workspace.id,
   });
   await attempt(
-    run.extendRunExpiry(remainingMs + run.plan.limits.maxExecutionMs),
+    run.extendRunExpiry(remainingMs + run.executionExpiryMs),
     `delegation run expiry extension during ${wait} failed`,
   );
 }

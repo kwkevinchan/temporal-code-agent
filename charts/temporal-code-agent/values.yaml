@@ -92,6 +92,14 @@ grant:
 # retries forever. ReauthPending is a Bool.
 upsertSearchAttributes: true
 
+# Ceilings of the delegation budgets. Each one is also the default for a plan that does not set the
+# limit. Use a positive integer or "unlimited". Empty keeps the built-in value.
+delegation:
+  maxSteps: '' # 10 steps
+  maxToolCalls: '' # 40 calls
+  maxTokens: '' # 500000 tokens
+  maxExecutionSeconds: '' # 7200 seconds
+
 orchestrator:
   # More than one replica needs store.type=postgres.
   replicas: 1

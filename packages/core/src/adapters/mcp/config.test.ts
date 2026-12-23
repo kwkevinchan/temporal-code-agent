@@ -36,6 +36,17 @@ test('gateway config is strict and access lists must name real upstreams', () =>
   assert.equal(defaults.config.limits.maxRunBytes, 256 * 1024);
   assert.equal(defaults.config.limits.timeoutMs, 10_000);
 
+  const unlimited = parseMcpGatewayConfig({
+    upstreams: [docs],
+    limits: { maxCallsPerRun: 'unlimited', maxRunBytes: 'unlimited' },
+  });
+  assert.equal(unlimited.config.limits.maxCallsPerRun, Number.MAX_SAFE_INTEGER);
+  assert.equal(unlimited.config.upstreams[0].limits.maxRunBytes, Number.MAX_SAFE_INTEGER);
+  assert.throws(
+    () => parseMcpGatewayConfig({ upstreams: [docs], limits: { timeoutMs: 'unlimited' } }),
+    /timeoutMs must be a positive integer up to 120000$/,
+  );
+
   assert.throws(() => parseMcpGatewayConfig({ upstreams: [docs], vendor: 'x' }), /unknown field "vendor"/);
   assert.throws(() => parseMcpGatewayConfig({ upstreams: [{ ...docs, name: 'Bad' }] }), /name must match/);
   assert.throws(

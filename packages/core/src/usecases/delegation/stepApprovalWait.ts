@@ -10,7 +10,7 @@ export async function waitForStepApproval(
   { id: stepId, title, entityRef, dod }: DelegationStep,
 ): Promise<'approve' | 'reject' | 'stopped' | 'timeout'> {
   const { runtime, workspace } = run;
-  const { approvalTimeoutMs, maxExecutionMs } = run.plan.limits;
+  const { approvalTimeoutMs } = run.plan.limits;
   const { leaseTtlMs, renewMs } = workspace.waitLease(approvalTimeoutMs);
   const requestedAt = runtime.now();
   const expiresAt = requestedAt + approvalTimeoutMs;
@@ -25,7 +25,7 @@ export async function waitForStepApproval(
   run.approvalDecision = undefined;
   run.status = 'waiting_approval';
   await workspace.heartbeat({ leaseTtlMs });
-  await run.extendRunExpiry(approvalTimeoutMs + maxExecutionMs);
+  await run.extendRunExpiry(approvalTimeoutMs + run.executionExpiryMs);
 
   const needsTick = Boolean(workspace.held || run.deps.orchestrator.extendDelegationRunExpiry);
   try {

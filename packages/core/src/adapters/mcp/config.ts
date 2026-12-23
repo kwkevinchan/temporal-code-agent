@@ -2,10 +2,12 @@ import { readFileSync } from 'node:fs';
 import { isRecord } from '../../domain/shared/record';
 import { DEFAULT_GRANT_ACTION } from '../../usecases/ports/grantVerifier';
 import { tokenExchangeEnabled } from '../token-exchange/tokenExchangeService';
+import { UNLIMITED } from '../../domain/delegation/types';
 import { authNeedsUser, type McpAuthConfig } from './upstreamAuth';
 import {
   DEFAULT_MCP_LIMITS,
   MCP_LIMIT_CEILINGS,
+  UNLIMITED_LIMIT_KEYS,
   UPSTREAM_NAME_RE,
   type McpLimits,
 } from './limits';
@@ -98,8 +100,13 @@ function parseLimits(value: unknown, base: McpLimits, path: string): McpLimits {
     if (obj[key] === undefined) continue;
     const parsed = obj[key];
     const ceiling = MCP_LIMIT_CEILINGS[key];
+    const canBeUnlimited = UNLIMITED_LIMIT_KEYS.includes(key);
+    if (canBeUnlimited && parsed === UNLIMITED) {
+      out[key] = Number.MAX_SAFE_INTEGER;
+      continue;
+    }
     if (typeof parsed !== 'number' || !Number.isInteger(parsed) || parsed <= 0 || parsed > ceiling) {
-      fail(`${path}.${key} must be a positive integer up to ${ceiling}`);
+      fail(`${path}.${key} must be a positive integer up to ${ceiling}${canBeUnlimited ? ` or "${UNLIMITED}"` : ''}`);
     }
     out[key] = parsed;
   }

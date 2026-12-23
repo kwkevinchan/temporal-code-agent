@@ -1,4 +1,9 @@
-import { DEFAULT_MAX_CONCURRENT_PER_USER } from '../../domain/delegation/types';
+import {
+  DEFAULT_MAX_CONCURRENT_PER_USER,
+  UNLIMITED,
+  type BudgetValue,
+  type DelegationCeilings,
+} from '../../domain/delegation/types';
 
 export const DEFAULT_DELEGATION_RESULT_PLUGIN_ID = 'ai-chat';
 export const DEFAULT_DELEGATION_RESULT_ACTION_ID = 'deliver-delegation-result';
@@ -23,6 +28,32 @@ export function parseDelegationConfig(env: NodeJS.ProcessEnv = process.env): Del
     resultActionId: env.DELEGATION_RESULT_ACTION_ID?.trim() || DEFAULT_DELEGATION_RESULT_ACTION_ID,
     maxConcurrentPerUser: parseMaxConcurrent(env.DELEGATION_MAX_CONCURRENT_PER_USER),
   };
+}
+
+/** The configured budget ceilings, or undefined when all of them have their default. */
+export function parseDelegationCeilings(env: NodeJS.ProcessEnv = process.env): DelegationCeilings | undefined {
+  const maxSteps = parseBudget(env.DELEGATION_MAX_STEPS, 'DELEGATION_MAX_STEPS');
+  const maxToolCalls = parseBudget(env.DELEGATION_MAX_TOOL_CALLS, 'DELEGATION_MAX_TOOL_CALLS');
+  const maxTokens = parseBudget(env.DELEGATION_MAX_TOKENS, 'DELEGATION_MAX_TOKENS');
+  const maxSeconds = parseBudget(env.DELEGATION_MAX_EXECUTION_SECONDS, 'DELEGATION_MAX_EXECUTION_SECONDS');
+  const ceilings: DelegationCeilings = {
+    ...(maxSteps !== undefined ? { maxSteps } : {}),
+    ...(maxToolCalls !== undefined ? { maxToolCalls } : {}),
+    ...(maxTokens !== undefined ? { maxTokens } : {}),
+    ...(maxSeconds !== undefined ? { maxExecutionMs: maxSeconds === UNLIMITED ? UNLIMITED : maxSeconds * 1000 } : {}),
+  };
+  return Object.keys(ceilings).length > 0 ? ceilings : undefined;
+}
+
+function parseBudget(value: string | undefined, name: string): BudgetValue | undefined {
+  const raw = value?.trim();
+  if (!raw) return undefined;
+  if (raw === UNLIMITED) return UNLIMITED;
+  const count = Number(raw);
+  if (!Number.isSafeInteger(count) || count < 1) {
+    throw new Error(`${name} must be a positive integer or "${UNLIMITED}"`);
+  }
+  return count;
 }
 
 export function defaultBackstageAuthUrl(baseUrl: string): string {
