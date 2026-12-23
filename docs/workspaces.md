@@ -58,3 +58,18 @@ The StatefulSet sandbox provider (`@temporal-code-agent/sandbox-sts`) enables a 
 - `bash` defaults to `deny` (`*`) with a narrow allowlist of standard development and inspection commands (extendable via `SANDBOX_BASH_EXTRA_ALLOW`) followed by explicit deny patterns blocking obvious parent traversal (`*../*`), shared PVC browsing (`*/workspace/*`), system paths, network clients (`curl`, `wget`, `ssh`, `scp`, `nc`), and environment dumps (`env`, `printenv`).
 
 **Important security boundary**: This STS soft guard is **accident prevention only, not security isolation**. All runs scheduled onto a StatefulSet pod execute under the same container UID and share the same `/workspace` PVC; any process running in the pod can technically read other worktrees on the shared PVC. Hard per-user isolation requires a dedicated per-user sandbox provider (such as an `agent-sandbox` provider with one isolated sandbox per user).
+
+## Settings
+
+| Setting | Default | Reference |
+|---|---|---|
+| `WORKSPACE_IDLE_TTL_DAYS` | `7` | [Configuration reference](./configuration.md#environment-variables) |
+| `WORKSPACE_MAX_LIFETIME_DAYS` | `30` | [Configuration reference](./configuration.md#environment-variables) |
+| `WORKSPACE_TOMBSTONE_DAYS` | `30` | [Configuration reference](./configuration.md#environment-variables) |
+| `WORKSPACE_LEASE_TTL_MS` | `120000` | [Configuration reference](./configuration.md#environment-variables) |
+| `WORKSPACE_LEASE_HEARTBEAT_MS` | `30000` | [Configuration reference](./configuration.md#environment-variables) |
+| `WORKSPACE_SNAPSHOT_MAX_BYTES` | Value of `MAX_PATCH_BYTES` (`20971520`) | [Configuration reference](./configuration.md#environment-variables) |
+| `MAX_PATCH_BYTES` | `20971520` | [Configuration reference](./configuration.md#environment-variables) |
+| `SANDBOX_BASH_EXTRA_ALLOW` | Unset | [Configuration reference](./configuration.md#environment-variables) |
+
+Back to the [documentation index](./README.md).

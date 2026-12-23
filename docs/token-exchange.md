@@ -30,15 +30,15 @@ Token exchange is controlled by `TOKEN_EXCHANGE_ENABLED` (default `false`; Helm:
 
 ## Step-by-step setup
 
-1. **Configure the shared Keycloak exchange client**:
-   - Backstage AI Chat and the orchestrator must share the **same** confidential Keycloak client (`TOKEN_EXCHANGE_CLIENT_ID`), because Keycloak only allows the client that issued a refresh token to refresh it.
-   - On that client, enable **Standard token exchange** and set **Allow refresh token in Standard Token Exchange** (Advanced tab) to **Same session**.
+1. **Configure the shared Keycloak client**:
+   - Backstage AI Chat and the orchestrator must share the **same** confidential Keycloak client (`TOKEN_EXCHANGE_CLIENT_ID` and `aiChat.delegation.offlineAuth.clientId`), because Keycloak only allows the client that issued a refresh token to refresh it.
+   - Delegated runs obtain that refresh token with OAuth 2.0 Authorization Code and PKCE. Register the redirect URI on the client. The default is `<backend.baseUrl>/api/ai-chat/delegations/oauth/callback` (`aiChat.delegation.offlineAuth.redirectUri`). The default read scopes are `openid`, `offline_access`, `backstage-actions:read`, and `backstage-actions:deliver`. A confirmed plan that writes also requests `backstage-actions:write`. AI Chat seals only the offline refresh token into the ticket.
+   - On that client, enable **Standard token exchange** and set **Allow refresh token in Standard Token Exchange** (Advanced tab) to **Same session** for single-stage RFC 8693 exchange.
    - **Keep realm `Revoke Refresh Token` disabled**: in Keycloak Realm Settings → Tokens, **Revoke Refresh Token** must stay **OFF** when running delegation workflows. When a parent delegation invokes a child workflow, both share the same offline refresh token; enabling **Revoke Refresh Token** invalidates the parent's refresh token as soon as the child refreshes it (`invalid_grant`), causing final result delivery and end-of-chain token revocation to fail.
-   - **Add a self audience mapper on the exchange client**: add an OIDC **Audience** protocol mapper on the exchange client with **Included Client Audience** set to that same client ID. Keycloak includes a requested `audience` in `aud` only when the client's own token mappers permit it; without this self audience mapper, token exchange fails with `400 invalid_request` (`Requested audience not available`).
-   - On the user-facing Backstage login client, also add an Audience mapper that includes the exchange client ID so initial user tokens can be exchanged to it.
+   - **Add a self audience mapper on the exchange client**: add an OIDC **Audience** protocol mapper on the exchange client with **Included Client Audience** set to that same client ID. Keycloak includes a requested `audience` in `aud` only when the client's own token mappers permit it; without this self audience mapper, a token exchange for that audience fails with `400 invalid_request` (`Requested audience not available`), and Backstage `keycloak-bearer` rejects the access token because its `aud` claim does not contain the client ID.
 2. **Create Kubernetes Secrets for the client secret and ticket encryption key**:
-   - Store the Keycloak client secret in a Secret referenced by `tokenExchange.existingSecret` (default key `TOKEN_EXCHANGE_CLIENT_SECRET`).
-   - Generate a 32-byte random key (`openssl rand -base64 32`), configure the exact same key in Backstage AI Chat (`aiChat.tokenExchange`), and store it in a Secret referenced by `tokenExchange.keySecret` (default key `TOKEN_EXCHANGE_KEY`).
+   - Store the Keycloak client secret in a Secret referenced by `tokenExchange.existingSecret` (default key `TOKEN_EXCHANGE_CLIENT_SECRET`). Set the same client id and secret on `aiChat.delegation.offlineAuth.clientId` and `aiChat.delegation.offlineAuth.clientSecret`.
+   - Generate a 32-byte random key (`openssl rand -base64 32`), store it in a Secret referenced by `tokenExchange.keySecret` (default key `TOKEN_EXCHANGE_KEY`), and set the same value as `aiChat.delegation.offlineAuth.encryptionKey`. AI Chat seals `{ refreshToken }` as a compact JWE (`alg: dir`, `enc: A256GCM`). The orchestrator opens that ticket with `TOKEN_EXCHANGE_KEY`.
 3. **Register Temporal search attributes and allowed updates**:
    - Register `ReauthPending` (`Bool`) on the Temporal namespace (alongside `ApprovalPending` and `ApprovalGroups`).
    - Add `reauth` (alongside `humanAnswer` and `stopRun`) to `temporal.control.allowedUpdates` in Backstage `app-config.yaml`.
@@ -46,7 +46,8 @@ Token exchange is controlled by `TOKEN_EXCHANGE_ENABLED` (default `false`; Helm:
    - Install `@kwkevinchan/backstage-plugin-auth-backend-module-keycloak-bearer-provider` and configure `audience` and required `authorizedParties` (see [Two-stage Backstage token exchange](#two-stage-backstage-token-exchange) below).
 5. **Enable the switches and upstreams**:
    - Install `@temporal-code-agent/auth-keycloak` on the orchestrator (included in the container image and loaded automatically at runtime when `TOKEN_EXCHANGE_ENABLED=true`).
-   - Set `tokenExchange.enabled: true` (`TOKEN_EXCHANGE_ENABLED=true`) together with `clientId`, `existingSecret`, `keySecret`, and `tokenUrl` (or `baseUrl` + `realm`), enable `aiChat.tokenExchange.enabled: true` in Backstage AI Chat, and configure each upstream's `auth: { type: token-exchange, audience: ... }`.
+   - Set `tokenExchange.enabled: true` (`TOKEN_EXCHANGE_ENABLED=true`) together with `clientId`, `existingSecret`, `keySecret`, and `tokenUrl` (or `baseUrl` + `realm`), and configure each upstream's `auth: { type: token-exchange, audience: ... }`.
+   - On Backstage AI Chat, set `aiChat.delegation.enabled: true` and `aiChat.delegation.offlineAuth.enabled: true`. Delegation stays inactive unless both are true. It also stays inactive when Backstage dynamic client registration or client ID metadata documents are enabled, or when no workflow client is configured.
 
 ## Two-stage Backstage token exchange
 
@@ -54,12 +55,12 @@ Backstage's built-in `externalAccess` (`jwks`) authenticates an externally excha
 
 1. **Upstream configuration (`twoStageExchange` and `backstageAuthUrl`)**:
    - Set `"twoStageExchange": true` on the `token-exchange` upstream, with `"audience"` set to the Keycloak exchange client ID (`audience` is required by the gateway config schema, though the orchestrator does not run an RFC 8693 exchange for it in two-stage mode).
-   - Stage 1 refreshes the user's Keycloak access token from the ticket when needed—no RFC 8693 exchange runs on the orchestrator because Backstage AI Chat already exchanged the token for the exchange client (`aud`) before sealing the ticket. Stage 2 sends that Keycloak access token directly as `Authorization: Bearer` to `GET <backstageAuthUrl>` to obtain a short-lived Backstage user token, which is cached per run in memory until 60 seconds before expiry, redacted from all logs/outputs, and dropped when the run finishes.
+   - A delegated ticket holds an offline refresh token. Stage 1 refreshes that token with the same Keycloak client that issued it. No RFC 8693 exchange runs for a two-stage upstream. Stage 2 sends the refreshed Keycloak access token as `Authorization: Bearer` to `GET <backstageAuthUrl>` and receives a short-lived Backstage user token. That Backstage token is cached per run in memory until 60 seconds before expiry, redacted from logs and output, and dropped when the run finishes. A delegated run sets `offlineDelegation: true`, which forces a fresh refresh on every call and does not keep a cross-call cache.
    - `backstageAuthUrl` is optional and defaults to `<upstream url origin>/api/auth/keycloak-bearer/refresh`.
 2. **Backstage `auth.providers.keycloak-bearer` configuration**:
    - Set `audience` strictly to the dedicated Keycloak exchange client ID (for example `orchestrator`).
    - Set **`authorizedParties` (required)** to a list containing only that exchange client ID so Backstage verifies the JWT `azp` claim and rejects tokens minted for other clients.
-   - Remember the exchange client's **self audience mapper** in Keycloak (Step 1 above); without it, Backstage AI Chat's exchange at dispatch time fails with `400 invalid_request` (`Requested audience not available`), so no ticket is issued and the orchestrator never reaches Stage 2.
+   - The exchange client's **self audience mapper** (Step 1) must be present so the refreshed access token is allowed for that client. Without it, `keycloak-bearer` rejects the token and Stage 2 does not run.
 3. **In-cluster routing and blocking `/api/auth/keycloak-bearer/refresh` externally**:
    - Point the upstream `url` (or `backstageAuthUrl`) at Backstage's **in-cluster Kubernetes Service address** (for example `http://backstage.backstage.svc:7007/api/mcp-actions/v1/code-agent-knowledge`), and block `/api/auth/keycloak-bearer/refresh` on your external Ingress or API Gateway so external callers cannot hit the bearer-exchange endpoint.
    - Because `backstageAuthUrl` defaults to `<upstream origin>/api/auth/keycloak-bearer/refresh`, configuring `url` with Backstage's public external URL without overriding `backstageAuthUrl` routes the orchestrator's Stage 2 request through external Ingress and gets it blocked by your own path rule.
@@ -82,5 +83,21 @@ When a refresh token is rejected by the identity provider (HTTP `400` or `401` w
    - Whenever a run with an active ticket sits in a human wait, write/repository approval wait, or re-login wait, the wait loop wakes every `TOKEN_EXCHANGE_REFRESH_INTERVAL` (default 10 minutes) to refresh the ticket (`invalid_grant` or `invalid_token` on HTTP `400`/`401` marks the run for re-login; transient errors are logged without failing the run).
    - Known limitation: background refresh runs only between rounds while waiting, so your Keycloak SSO session idle timeout must be longer than a single agent execution round. When the run finishes, all cached upstream tokens, redaction secrets, and stored tickets are cleared.
 4. **Backstage re-login button**:
-   - `temporal-code-agent` exposes re-login state through the `ReauthPending` search attribute and `pendingReauth` query; it does not build the chat UI payload directly.
-   - Showing the sign-in-again prompt in Backstage AI Chat requires `@kwkevinchan/backstage-plugin-temporal-backend-module-actions` `0.4.0` or later (whose `temporal:get-workflow` action reports `reauthRequired` from `ReauthPending`), together with `reauthPointer: /reauthRequired` configured on the Temporal async-task source in `backstage-plugin-ai-chat`. When `/reauthRequired` is truthy, Backstage AI Chat displays the sign-in-again button to the user who started the task, seals a fresh ticket, and sends the `reauth` update (`temporal.control.allowedUpdates` must include `reauth`).
+   - The orchestrator still upserts `ReauthPending` and accepts Update `reauth` with a new ticket on `codeAgentWorkflow`. It exposes that state through the `pendingReauth` query.
+   - **Limitation:** the sign-in-again button in Backstage AI Chat applies to async tasks that use `aiChat.tokenExchange` and `reauthPointer`. It has no effect on a delegated run of this agent. AI Chat does not send Update `reauth` for a delegated run. After the offline refresh token is rejected, continue with a new delegation.
+
+## Settings
+
+| Setting | Default | Reference |
+|---|---|---|
+| `TOKEN_EXCHANGE_ENABLED` | `false` | [Configuration reference](./configuration.md#environment-variables) |
+| `TOKEN_EXCHANGE_KEY` | Required when enabled | [Configuration reference](./configuration.md#environment-variables) |
+| `TOKEN_EXCHANGE_TOKEN_URL` | Derived from base URL and realm | [Configuration reference](./configuration.md#environment-variables) |
+| `TOKEN_EXCHANGE_REVOKE_URL` | Derived when possible | [Configuration reference](./configuration.md#environment-variables) |
+| `TOKEN_EXCHANGE_BASE_URL` | Required with realm when the token URL is unset | [Configuration reference](./configuration.md#environment-variables) |
+| `TOKEN_EXCHANGE_REALM` | Required with the base URL when the token URL is unset | [Configuration reference](./configuration.md#environment-variables) |
+| `TOKEN_EXCHANGE_CLIENT_ID` | Required when enabled | [Configuration reference](./configuration.md#environment-variables) |
+| `TOKEN_EXCHANGE_CLIENT_SECRET` | Required when enabled | [Configuration reference](./configuration.md#environment-variables) |
+| `TOKEN_EXCHANGE_REFRESH_INTERVAL` | `600` | [Configuration reference](./configuration.md#environment-variables) |
+
+Back to the [documentation index](./README.md).

@@ -288,3 +288,5 @@ Assemble stores, the HTTP proxy/MCP gateway, periodic background sweeps, and Tem
    - **Guardrail Tests**:
      - [packages/core/test/exports.contract.test.mjs](../packages/core/test/exports.contract.test.mjs) (`package.json exports map counts and main entrypoints match contract` and `all 24 public entrypoints expose the exact expected runtime export keys`).
      - [.github/workflows/ci.yml](../.github/workflows/ci.yml) (`Bundle Temporal workflow code`, `Verify core and sandbox-sts work without Backstage package`, `Hardened read-only container smoke tests`, and `Check for lingering TODO(refactor) markers`).
+
+Back to the [documentation index](./README.md).

@@ -80,3 +80,14 @@ While `REPO_ACCESS_ENABLED` is on, two orchestrator store tables record activity
 
 - `orchestrator_repo_grants`: records every grant or rejection (`run_id`, `repo`, `branch`, `requester` = `dispatch` or `agent`, `initiator` on dispatch, `approver` = `allowlist` / self-reported `answeredBy` / `timeout` / `'unknown'` when neither `answeredBy` nor timeout applies, `decision` = `granted` or `rejected`, `reason`, timestamp). Read via `listRepoGrantsByRun`.
 - `orchestrator_bundle_downloads`: records every successful `GET /bundle` download (both target and reference repositories). Read via `listBundleDownloadsByRun`.
+
+## Settings
+
+| Setting | Default | Reference |
+|---|---|---|
+| `GIT_ALLOWED_REPOS` | Empty list | [Configuration reference](./configuration.md#environment-variables) |
+| `GIT_WRITABLE_REPOS` | Empty list | [Configuration reference](./configuration.md#environment-variables) |
+| `GIT_READABLE_REPOS` | Empty list | [Configuration reference](./configuration.md#environment-variables) |
+| `REPO_ACCESS_ENABLED` | `false` | [Configuration reference](./configuration.md#environment-variables) |
+
+Back to the [documentation index](./README.md).
