@@ -1,4 +1,4 @@
-# Repo memory instructions and custom sandbox role prompts.
+# Ceilings of the delegation budgets: numbers and "unlimited".
 temporal:
   address: temporal-frontend.temporal:7233
 llm:

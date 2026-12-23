@@ -21,6 +21,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Add first-class workspace resources (`orchestrator_workspaces` in Postgres + in-memory store) with opaque ids, owner isolation, atomic leases, HTTP lease heartbeats (`POST /workspaces/:id/heartbeat`), wait-duration lease extension, parent-to-child lease delegation (`verifyWorkspaceLease` with handle binding), sliding idle TTL / hard lifetime / tombstones, structured error codes (`workspace_not_found`, `workspace_busy`, `workspace_expired`, `workspace_destroyed`, `workspace_lease_lost`, `workspace_lost`, `workspace_base_commit_missing`, `snapshot_too_large`, `workspace_repo_denied`), scratch workspaces, and chain-end gzip snapshots (`POST /workspaces/:id/snapshots`, `GET /workspaces/:id/snapshots/latest`) with `baseCommit` checkout, `--3way` push apply, and OpenCode `session export`/`import` (`-s <sessionId>`).
 
 - Add `AGENT_REASONING_EFFORT` on `sandbox` to send `reasoning_effort` with every OpenCode model request. When it is not set, nothing is sent.
+- Add `DELEGATION_MAX_STEPS`, `DELEGATION_MAX_TOOL_CALLS`, `DELEGATION_MAX_TOKENS`, and `DELEGATION_MAX_EXECUTION_SECONDS` on `orchestrator` (Helm `delegation.*`) to set the ceilings of the delegation budgets. Each one is a positive integer or `unlimited`. `limits` in the workflow input, and `maxCallsPerRun` and `maxRunBytes` of the MCP gateway, accept `unlimited` too. The defaults do not change.
 
 ### Changed
 
