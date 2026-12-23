@@ -39,6 +39,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Rewrite a published MCP tool input schema when it contains a reference cycle, so the agent receives a schema with no `$ref`. A nested position is described with a short "Nested value ..." text. Schemas without a cycle are published unchanged, and `tools/call` arguments are still forwarded to the upstream and checked there.
 - Keep the longer lease of a delegation when a child workflow that shares its workspace, or a sandbox activity, renews it. The renewal shortened the lease to the normal TTL, so a child that needed more time for its last work could make the delegation lose the workspace and its final snapshot.
 - Fail a delegation's `workflow` step when its child ended with `human_answer_timeout`, `stopped` or `revision_limit`. The delegation reported `completed` before.
 - Return the signature that Gemini attaches to a tool call through its OpenAI-compatible endpoint. OpenCode dropped it, and Gemini rejects the next request of the same turn without it.

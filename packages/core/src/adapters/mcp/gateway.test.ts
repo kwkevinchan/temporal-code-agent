@@ -22,6 +22,7 @@ import {
   withRepoAccessPreserved,
   type WriteApprovalRecord,
 } from '../../domain/security/approvalRecords';
+import { rewriteCyclicInputSchema } from '../../domain/shared/rewriteCyclicInputSchema';
 import { MCP_PROTOCOL_VERSION } from './limits';
 import { parseMcpGatewayConfig } from './config';
 import { McpGateway } from './gateway';
@@ -1519,6 +1520,68 @@ test('extra.writeApprovals keeps only the last settled entries', async () => {
     await stack.close();
     await docs.close();
     await stores.close();
+  }
+});
+
+test('cyclic tool schemas are rewritten on tools/list and call arguments are forwarded unchanged', async () => {
+  const cyclicSchema = {
+    type: 'object',
+    properties: {
+      query: {
+        type: 'object',
+        properties: {
+          $all: { type: 'array', items: { $ref: '#/properties/query' } },
+          $any: { type: 'array', items: { $ref: '#/properties/query' } },
+        },
+        additionalProperties: false,
+      },
+    },
+    additionalProperties: false,
+  };
+  const plainSchema = {
+    type: 'object',
+    properties: { q: { type: 'string' } },
+    additionalProperties: false,
+  };
+  const linkedSchema = {
+    type: 'object',
+    properties: { name: { $ref: '#/$defs/Name' } },
+    $defs: { Name: { type: 'string' } },
+  };
+  const docs = await startUpstream({
+    tools: [
+      { name: 'query', description: 'catalog query', inputSchema: cyclicSchema },
+      { name: 'search', description: 'plain search', inputSchema: plainSchema },
+      { name: 'label', inputSchema: linkedSchema },
+    ],
+  });
+  const stack = await startStack({
+    access: { default: ['docs'], unverified: [] },
+    upstreams: [up('docs', docs.url, ['query', 'search', 'label'])],
+  });
+  try {
+    const key = (await issue(stack.acts, 'cyclic-schema', true, 'alice')).key;
+    const listed = await post(stack.port, key, rpc('tools/list'));
+    assert.equal(listed.status, 200);
+    const tools = listed.json?.result?.tools as Array<{ name: string; inputSchema?: unknown }> | undefined;
+    assert.deepEqual(
+      tools?.map(tool => tool.name),
+      ['docs__query', 'docs__search', 'docs__label'],
+    );
+    assert.deepEqual(tools?.[0]?.inputSchema, rewriteCyclicInputSchema(cyclicSchema));
+    assert.equal(JSON.stringify(tools?.[0]?.inputSchema).includes('"$ref"'), false);
+    assert.deepEqual(tools?.[1]?.inputSchema, plainSchema);
+    assert.deepEqual(tools?.[2]?.inputSchema, linkedSchema);
+
+    const args = { query: { $all: [{ kind: 'component' }], $any: [{ name: 'api' }] } };
+    const called = await post(stack.port, key, rpc('tools/call', { name: 'docs__query', arguments: args }));
+    assert.equal(called.json?.result?.isError, false);
+    const forwarded = callsOf(docs.hits, 'tools/call', 'query');
+    assert.equal(forwarded.length, 1);
+    assert.deepEqual(forwarded[0]?.args, args);
+  } finally {
+    await stack.close();
+    await docs.close();
   }
 });
 
