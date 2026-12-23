@@ -304,19 +304,76 @@ function chainSchema(cycle: boolean): Record<string, unknown> {
   return { type: 'object', properties: { start: { $ref: '#/$defs/L0' } }, $defs: defs };
 }
 
-test('a 25-level union of references finishes within a second', () => {
+/** Every level refers twice to the next one, and the last level refers back to the first. */
+function unionChain(keyword: 'anyOf' | 'oneOf' | 'allOf', levels: number): Record<string, unknown> {
   const defs: Record<string, unknown> = {};
-  for (let level = 0; level < 25; level++) {
-    const next = level === 24 ? '#/$defs/L0' : '#/$defs/L' + (level + 1);
-    defs['L' + level] = { anyOf: [{ $ref: next }, { $ref: next }] };
+  for (let level = 0; level < levels; level++) {
+    const next = `#/$defs/L${(level + 1) % levels}`;
+    defs[`L${level}`] = { [keyword]: [{ $ref: next }, { $ref: next }] };
   }
-  const input = {
-    type: 'object',
-    properties: { start: { $ref: '#/$defs/L0' } },
-    $defs: defs,
-  };
-  const started = Date.now();
-  const output = rewriteCyclicInputSchema(input);
-  assert.ok(Date.now() - started < 1000);
-  assertNoRefKeys(output);
+  return defs;
+}
+
+/**
+ * Every level offers two branches that meet again in the next level. Each branch
+ * also refers to itself, and the last level refers back to all levels.
+ */
+function meetingBranches(levels: number): Record<string, unknown> {
+  const defs: Record<string, unknown> = {};
+  for (let level = 0; level < levels; level++) {
+    const next = { $ref: `#/$defs/L${level + 1}` };
+    defs[`L${level}`] = { anyOf: [{ $ref: `#/$defs/A${level}` }, { $ref: `#/$defs/B${level}` }] };
+    defs[`A${level}`] = { anyOf: [next, { $ref: `#/$defs/A${level}` }] };
+    defs[`B${level}`] = { anyOf: [next, { $ref: `#/$defs/B${level}` }] };
+  }
+  defs[`L${levels}`] = { anyOf: Object.keys(defs).map(name => ({ $ref: `#/$defs/${name}` })) };
+  return defs;
+}
+
+for (const [name, defs] of [
+  ['nested anyOf', unionChain('anyOf', 25)],
+  ['nested oneOf', unionChain('oneOf', 25)],
+  ['nested allOf', unionChain('allOf', 25)],
+  ['branches that meet again', meetingBranches(25)],
+] as const) {
+  test(`25 levels of ${name} finish within a second`, () => {
+    const input = { type: 'object', properties: { start: { $ref: '#/$defs/L0' } }, $defs: defs };
+    const started = Date.now();
+    const output = rewriteCyclicInputSchema(input);
+    assert.ok(Date.now() - started < 1000);
+    assertNoRefKeys(output);
+  });
+}
+
+test('a placeholder has type object only when every value of its target is an object', () => {
+  const self = { $ref: '#/properties/node' };
+  const object = { type: 'object' };
+  const text = { type: 'string' };
+  for (const [node, expected] of [
+    [{ anyOf: [object, self] }, true],
+    [{ oneOf: [self, object] }, true],
+    [{ anyOf: [object, text, self] }, false],
+    [{ anyOf: [object, true, self] }, false],
+    [{ allOf: [text, object, self] }, true],
+    [{ allOf: [{}, self] }, false],
+    [{ allOf: [{ anyOf: [object, text] }, { anyOf: [self, object] }] }, true],
+    [{ anyOf: [object, self], oneOf: [text] }, false],
+    [{ anyOf: [self, self] }, false],
+    [{ anyOf: [object, { $ref: '#/missing' }, self] }, false],
+  ] as const) {
+    // `probe` is a second place that refers back to `node` from inside it.
+    const input = {
+      type: 'object',
+      properties: { node: { ...node, properties: { probe: self } } },
+    };
+    const output = rewriteCyclicInputSchema(input) as {
+      properties: { node: { properties: { probe: unknown } } };
+    };
+    const description = 'Nested value with the same structure as "node".';
+    assert.deepEqual(
+      output.properties.node.properties.probe,
+      expected ? { type: 'object', description } : { description },
+      JSON.stringify(node),
+    );
+  }
 });

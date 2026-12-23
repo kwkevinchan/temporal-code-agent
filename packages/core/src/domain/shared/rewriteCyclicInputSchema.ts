@@ -40,8 +40,6 @@ type Place =
   | { readonly kind: 'field'; readonly name: string }
   | { readonly kind: 'inside'; readonly name: string };
 
-type ObjectVerdict = 'yes' | 'no' | 'cycle';
-
 class SchemaSizeLimit extends Error {
   constructor() {
     super('tool input schema exceeded the rewrite node limit');
@@ -188,10 +186,106 @@ function typeIsOnlyObject(value: unknown): boolean {
   return Array.isArray(value) && value.length > 0 && value.every(item => item === 'object');
 }
 
+/** A schema whose verdict depends on another one. `open` is set for a branch of `allOf`. */
+interface Dependent {
+  readonly schema: SchemaObject;
+  /** Branches of the same `allOf` that can still turn out to accept only objects. */
+  readonly open?: { count: number };
+}
+
+/**
+ * The schemas under `root` that accept nothing but objects.
+ *
+ * All verdicts are worked out together, and each link between two schemas is
+ * followed at most once per step, so the time grows with the size of the schema
+ * and not with the number of paths through nested `anyOf`, `oneOf` and `allOf`.
+ *
+ * 1. Find the schemas that can accept another type, and pass that on to the
+ *    schemas that depend on them.
+ * 2. Of the others, keep those that lead to a schema that is an object for
+ *    certain. A loop that leads nowhere else says nothing about the type.
+ */
+function objectOnlySchemas(root: SchemaObject): Set<SchemaObject> {
+  const dependents = new Map<SchemaObject, Dependent[]>();
+  const otherType = new Set<SchemaObject>();
+  const objectOnly = new Set<SchemaObject>();
+  const certain: SchemaObject[] = [];
+
+  const depend = (target: SchemaObject, dependent: Dependent) => {
+    const known = dependents.get(target);
+    if (known) known.push(dependent);
+    else dependents.set(target, [dependent]);
+  };
+
+  for (const schema of reachableSchemas(root)) {
+    if (Object.hasOwn(schema, 'type')) {
+      if (typeIsOnlyObject(schema.type)) certain.push(schema);
+      else otherType.add(schema);
+      continue;
+    }
+    let constrained = false;
+    for (const keyword of COMBINER_KEYWORDS) {
+      const branches = schema[keyword];
+      if (!Array.isArray(branches)) continue;
+      constrained = true;
+      const schemas = branches.filter(isRecord);
+      if (keyword === 'allOf') {
+        // One branch that accepts only objects is enough.
+        const open = { count: schemas.length };
+        if (open.count === 0) otherType.add(schema);
+        for (const branch of schemas) depend(branch, { schema, open });
+        continue;
+      }
+      if (schemas.length < branches.length) otherType.add(schema);
+      if (branches.length === 0) certain.push(schema);
+      for (const branch of schemas) depend(branch, { schema });
+    }
+    if (Object.hasOwn(schema, '$ref')) {
+      constrained = true;
+      const target = resolveRef(root, schema.$ref);
+      if (target) depend(target, { schema });
+      else otherType.add(schema);
+    }
+    if (!constrained) otherType.add(schema);
+  }
+
+  // A set also visits the entries that are added while it is walked.
+  for (const schema of otherType) {
+    for (const dependent of dependents.get(schema) ?? []) {
+      if (dependent.open && --dependent.open.count > 0) continue;
+      otherType.add(dependent.schema);
+    }
+  }
+  for (const schema of certain) {
+    if (!otherType.has(schema)) objectOnly.add(schema);
+  }
+  for (const schema of objectOnly) {
+    for (const dependent of dependents.get(schema) ?? []) {
+      if (!otherType.has(dependent.schema)) objectOnly.add(dependent.schema);
+    }
+  }
+  return objectOnly;
+}
+
+/** Every schema that schema positions and recognized `$ref`s lead to, `root` included. */
+function reachableSchemas(root: SchemaObject): Set<SchemaObject> {
+  const reached = new Set<SchemaObject>([root]);
+  for (const schema of reached) {
+    forEachSchemaChild(schema, child => {
+      reached.add(child);
+      return false;
+    });
+    const target = Object.hasOwn(schema, '$ref') ? resolveRef(root, schema.$ref) : undefined;
+    if (target) reached.add(target);
+  }
+  return reached;
+}
+
 class SchemaRewriter {
   private readonly stack: SchemaObject[] = [];
   private readonly places: Place[] = [];
   private count = 0;
+  private objectOnly?: ReadonlySet<SchemaObject>;
 
   constructor(
     private readonly root: SchemaObject,
@@ -232,7 +326,8 @@ class SchemaRewriter {
   private cyclePlaceholder(target: SchemaObject, place: Place, sibling: string | undefined): SchemaObject {
     const description = withSiblingDescription(nestedDescription(place), sibling);
     const placeholder: SchemaObject = {};
-    if (this.alwaysObject(target, []) === 'yes') placeholder.type = 'object';
+    this.objectOnly ??= objectOnlySchemas(this.root);
+    if (this.objectOnly.has(target)) placeholder.type = 'object';
     placeholder.description = description;
     return placeholder;
   }
@@ -274,156 +369,6 @@ class SchemaRewriter {
   private copySingle(value: unknown, place: Place): unknown {
     if (typeof value === 'boolean' || isRecord(value)) return this.rewrite(value, place);
     return value;
-  }
-
-  /**
-   * Whether every value the schema accepts is an object.
-   * A schema already on the stack contributes no new type, so a loop ends.
-   */
-  private readonly verdictMemo = new Map<string, ObjectVerdict>();
-  private readonly verdictIds = new Map<SchemaObject, number>();
-  private verdictNextId = 1;
-  private verdictReach?: Map<SchemaObject, Set<SchemaObject>>;
-  private verdictTargets?: Set<SchemaObject>;
-
-  private verdictId(node: SchemaObject): number {
-    const existing = this.verdictIds.get(node);
-    if (existing !== undefined) return existing;
-    const id = this.verdictNextId++;
-    this.verdictIds.set(node, id);
-    return id;
-  }
-
-  private verdictChildren(node: SchemaObject): SchemaObject[] {
-    const out: SchemaObject[] = [];
-    const add = (value: unknown) => {
-      if (isRecord(value)) out.push(value);
-      else if (Array.isArray(value)) {
-        for (const item of value) if (isRecord(item)) out.push(item);
-      }
-    };
-    for (const key of ['anyOf', 'oneOf', 'allOf']) {
-      if (Array.isArray(node[key])) add(node[key]);
-    }
-    if (Object.hasOwn(node, '$ref')) {
-      const target = resolveRef(this.root, node.$ref);
-      if (target) out.push(target);
-    }
-    return out;
-  }
-
-  private reachableVerdictNodes(node: SchemaObject): Set<SchemaObject> {
-    if (!this.verdictReach) this.verdictReach = new Map();
-    const cached = this.verdictReach.get(node);
-    if (cached) return cached;
-    const set = new Set<SchemaObject>();
-    this.verdictReach.set(node, set);
-    const pending = [node];
-    const seen = new Set<SchemaObject>([node]);
-    while (pending.length > 0) {
-      const current = pending.pop()!;
-      for (const child of this.verdictChildren(current)) {
-        set.add(child);
-        if (!seen.has(child)) {
-          seen.add(child);
-          pending.push(child);
-        }
-      }
-    }
-    return set;
-  }
-
-  private refTargetNodes(): Set<SchemaObject> {
-    if (this.verdictTargets) return this.verdictTargets;
-    const set = new Set<SchemaObject>();
-    const seen = new Set<unknown>();
-    const walk = (value: unknown) => {
-      if (Array.isArray(value)) {
-        for (const item of value) walk(item);
-        return;
-      }
-      if (!isRecord(value) || seen.has(value)) return;
-      seen.add(value);
-      if (Object.hasOwn(value, '$ref')) {
-        const target = resolveRef(this.root, value.$ref);
-        if (target) set.add(target);
-      }
-      for (const child of Object.values(value)) walk(child);
-    };
-    walk(this.root);
-    this.verdictTargets = set;
-    return set;
-  }
-
-  private verdictKey(node: SchemaObject, stack: SchemaObject[]): string {
-    const reachable = this.reachableVerdictNodes(node);
-    const targets = this.refTargetNodes();
-    const relevant: number[] = [];
-    for (const ancestor of stack) {
-      if (targets.has(ancestor) && (reachable.has(ancestor) || ancestor === node)) {
-        relevant.push(this.verdictId(ancestor));
-      }
-    }
-    relevant.sort((a, b) => a - b);
-    return `${this.verdictId(node)}|${relevant.join(',')}`;
-  }
-
-  private alwaysObject(node: unknown, stack: SchemaObject[]): ObjectVerdict {
-    if (typeof node === 'boolean' || !isRecord(node)) return 'no';
-    if (stack.includes(node)) return 'cycle';
-    const key = this.verdictKey(node, stack);
-    const cached = this.verdictMemo.get(key);
-    if (cached !== undefined) return cached;
-    stack.push(node);
-    try {
-      if (Object.hasOwn(node, 'type')) {
-        const typed: ObjectVerdict = typeIsOnlyObject(node.type) ? 'yes' : 'no';
-        this.verdictMemo.set(key, typed);
-        return typed;
-      }
-      const parts: ObjectVerdict[] = [];
-      if (Array.isArray(node.anyOf)) parts.push(this.everyBranch(node.anyOf, stack));
-      if (Array.isArray(node.oneOf)) parts.push(this.everyBranch(node.oneOf, stack));
-      if (Array.isArray(node.allOf)) parts.push(this.someBranch(node.allOf, stack));
-      if (Object.hasOwn(node, '$ref')) {
-        const target = resolveRef(this.root, node.$ref);
-        parts.push(target ? this.alwaysObject(target, stack) : 'no');
-      }
-      let result: ObjectVerdict;
-      if (parts.length === 0) result = 'no';
-      else if (parts.some(part => part === 'no')) result = 'no';
-      else if (parts.some(part => part === 'yes')) result = 'yes';
-      else result = 'cycle';
-      this.verdictMemo.set(key, result);
-      return result;
-    } finally {
-      stack.pop();
-    }
-  }
-
-  private everyBranch(branches: readonly unknown[], stack: SchemaObject[]): ObjectVerdict {
-    if (branches.length === 0) return 'yes';
-    let sawYes = false;
-    let sawCycle = false;
-    for (const branch of branches) {
-      const verdict = this.alwaysObject(branch, stack);
-      if (verdict === 'no') return 'no';
-      if (verdict === 'yes') sawYes = true;
-      else if (verdict === 'cycle') sawCycle = true;
-    }
-    if (sawYes) return 'yes';
-    if (sawCycle) return 'cycle';
-    return 'no';
-  }
-
-  private someBranch(branches: readonly unknown[], stack: SchemaObject[]): ObjectVerdict {
-    let sawCycle = false;
-    for (const branch of branches) {
-      const verdict = this.alwaysObject(branch, stack);
-      if (verdict === 'yes') return 'yes';
-      if (verdict === 'cycle') sawCycle = true;
-    }
-    return sawCycle ? 'cycle' : 'no';
   }
 }
 
