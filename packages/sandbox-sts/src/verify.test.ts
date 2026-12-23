@@ -2,7 +2,7 @@ import { strict as assert } from 'node:assert';
 import { mkdtempSync } from 'node:fs';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
 import { resolveVerifyCwd, resolveVerifyPlan, runVerify } from './verify';
 
@@ -114,6 +114,37 @@ test('runVerify does not spawn commands when AbortSignal is already aborted', as
     assert.equal(res.steps.length, 0);
     assert.equal(res.failedCommand, 'touch should-not-exist');
   } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('runVerify keeps the PATH of the sandbox when login profiles replace it', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'verify-path-'));
+  const { PATH, HOME } = process.env;
+  try {
+    // An image can put tools anywhere, for example in /opt/venv/bin or ~/.cargo/bin.
+    const toolDir = join(dir, 'tools');
+    await mkdir(toolDir);
+    await writeFile(join(toolDir, 'image-tool'), '#!/bin/sh\necho found-image-tool\n', { mode: 0o755 });
+    // Debian's /etc/profile sets PATH in the same way. Other distributions do not, so use ~/.profile.
+    await writeFile(join(dir, '.profile'), 'PATH=/usr/local/bin:/usr/bin:/bin\nexport PATH\n');
+    process.env.PATH = `${toolDir}${delimiter}${PATH}`;
+    process.env.HOME = dir;
+
+    const res = await runVerify({
+      workspaceKey: 'w1',
+      path: dir,
+      commands: ['image-tool', 'printf %s "$PATH"'],
+      maxOutputChars: 16_000,
+    });
+    assert.equal(res.passed, true, res.errorOutput);
+    assert.deepEqual(
+      res.steps.map(step => step.output),
+      ['found-image-tool', process.env.PATH],
+    );
+  } finally {
+    process.env.PATH = PATH;
+    process.env.HOME = HOME;
     await rm(dir, { recursive: true, force: true });
   }
 });
