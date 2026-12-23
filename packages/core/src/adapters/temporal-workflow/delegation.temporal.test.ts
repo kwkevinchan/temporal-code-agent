@@ -2022,3 +2022,28 @@ test('Temporal: a stop during billing does not run the billing twice, and the hi
     },
   );
 });
+
+test('delegationWorkflow: a chain that finishes its last step over budget is completed', async () => {
+  await withWorker({ revokeTokensPerCall: 17_886 }, async ({ env, taskQueue, sandboxSpecs }) => {
+    const result = (await env.client.workflow.execute('delegationWorkflow', {
+      taskQueue,
+      workflowId: 'wf-last-step-over-budget',
+      args: [
+        {
+          owner: 'user:default/alice',
+          workspaceKey: 'alice',
+          brief: { instructions: 'read one status' },
+          quota: { exempt: true },
+          limits: { maxTokens: 10_000 },
+          steps: [{ id: 's1', title: 'read', kind: 'agent', role: 'researcher', instructions: 'read' }],
+        } satisfies DelegationWorkflowInput,
+      ],
+    })) as DelegationFinalResult;
+
+    assert.equal(result.status, 'completed');
+    assert.equal(result.reason, undefined);
+    assert.equal(result.usedTokens, 17_886);
+    assert.equal(sandboxSpecs.length, 1);
+    assert.match(sandboxSpecs[0], /No repository is checked out for this task/);
+  });
+});

@@ -147,12 +147,13 @@ async function approveStep(run: DelegationRun, step: DelegationStep): Promise<'a
 
 /** Runs one step and records its outcome. A failed step ends the chain only for the reasons below. */
 async function executeStep(run: DelegationRun, step: DelegationStep, index: number): Promise<Ending | undefined> {
-  const { outcomes, plan, runtime, usage } = run;
+  const { outcomes, plan, runtime } = run;
   const attempt = await runStep(run, step, index);
   if ('outcome' in attempt) {
     outcomes.push(attempt.outcome);
     run.consecutiveFailures = 0;
-    return usage.overBudget;
+    // The budget is checked before the next step. After the last step nothing is left to stop.
+    return undefined;
   }
 
   const { durationMs, error, timedOut } = attempt;
