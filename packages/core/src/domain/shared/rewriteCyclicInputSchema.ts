@@ -280,12 +280,107 @@ class SchemaRewriter {
    * Whether every value the schema accepts is an object.
    * A schema already on the stack contributes no new type, so a loop ends.
    */
+  private readonly verdictMemo = new Map<string, ObjectVerdict>();
+  private readonly verdictIds = new Map<SchemaObject, number>();
+  private verdictNextId = 1;
+  private verdictReach?: Map<SchemaObject, Set<SchemaObject>>;
+  private verdictTargets?: Set<SchemaObject>;
+
+  private verdictId(node: SchemaObject): number {
+    const existing = this.verdictIds.get(node);
+    if (existing !== undefined) return existing;
+    const id = this.verdictNextId++;
+    this.verdictIds.set(node, id);
+    return id;
+  }
+
+  private verdictChildren(node: SchemaObject): SchemaObject[] {
+    const out: SchemaObject[] = [];
+    const add = (value: unknown) => {
+      if (isRecord(value)) out.push(value);
+      else if (Array.isArray(value)) {
+        for (const item of value) if (isRecord(item)) out.push(item);
+      }
+    };
+    for (const key of ['anyOf', 'oneOf', 'allOf']) {
+      if (Array.isArray(node[key])) add(node[key]);
+    }
+    if (Object.hasOwn(node, '$ref')) {
+      const target = resolveRef(this.root, node.$ref);
+      if (target) out.push(target);
+    }
+    return out;
+  }
+
+  private reachableVerdictNodes(node: SchemaObject): Set<SchemaObject> {
+    if (!this.verdictReach) this.verdictReach = new Map();
+    const cached = this.verdictReach.get(node);
+    if (cached) return cached;
+    const set = new Set<SchemaObject>();
+    this.verdictReach.set(node, set);
+    const pending = [node];
+    const seen = new Set<SchemaObject>([node]);
+    while (pending.length > 0) {
+      const current = pending.pop()!;
+      for (const child of this.verdictChildren(current)) {
+        set.add(child);
+        if (!seen.has(child)) {
+          seen.add(child);
+          pending.push(child);
+        }
+      }
+    }
+    return set;
+  }
+
+  private refTargetNodes(): Set<SchemaObject> {
+    if (this.verdictTargets) return this.verdictTargets;
+    const set = new Set<SchemaObject>();
+    const seen = new Set<unknown>();
+    const walk = (value: unknown) => {
+      if (Array.isArray(value)) {
+        for (const item of value) walk(item);
+        return;
+      }
+      if (!isRecord(value) || seen.has(value)) return;
+      seen.add(value);
+      if (Object.hasOwn(value, '$ref')) {
+        const target = resolveRef(this.root, value.$ref);
+        if (target) set.add(target);
+      }
+      for (const child of Object.values(value)) walk(child);
+    };
+    walk(this.root);
+    this.verdictTargets = set;
+    return set;
+  }
+
+  private verdictKey(node: SchemaObject, stack: SchemaObject[]): string {
+    const reachable = this.reachableVerdictNodes(node);
+    const targets = this.refTargetNodes();
+    const relevant: number[] = [];
+    for (const ancestor of stack) {
+      if (targets.has(ancestor) && (reachable.has(ancestor) || ancestor === node)) {
+        relevant.push(this.verdictId(ancestor));
+      }
+    }
+    relevant.sort((a, b) => a - b);
+    return `${this.verdictId(node)}|${relevant.join(',')}`;
+  }
+
   private alwaysObject(node: unknown, stack: SchemaObject[]): ObjectVerdict {
     if (typeof node === 'boolean' || !isRecord(node)) return 'no';
     if (stack.includes(node)) return 'cycle';
+    const key = this.verdictKey(node, stack);
+    const cached = this.verdictMemo.get(key);
+    if (cached !== undefined) return cached;
     stack.push(node);
     try {
-      if (Object.hasOwn(node, 'type')) return typeIsOnlyObject(node.type) ? 'yes' : 'no';
+      if (Object.hasOwn(node, 'type')) {
+        const typed: ObjectVerdict = typeIsOnlyObject(node.type) ? 'yes' : 'no';
+        this.verdictMemo.set(key, typed);
+        return typed;
+      }
       const parts: ObjectVerdict[] = [];
       if (Array.isArray(node.anyOf)) parts.push(this.everyBranch(node.anyOf, stack));
       if (Array.isArray(node.oneOf)) parts.push(this.everyBranch(node.oneOf, stack));
@@ -294,10 +389,13 @@ class SchemaRewriter {
         const target = resolveRef(this.root, node.$ref);
         parts.push(target ? this.alwaysObject(target, stack) : 'no');
       }
-      if (parts.length === 0) return 'no';
-      if (parts.some(part => part === 'no')) return 'no';
-      if (parts.some(part => part === 'yes')) return 'yes';
-      return 'cycle';
+      let result: ObjectVerdict;
+      if (parts.length === 0) result = 'no';
+      else if (parts.some(part => part === 'no')) result = 'no';
+      else if (parts.some(part => part === 'yes')) result = 'yes';
+      else result = 'cycle';
+      this.verdictMemo.set(key, result);
+      return result;
     } finally {
       stack.pop();
     }

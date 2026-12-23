@@ -303,3 +303,20 @@ function chainSchema(cycle: boolean): Record<string, unknown> {
   }
   return { type: 'object', properties: { start: { $ref: '#/$defs/L0' } }, $defs: defs };
 }
+
+test('a 25-level union of references finishes within a second', () => {
+  const defs: Record<string, unknown> = {};
+  for (let level = 0; level < 25; level++) {
+    const next = level === 24 ? '#/$defs/L0' : '#/$defs/L' + (level + 1);
+    defs['L' + level] = { anyOf: [{ $ref: next }, { $ref: next }] };
+  }
+  const input = {
+    type: 'object',
+    properties: { start: { $ref: '#/$defs/L0' } },
+    $defs: defs,
+  };
+  const started = Date.now();
+  const output = rewriteCyclicInputSchema(input);
+  assert.ok(Date.now() - started < 1000);
+  assertNoRefKeys(output);
+});
