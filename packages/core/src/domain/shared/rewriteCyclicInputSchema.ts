@@ -167,10 +167,6 @@ function decodeJsonPointer(value: string): string {
   return value.replaceAll('~1', '/').replaceAll('~0', '~');
 }
 
-function displayFieldName(name: string): string {
-  return decodeJsonPointer(name);
-}
-
 function childPlace(place: Place, keyword: string): Place {
   if (COMBINER_KEYWORDS.has(keyword)) return place;
   if (place.kind === 'field') return { kind: 'inside', name: place.name };
@@ -259,7 +255,7 @@ class SchemaRewriter {
     if (!isRecord(value)) return value;
     const out: SchemaObject = {};
     for (const name of Object.keys(value)) {
-      out[name] = this.copySingle(value[name], { kind: 'field', name: displayFieldName(name) });
+      out[name] = this.copySingle(value[name], { kind: 'field', name });
     }
     return out;
   }

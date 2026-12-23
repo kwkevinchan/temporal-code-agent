@@ -106,7 +106,7 @@ test('a root ref to a cyclic anyOf stays type object', () => {
   assertNoRefKeys(output);
 });
 
-test('a field name that contains ~1 is shown decoded', () => {
+test('a property literally named a~1b is shown as a~1b', () => {
   const input = {
     type: 'object',
     properties: {
@@ -120,6 +120,32 @@ test('a field name that contains ~1 is shown decoded', () => {
     type: 'object',
     properties: {
       'a~1b': {
+        type: 'object',
+        properties: {
+          child: {
+            type: 'object',
+            description: 'Nested value with the same structure as "a~1b".',
+          },
+        },
+      },
+    },
+  });
+});
+
+test('a property named a/b, reached by the pointer token a~1b, is shown as a/b', () => {
+  const input = {
+    type: 'object',
+    properties: {
+      'a/b': {
+        type: 'object',
+        properties: { child: { $ref: '#/properties/a~1b' } },
+      },
+    },
+  };
+  assert.deepEqual(rewriteCyclicInputSchema(input), {
+    type: 'object',
+    properties: {
+      'a/b': {
         type: 'object',
         properties: {
           child: {
