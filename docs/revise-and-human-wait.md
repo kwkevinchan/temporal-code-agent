@@ -78,7 +78,7 @@ See [`.gitlab/code-agent/README.md`](../.gitlab/code-agent/README.md), [`.gitlab
 
 See [`examples/backstage/entities.yaml`](../examples/backstage/entities.yaml) and [`examples/backstage/skills/code-agent/SKILL.md`](../examples/backstage/skills/code-agent/SKILL.md):
 
-- `entities.yaml` registers a `TemporalWorkflow` Catalog entity (`workflowType: codeAgentWorkflow`, `taskQueue: code-agent`) so users or Backstage AI Chat can dispatch runs through `temporal:start-workflow` and inspect or signal them in the Backstage UI.
+- Starting a task directly with `temporal:start-workflow` works only when `grant.allowUnverifiedRuns` is true. That run has no user identity. AI Chat uses delegation instead. `entities.yaml` registers a `TemporalWorkflow` Catalog entity (`workflowType: codeAgentWorkflow`, `taskQueue: code-agent`) so a caller can dispatch through `temporal:start-workflow` and inspect or signal the run in the Backstage UI when unverified runs are allowed.
 - To revise an existing PR/MR from Backstage or AI Chat, pass `args` as a JSON object with `role: "coder"`, the same `workspaceKey` used for the original run, `baseBranch` set to the PR/MR base branch, and `targetBranch` set to the `code-agent/*` branch (plus optional `maxRevisions` and `approvers`).
 
 ## Human wait
@@ -93,7 +93,7 @@ Instead of failing or exiting immediately, a run pauses in Temporal and waits fo
 | `write_approval` | `researcher`, `coder` | The round recorded pending per-call MCP write tool requests (or both MCP write calls and repository access requests). See [Write tools](./mcp-gateway.md#untrusted-results-and-write-tools). | Trimmed reply starting with an approval word approves all pending items; any other reply rejects all with that reason, then runs the next round. | Marks pending items rejected (`timed out waiting for approval`) and continues the run. |
 | `repo_access` | `researcher`, `coder` | The round recorded only pending `request_repo_access` requests for repositories outside the readable allowlist. See [Read-only repository access](./repository-access.md). | Same approval-word rule as `write_approval`; approved repositories are checked out read-only for the next round. | Marks pending requests rejected (`timed out waiting for approval`) and continues the run. |
 
-### Query and signals
+### Query and updates
 
 - **Query `pendingQuestion`**: returns `{ reason, question, lastVerify?, branchUrl?, changeUrl? }` while the run is waiting, or `undefined` when not waiting. When `targetBranch` is set, the orchestrator populates `branchUrl` and `changeUrl` (when an open PR/MR exists) so reviewers can open the branch or PR/MR directly from the prompt.
 - **Update `humanAnswer` (`{ answer, answeredBy? }`)**:
@@ -120,7 +120,7 @@ Upserting an unregistered search attribute causes Temporal to fail the workflow 
 - **Sandbox retention**: the sandbox handle and worktree stay allocated during the wait (except `revision_limit`, which waits before creating a sandbox). Only the workflow's final cleanup block revokes the key and kills the sandbox handle. If the sandbox pod or shard disappears during the wait, resuming fails with a non-retryable `SandboxLostDuringWait` `ApplicationFailure`.
 - **User ticket refresh, workspace leases, and wait ordering**: when a run carries an encrypted user ticket ([Token exchange](./token-exchange.md)), the wait loop wakes every `TOKEN_EXCHANGE_REFRESH_INTERVAL` (default 10 minutes) to refresh the token so an idle SSO session does not expire. Active workspace leases switch to a bounded 25-minute wait lease TTL and renew at an interval of up to 10 minutes (taking the shorter interval when combined with ticket refresh). If multiple wait conditions occur at the end of the same round, re-login (`ReauthPending`) runs first, followed by `write_approval` / `repo_access`, followed by `agent_question` (a renewed sign-in executes `maybeWriteApproval` before moving to the next round and skips any question from that round).
 
-### Sending signals from Backstage
+### Sending updates from Backstage
 
 [`examples/backstage/entities.yaml`](../examples/backstage/entities.yaml) configures both manual signal forms and the Backstage Temporal plugin's Approval Drawer on the `TemporalWorkflow` entity:
 
@@ -132,3 +132,11 @@ Upserting an unregistered search attribute causes Temporal to fail the workflow 
 3. **Backstage `app-config.yaml`**:
    - Set `temporal.searchAttributes.approvers: ApprovalGroups` so the **Awaiting my approval** view filters runs by the `ApprovalGroups` search attribute.
    - Include `humanAnswer` and `stopRun` (plus `reauth` if [token exchange](./token-exchange.md) is enabled) in `temporal.control.allowedUpdates`.
+
+## Settings
+
+| Setting | Default | Reference |
+|---|---|---|
+| `UPSERT_SEARCH_ATTRIBUTES` | `true` | [Configuration reference](./configuration.md#environment-variables) |
+
+Back to the [documentation index](./README.md).

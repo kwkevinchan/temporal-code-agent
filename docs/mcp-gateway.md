@@ -58,6 +58,8 @@ Unknown fields anywhere in the gateway document fail startup.
 }
 ```
 
+The `byAction` key `temporal:start-workflow` is the example action name. A delegation grant uses `temporal:start-workflow` by default.
+
 ### Upstream fields
 
 - `name` (required): must match `^[a-z0-9][a-z0-9-]{0,31}$`. Because `__` separates `<upstream>__<tool>`, upstream names cannot contain underscores.
@@ -160,7 +162,7 @@ mcp:
 Which upstreams a run may call is determined by orchestrator configuration (not grant claims) along two axes:
 
 1. **Grant verification (`default`, `byAction`, `unverified`)**:
-   - **Verified grant**: the run's initiator is `grant.requestedBy`. The run receives `access.byAction[<grant action>]` when configured (the Backstage grant verifier accepts action `temporal:start-workflow`), or `access.default` otherwise (an array of upstream names or `"all"`).
+   - **Verified grant**: the run's initiator is `grant.requestedBy`. The run receives `access.byAction[<grant action>]` when configured (the Backstage grant verifier accepts action `temporal:start-workflow`, and a delegation grant uses `temporal:start-workflow` by default), or `access.default` otherwise (an array of upstream names or `"all"`).
    - **Unverified run** (`ALLOW_UNVERIFIED_RUNS=true`, such as CI revise triggers): there is no trusted initiator (`input.delegation.requestedBy` is caller-supplied and ignored). The run receives `access.unverified` (default `[]`). `access.unverified` may only reference `none` or `static` upstreams; naming a `token-exchange` upstream there fails startup.
    - If `access` is omitted entirely, verified runs receive `"all"` and unverified runs receive `[]`. Referencing an unknown upstream name fails startup.
 2. **Run trigger (`user`, `model`, or `automatic`)**:
@@ -223,3 +225,16 @@ In all cases, a tool must still appear in `tools` or `writeTools` to be listed o
    - **Reject via `humanAnswer` (run continues)**: send `humanAnswer` with any other non-empty text (for example `no` or `reject: target staging instead`). Every pending request captured for that wait moves to `rejected` with the trimmed reply as `reason` (along with optional self-reported `answeredBy`), a new run key is issued, and the agent runs another round informed that the calls were rejected and why. Waiting past `humanAnswerTimeoutHours` (default 12 hours) similarly rejects the pending requests with `timed out waiting for approval` and continues the run.
    - **Stop via `stopRun` (run ends)**: sending `stopRun`—including clicking the **Stop** button (the reject action in [`examples/backstage/entities.yaml`](../examples/backstage/entities.yaml)) in the Backstage Temporal Approval Drawer—ends the workflow run immediately without pushing and **does not** mark pending write-approval rows approved or rejected. To reject a write call from the Approval Drawer while keeping the run alive, enter a non-approval reply in the drawer and click **Send reply** (`humanAnswer`).
 4. **Executing the approved call**: on the next round (using the same sandbox), the prompt names the approved calls and instructs the agent to invoke them again with the exact same arguments. The gateway reserves the call quota first, consumes the single `approved` entry (`status: "used"`), and forwards the call once (still wrapping the response as untrusted content). If a call is rejected by `maxCallsPerRun` or `maxRunBytes`, its approval remains unused. Calling the same tool again later—even with identical arguments—requires a new approval. `extra.writeApprovals` retains all `pending` and `approved` entries plus the most recent `20` settled (`used` or `rejected`) entries.
+
+## Settings
+
+| Setting | Default | Reference |
+|---|---|---|
+| `MCP_UPSTREAMS_FILE` | Unset | [Configuration reference](./configuration.md#environment-variables) |
+| `MCP_UPSTREAMS` | Unset | [Configuration reference](./configuration.md#environment-variables) |
+| `MCP_PUBLIC_URL` | `LLM_PUBLIC_URL` with a trailing `/v1` replaced by `/mcp` | [Configuration reference](./configuration.md#environment-variables) |
+| `<MCP_STATIC_TOKEN_ENV>` | Required for each `static` upstream | [Configuration reference](./configuration.md#environment-variables) |
+
+`mcp.enabled` defaults to `false`. A static upstream names its own bearer variable (`auth.tokenEnv`). The configuration reference shows that pattern as `<MCP_STATIC_TOKEN_ENV>`.
+
+Back to the [documentation index](./README.md).

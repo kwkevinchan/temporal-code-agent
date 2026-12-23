@@ -63,3 +63,36 @@ At chain end (inside `CancellationScope.nonCancellable`), `delegationWorkflow` f
 3. Call `deliverDelegationResult`, which exchanges a fresh Backstage user token for `owner`, verifies both the run's verified `initiator` and the token's `sub` claim match `owner`, and invokes `POST <DELEGATION_BACKSTAGE_BASE_URL>/api/<pluginId>/.backstage/actions/v1/actions/<actionId>/invoke` (defaults: `ai-chat` / `deliver-delegation-result`). Target Backstage URLs come strictly from orchestrator configuration (`DELEGATION_BACKSTAGE_BASE_URL`, `DELEGATION_BACKSTAGE_AUTH_URL`) and cannot be overridden by workflow input. That action is a non-destructive write (`destructive: false`) and requires write scope in the Backstage action scope gateway.
 4. Call `revokeDelegationAuth` **after** delivery completes (or fails), so fallback queries remain possible while the offline token is promptly revoked.
 5. Release or cancel the user's quota slot on `userQuotaWorkflow`.
+
+## Chart values
+
+The chart has no values for `DELEGATION_BACKSTAGE_BASE_URL`, `DELEGATION_BACKSTAGE_AUTH_URL`, `DELEGATION_RESULT_PLUGIN_ID`, `DELEGATION_RESULT_ACTION_ID`, or `DELEGATION_MAX_CONCURRENT_PER_USER`. Set them with `orchestrator.extraEnv`. Do not add keys that are absent from [`values.yaml`](../charts/temporal-code-agent/values.yaml).
+
+```yaml
+orchestrator:
+  extraEnv:
+    - name: DELEGATION_BACKSTAGE_BASE_URL
+      value: http://backstage.backstage.svc:7007
+    - name: DELEGATION_BACKSTAGE_AUTH_URL
+      value: http://backstage.backstage.svc:7007/api/auth/keycloak-bearer/refresh
+    - name: DELEGATION_RESULT_PLUGIN_ID
+      value: ai-chat
+    - name: DELEGATION_RESULT_ACTION_ID
+      value: deliver-delegation-result
+    - name: DELEGATION_MAX_CONCURRENT_PER_USER
+      value: "2"
+```
+
+`DELEGATION_BACKSTAGE_AUTH_URL` defaults to `<DELEGATION_BACKSTAGE_BASE_URL>/api/auth/keycloak-bearer/refresh` when the base URL is set and the auth URL is omitted. Omit the auth URL entry unless you need a different address.
+
+## Settings
+
+| Setting | Default | Reference |
+|---|---|---|
+| `DELEGATION_BACKSTAGE_BASE_URL` | Unset | [Configuration reference](./configuration.md#environment-variables) |
+| `DELEGATION_BACKSTAGE_AUTH_URL` | `<DELEGATION_BACKSTAGE_BASE_URL>/api/auth/keycloak-bearer/refresh` | [Configuration reference](./configuration.md#environment-variables) |
+| `DELEGATION_RESULT_PLUGIN_ID` | `ai-chat` | [Configuration reference](./configuration.md#environment-variables) |
+| `DELEGATION_RESULT_ACTION_ID` | `deliver-delegation-result` | [Configuration reference](./configuration.md#environment-variables) |
+| `DELEGATION_MAX_CONCURRENT_PER_USER` | `2` | [Configuration reference](./configuration.md#environment-variables) |
+
+Back to the [documentation index](./README.md).

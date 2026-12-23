@@ -7,6 +7,7 @@
 1. **Update workflow callers (`role` and `delegation`)**:
    - Rename `subagentType` to `role` (`"researcher"` or `"coder"`), including in GitHub Actions / GitLab CI revise triggers and custom dispatchers.
    - Pass a single JSON object input (stringified JSON arguments are no longer accepted) and replace `aiChat` / `aiChatGrant` / `aiChatTicket` with `delegation: { requestedBy?, approvedBy?, grant?, ticket? }`.
+   - AI Chat no longer starts this agent directly. After the upgrade, AI Chat uses delegation: it starts `delegationWorkflow`, and a `kind: workflow` step calls `codeAgentWorkflow`. Replacing `aiChat*` with `delegation` on a direct `codeAgentWorkflow` start is the input shape for callers that still start that workflow themselves.
 2. **Switch Backstage controls from signals to Updates**:
    - In Backstage `app-config.yaml`, move `humanAnswer`, `stopRun`, and (if token exchange is enabled) `reauth` from `temporal.control.allowedSignals` to `temporal.control.allowedUpdates`.
    - Update your `TemporalWorkflow` catalog entity to match [`examples/backstage/entities.yaml`](../examples/backstage/entities.yaml) (`spec.messages.updates`, `spec.approval.*.kind: update`, and optional `spec.contract`).
@@ -110,3 +111,5 @@ helm upgrade code-agent oci://ghcr.io/kwkevinchan/temporal-code-agent/charts/tem
 
 - If `image.orchestrator.tag` and `image.sandbox.tag` are left empty (`""`, the default in `values.yaml`), upgrading the chart to `0.1.0` automatically updates both containers to `:0.1.0` (`appVersion`).
 - If you pinned `image.orchestrator.tag: "0.0.1"` or `image.sandbox.tag: "0.0.1"` in `values.yaml` (or deploy with custom Kubernetes manifests), update **both** `orchestrator` and `sandbox` image tags to `0.1.0` together so activity contracts match.
+
+Back to the [documentation index](./README.md).

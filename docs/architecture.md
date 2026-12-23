@@ -187,3 +187,5 @@ To keep the codebase small, readable, and easy to navigate, avoid introducing:
 - Generic command/event buses or mediator layers.
 - Redundant DTO mapper layers when existing domain types already match the wire shape.
 - Speculative interfaces with only a single hypothetical future caller.
+
+Back to the [documentation index](./README.md).

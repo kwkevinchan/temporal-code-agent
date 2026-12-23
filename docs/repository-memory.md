@@ -80,3 +80,13 @@ Once merged into the default branch, `.ai-chat/memory/*.md` files are consumed b
 
 1. **Subsequent `temporal-code-agent` `coder` runs** on that repository (when `REPO_MEMORY_ENABLED=true`): new worktrees branched from the default branch contain the merged `.ai-chat/memory/*.md` files, which the coder reads for matching `paths` globs and `proposeRepoMemory` reads before proposing future updates.
 2. **Backstage AI Chat (`@kwkevinchan/backstage-plugin-ai-chat-backend-module-memory`)**: when a chat session or page is bound to a Backstage Catalog entity that the calling user has permission to read, its `repo-memory` `ContextProvider` reads `.ai-chat/memory/*.md` from the repository root of the entity's `backstage.io/source-location`, matches `paths` globs against file paths mentioned in the user's message (falling back to all valid memory files when no path is mentioned), and marks entries older than 180 days as stale.
+
+## Settings
+
+| Setting | Default | Reference |
+|---|---|---|
+| `REPO_MEMORY_ENABLED` | `false` | [Configuration reference](./configuration.md#environment-variables) |
+| `REPO_MEMORY_MODEL` | Value of `LLM_MODEL` | [Configuration reference](./configuration.md#environment-variables) |
+| `REPO_MEMORY_INSTRUCTIONS` | Unset | [Configuration reference](./configuration.md#environment-variables) |
+
+Back to the [documentation index](./README.md).

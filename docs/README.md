@@ -22,6 +22,9 @@ Documentation on `main` describes unreleased **v0.2.0** behavior (`role` on work
 
 - [Install on Kubernetes](./install-kubernetes.md)
 - [Configuration reference](./configuration.md)
+- [Connect a model](./connect-a-model.md)
+- [Connect a Git host](./connect-a-git-host.md)
+- [Storage and scaling](./storage-and-scaling.md)
 - [Upgrading](./upgrading.md)
 - [Troubleshooting](./troubleshooting.md)
 - [MCP gateway](./mcp-gateway.md)
@@ -32,6 +35,8 @@ Documentation on `main` describes unreleased **v0.2.0** behavior (`role` on work
 ## Integrators
 
 - [Delegation and quota workflows](./delegation.md) — AI Chat starts `delegationWorkflow`; a `kind: workflow` step then calls `codeAgentWorkflow`
+- [Start runs](./start-runs.md)
+- [Verify changes](./verify-changes.md)
 - [Revise mode and human wait](./revise-and-human-wait.md)
 - [Workspaces and snapshots](./workspaces.md)
 - Trigger examples: [GitHub Actions](../examples/github-action/README.md), [GitLab CI](../.gitlab/code-agent/README.md), [Backstage entities](../examples/backstage/entities.yaml), [Backstage MCP gateway sample](../examples/backstage/mcp-gateway.md)
@@ -54,6 +59,11 @@ Every Markdown page in `docs/` is listed here:
 | [Install on Kubernetes](./install-kubernetes.md) | Operators |
 | [Troubleshooting](./troubleshooting.md) | Operators |
 | [Configuration reference](./configuration.md) | Operators |
+| [Connect a model](./connect-a-model.md) | Operators |
+| [Connect a Git host](./connect-a-git-host.md) | Operators |
+| [Storage and scaling](./storage-and-scaling.md) | Operators |
+| [Start runs](./start-runs.md) | Integrators |
+| [Verify changes](./verify-changes.md) | Integrators |
 | [Revise mode and human wait](./revise-and-human-wait.md) | Integrators |
 | [Read-only repository access](./repository-access.md) | Operators |
 | [Repository memory](./repository-memory.md) | Operators |
