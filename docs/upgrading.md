@@ -1,6 +1,6 @@
 # Upgrading
 
-## v0.1.x → Unreleased (Breaking Changes)
+## v0.1.x → v0.2.0 (Breaking Changes)
 
 > **Drain in-flight workflows before upgrading.** This release changes the `codeAgentWorkflow` input contract and replaces human-wait signals with validated Temporal Updates without backward replay patches. Existing `v0.1.x` runs cannot replay on the new worker code and must finish before deploying.
 

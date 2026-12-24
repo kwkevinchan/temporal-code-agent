@@ -2,7 +2,7 @@
 
 Run `temporal-code-agent` on your machine with `deploy/docker-compose.yaml`, start a `researcher` task, and read the answer.
 
-Documentation on `main` describes unreleased **v0.2.0** (`role` on workflow input). The latest released tag is [`v0.1.1`](https://github.com/kwkevinchan/temporal-code-agent/tree/v0.1.1/docs), which uses `subagentType`. If you run `v0.1.x`, follow that tag. Back to the [documentation index](./README.md).
+Documentation on `main` covers **v0.2.0+** (`role` on workflow input). If you run `v0.1.x` (which uses `subagentType`), follow the documentation at the [`v0.1.1`](https://github.com/kwkevinchan/temporal-code-agent/tree/v0.1.1/docs) tag. Back to the [documentation index](./README.md).
 
 ## Prerequisites
 

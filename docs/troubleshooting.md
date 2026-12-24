@@ -2,7 +2,7 @@
 
 Symptom, cause, and fix for the failures people hit first. Back to the [documentation index](./README.md).
 
-Documentation on `main` describes unreleased **v0.2.0**. The latest released tag is [`v0.1.1`](https://github.com/kwkevinchan/temporal-code-agent/tree/v0.1.1/docs).
+Documentation on `main` covers **v0.2.0+**. If you run `v0.1.x`, read the documentation at the [`v0.1.1`](https://github.com/kwkevinchan/temporal-code-agent/tree/v0.1.1/docs) tag.
 
 ## Every run is rejected after `docker compose up`
 
@@ -58,9 +58,9 @@ Or set `upsertSearchAttributes: false` in Helm values (renders `UPSERT_SEARCH_AT
 
 **Symptom.** A workflow started from this branch's examples fails input validation on a `v0.1.1` worker: missing `subagentType`, unknown field `role`, or a stringified / `aiChat*` envelope the new parser does not accept.
 
-**Cause.** `main` is unreleased **v0.2.0**. It renamed `subagentType` to `role` (`researcher` or `coder`) and replaced `aiChat` / `aiChatGrant` / `aiChatTicket` with `delegation: { requestedBy?, approvedBy?, grant?, ticket? }`. `v0.1.1` still expects `subagentType`.
+**Cause.** **v0.2.0+** renamed `subagentType` to `role` (`researcher` or `coder`) and replaced `aiChat` / `aiChatGrant` / `aiChatTicket` with `delegation: { requestedBy?, approvedBy?, grant?, ticket? }`. `v0.1.1` still expects `subagentType`.
 
-**Fix.** Use `role` only with `v0.2.0` / `main` workers. On `v0.1.1`, pass `subagentType` and follow the docs at [`v0.1.1`](https://github.com/kwkevinchan/temporal-code-agent/tree/v0.1.1/docs). Drain in-flight `v0.1.x` runs before you roll out `v0.2.0` workers; those histories cannot replay. See [Upgrading](./upgrading.md#v01x-unreleased-breaking-changes).
+**Fix.** Use `role` only with `v0.2.0+` workers. On `v0.1.1`, pass `subagentType` and follow the docs at [`v0.1.1`](https://github.com/kwkevinchan/temporal-code-agent/tree/v0.1.1/docs). Drain in-flight `v0.1.x` runs before you roll out `v0.2.0` workers; those histories cannot replay. See [Upgrading](./upgrading.md#v01x-v020-breaking-changes).
 
 ## Orchestrator exits with missing LLM settings
 

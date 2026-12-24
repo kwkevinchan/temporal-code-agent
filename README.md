@@ -2,7 +2,7 @@
 
 Temporal-based coding agent worker split into an orchestrator (holds LLM credentials, git credentials, and grant verification) and isolated sandbox workers (no secrets, network-restricted, short-lived per-run proxy keys).
 
-Documentation on `main` describes unreleased **v0.2.0** behavior. The latest released tag is [`v0.1.1`](https://github.com/kwkevinchan/temporal-code-agent/tree/v0.1.1), which uses `subagentType` instead of `role`. If you run `v0.1.x`, read the documentation at that tag.
+Documentation on `main` covers **v0.2.0+**. If you run `v0.1.x` (which uses `subagentType` instead of `role`), read the documentation at the [`v0.1.1`](https://github.com/kwkevinchan/temporal-code-agent/tree/v0.1.1) tag.
 
 ## Try it
 
