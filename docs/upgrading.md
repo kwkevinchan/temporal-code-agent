@@ -1,20 +1,28 @@
 # Upgrading
 
-## v0.1.x → v0.2.0 (Breaking Changes)
+## v0.1.x to v0.2.0 (Breaking Changes)
 
 > **Drain in-flight workflows before upgrading.** This release changes the `codeAgentWorkflow` input contract and replaces human-wait signals with validated Temporal Updates without backward replay patches. Existing `v0.1.x` runs cannot replay on the new worker code and must finish before deploying.
 
 1. **Update workflow callers (`role` and `delegation`)**:
    - Rename `subagentType` to `role` (`"researcher"` or `"coder"`), including in GitHub Actions / GitLab CI revise triggers and custom dispatchers.
    - Pass a single JSON object input (stringified JSON arguments are no longer accepted) and replace `aiChat` / `aiChatGrant` / `aiChatTicket` with `delegation: { requestedBy?, approvedBy?, grant?, ticket? }`.
-   - AI Chat no longer starts this agent directly. After the upgrade, AI Chat uses delegation: it starts `delegationWorkflow`, and a `kind: workflow` step calls `codeAgentWorkflow`. Replacing `aiChat*` with `delegation` on a direct `codeAgentWorkflow` start is the input shape for callers that still start that workflow themselves.
+   - AI Chat no longer starts this agent directly. Upgrade `@kwkevinchan/backstage-plugin-ai-chat-backend` to `0.5.0` or later together with this release. AI Chat then uses delegation: it starts `delegationWorkflow`, and a `kind: workflow` step calls `codeAgentWorkflow`. Replacing `aiChat*` with `delegation` on a direct `codeAgentWorkflow` start is the input shape for callers that still start that workflow themselves.
 2. **Switch Backstage controls from signals to Updates**:
    - In Backstage `app-config.yaml`, move `humanAnswer`, `stopRun`, and (if token exchange is enabled) `reauth` from `temporal.control.allowedSignals` to `temporal.control.allowedUpdates`.
    - Update your `TemporalWorkflow` catalog entity to match [`examples/backstage/entities.yaml`](../examples/backstage/entities.yaml) (`spec.messages.updates`, `spec.approval.*.kind: update`, and optional `spec.contract`).
+   - `spec.contract` needs `@kwkevinchan/backstage-plugin-temporal-backend` `0.5.0` or later. Version `0.4.0` rejects an entity that has this field. Upgrade the plugin first, or remove `spec.contract` from the entity.
 3. **Install `@temporal-code-agent/auth-keycloak` when `TOKEN_EXCHANGE_ENABLED=true`**:
    - Keycloak OAuth2 and Backstage `keycloak-bearer` exchange moved out of `@temporal-code-agent/core` into `@temporal-code-agent/auth-keycloak` (loaded automatically by `entrypoint.mjs` and included in the container image).
 4. **PostgreSQL schema (`ORCHESTRATOR_STORE=postgres`)**:
    - On orchestrator startup, PostgreSQL automatically creates the 9th table `orchestrator_workspaces` (idempotently via `CREATE TABLE IF NOT EXISTS`) to store first-class workspace records, leases, and snapshot metadata.
+5. **Check the shell commands of `coder` runs**:
+   - In `v0.1.x`, a `coder` run could use every `bash` command. Now `bash` is denied by default, and only an allowlist of common development commands runs: local `git` commands (not `commit` or `push`), `npm`, `yarn`, `pnpm`, `node`, `go`, `cargo`, `python`, `pytest`, `make`, and common file tools.
+   - To allow other commands, set `SANDBOX_BASH_EXTRA_ALLOW` on the sandbox to a comma-separated list of patterns, for example `mvn *,./gradlew *`. In the Helm chart, use `sandbox.extraEnv`. The deny rules still win, for example for `curl`, `ssh`, and paths that contain `../`. See [Workspaces](./workspaces.md#sts-soft-guard-not-hard-isolation).
+   - Verify commands do not use this allowlist.
+6. **Check custom sandbox images and verify commands**:
+   - Verify commands now run with `sh -c`, not `sh -lc`, so they do not read `/etc/profile` or `~/.profile`. If your image sets `PATH` in one of these files, set it with `ENV PATH=...` in the Dockerfile.
+   - Other variables, for example `JAVA_HOME`, do not reach the commands, even when the image sets them with `ENV`. Set them in the verify command. See [Verify changes](./verify-changes.md).
 
 ## v0.0.1 → v0.1.0
 

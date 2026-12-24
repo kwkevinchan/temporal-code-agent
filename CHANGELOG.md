@@ -6,20 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [0.2.0] - 2026-12-24
 
+See [Upgrading from v0.1.x to v0.2.0](./docs/upgrading.md#v01x-to-v020-breaking-changes) before deploying.
+
 ### Breaking Changes
 
 - **Drain in-flight workflows before upgrading**: histories started on `v0.1.x` with `subagentType`, `aiChat*`, or `humanAnswer` / `stopRun` / `reauth` signals cannot replay on this version. Let existing runs finish before rolling out new workers.
 - Rename workflow input field `subagentType` to `role` (`"researcher"` or `"coder"`).
 - Replace `aiChat`, `aiChatGrant`, and `aiChatTicket` envelope fields (and the legacy JSON-string + appended-argument parser) with a single structured object input containing optional `delegation: { requestedBy?, approvedBy?, grant?, ticket? }`.
 - Convert `humanAnswer`, `stopRun`, and `reauth` from Temporal signals to validated Temporal Updates. Update Backstage `app-config.yaml` (`temporal.control.allowedUpdates` instead of `allowedSignals`) and `TemporalWorkflow` entity definitions (`spec.messages.updates` and `spec.approval.*.kind: update`).
+- Deny `bash` commands of `coder` runs by default. Only an allowlist of common development commands runs; add others with `SANDBOX_BASH_EXTRA_ALLOW`. Before, every command was allowed.
+- Run verify commands with `sh -c`, not `sh -lc`. An image that sets `PATH` or other variables in `/etc/profile.d` or `~/.profile` needs a change (see **Fixed**).
 
 ### Added
 
+- Add `delegationWorkflow`, which runs a confirmed plan of agent steps and child workflow steps in one shared workspace, with budgets, step approval, and delivery of the result to Backstage. `userQuotaWorkflow` limits the active delegations of each user (`DELEGATION_MAX_CONCURRENT_PER_USER`, default `2`) — [Delegation](./docs/delegation.md). AI Chat needs `@kwkevinchan/backstage-plugin-ai-chat-backend` `0.5.0` or later.
+- Support wildcards in `GIT_ALLOWED_REPOS`, `GIT_WRITABLE_REPOS`, and `GIT_READABLE_REPOS`: `owner/*` for one level, and `group/**` for a GitLab group and its subgroups.
+- Add `AGENT_PROMPT_RESEARCHER` and `AGENT_PROMPT_CODER` (Helm `sandbox.prompts.*`) to replace the built-in role prompts, and `REPO_MEMORY_INSTRUCTIONS` (Helm `repoMemory.instructions`) to add instructions to the repository memory prompt.
 - Add `@temporal-code-agent/auth-keycloak` adapter package for Keycloak OAuth2 token refresh/exchange/revocation and Backstage `keycloak-bearer` two-stage exchange, keeping `@temporal-code-agent/core` IdP-agnostic.
-- Publish versioned JSON Schema contract at `contracts/code-agent.contract.json` and embed the matching `spec.contract` block in `examples/backstage/entities.yaml`.
+- Publish versioned JSON Schema contract at `contracts/code-agent.contract.json` and embed the matching `spec.contract` block in `examples/backstage/entities.yaml`. The field needs `@kwkevinchan/backstage-plugin-temporal-backend` `0.5.0` or later.
 - Abort queued workspace `flock` waiters with retryable `SandboxShutdown` on cancellation and invoke `cleanupWorkspace` from `StatefulSetSandboxProvider.kill`.
 - Add first-class workspace resources (`orchestrator_workspaces` in Postgres + in-memory store) with opaque ids, owner isolation, atomic leases, HTTP lease heartbeats (`POST /workspaces/:id/heartbeat`), wait-duration lease extension, parent-to-child lease delegation (`verifyWorkspaceLease` with handle binding), sliding idle TTL / hard lifetime / tombstones, structured error codes (`workspace_not_found`, `workspace_busy`, `workspace_expired`, `workspace_destroyed`, `workspace_lease_lost`, `workspace_lost`, `workspace_base_commit_missing`, `snapshot_too_large`, `workspace_repo_denied`), scratch workspaces, and chain-end gzip snapshots (`POST /workspaces/:id/snapshots`, `GET /workspaces/:id/snapshots/latest`) with `baseCommit` checkout, `--3way` push apply, and OpenCode `session export`/`import` (`-s <sessionId>`).
-
 - Add `AGENT_REASONING_EFFORT` on `sandbox` to send `reasoning_effort` with every OpenCode model request. When it is not set, nothing is sent.
 - Add `DELEGATION_MAX_STEPS`, `DELEGATION_MAX_TOOL_CALLS`, `DELEGATION_MAX_TOKENS`, and `DELEGATION_MAX_EXECUTION_SECONDS` on `orchestrator` (Helm `delegation.*`) to set the ceilings of the delegation budgets. Each one is a positive integer or `unlimited`. `limits` in the workflow input, and `maxCallsPerRun` and `maxRunBytes` of the MCP gateway, accept `unlimited` too. The defaults do not change.
 

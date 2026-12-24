@@ -60,7 +60,7 @@ Or set `upsertSearchAttributes: false` in Helm values (renders `UPSERT_SEARCH_AT
 
 **Cause.** **v0.2.0+** renamed `subagentType` to `role` (`researcher` or `coder`) and replaced `aiChat` / `aiChatGrant` / `aiChatTicket` with `delegation: { requestedBy?, approvedBy?, grant?, ticket? }`. `v0.1.1` still expects `subagentType`.
 
-**Fix.** Use `role` only with `v0.2.0+` workers. On `v0.1.1`, pass `subagentType` and follow the docs at [`v0.1.1`](https://github.com/kwkevinchan/temporal-code-agent/tree/v0.1.1/docs). Drain in-flight `v0.1.x` runs before you roll out `v0.2.0` workers; those histories cannot replay. See [Upgrading](./upgrading.md#v01x-v020-breaking-changes).
+**Fix.** Use `role` only with `v0.2.0+` workers. On `v0.1.1`, pass `subagentType` and follow the docs at [`v0.1.1`](https://github.com/kwkevinchan/temporal-code-agent/tree/v0.1.1/docs). Drain in-flight `v0.1.x` runs before you roll out `v0.2.0` workers; those histories cannot replay. See [Upgrading](./upgrading.md#v01x-to-v020-breaking-changes).
 
 ## Orchestrator exits with missing LLM settings
 
