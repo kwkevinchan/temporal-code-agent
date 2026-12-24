@@ -1,7 +1,11 @@
 import { strict as assert } from 'node:assert';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { ApplicationFailure } from '@temporalio/activity';
 import { buildOpenCodeConfig, OpenCodeRunner, PROMPTS, promptFor } from './openCodeRunner';
+import { ensureOpenCodeDbInitialized } from './opencodeSession';
 
 const runKey = 'rk-test-key-value';
 const base = { llmBaseUrl: 'http://orchestrator:8080/v1', runKey };
@@ -328,4 +332,77 @@ test('OpenCodeRunner redacts runKey before truncating when it straddles the 500-
       return true;
     },
   );
+});
+
+test('ensureOpenCodeDbInitialized runs once across concurrent callers and retries after failure', async () => {
+  const dataHome = await mkdtemp(join(tmpdir(), 'opencode-db-init-'));
+  try {
+    let calls = 0;
+    const execProc = async (opts: { command: string; args: string[] }) => {
+      calls += 1;
+      assert.equal(opts.command, 'opencode');
+      assert.deepEqual(opts.args, ['session', 'list']);
+      await new Promise(resolve => setTimeout(resolve, 25));
+      return { code: 0, signal: null, stdout: '', stderr: '', timedOut: false, aborted: false };
+    };
+    const env = { HOME: dataHome, XDG_DATA_HOME: dataHome };
+    await Promise.all(
+      Array.from({ length: 5 }, () => ensureOpenCodeDbInitialized({ env, execProc })),
+    );
+    assert.equal(calls, 1);
+
+    // Subsequent call after completion reuses cached initialization without spawning again.
+    await ensureOpenCodeDbInitialized({ env, execProc });
+    assert.equal(calls, 1);
+  } finally {
+    await rm(dataHome, { recursive: true, force: true });
+  }
+
+  // Failed initialization clears cache so the next attempt can succeed.
+  const retryHome = await mkdtemp(join(tmpdir(), 'opencode-db-retry-'));
+  try {
+    let attempts = 0;
+    const env = { HOME: retryHome, XDG_DATA_HOME: retryHome };
+    const execProc = async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        return { code: 1, signal: null, stdout: '', stderr: 'temporary failure', timedOut: false, aborted: false };
+      }
+      return { code: 0, signal: null, stdout: '', stderr: '', timedOut: false, aborted: false };
+    };
+    await assert.rejects(() => ensureOpenCodeDbInitialized({ env, execProc }), /opencode db init failed \(1\)/);
+    await ensureOpenCodeDbInitialized({ env, execProc });
+    assert.equal(attempts, 2);
+  } finally {
+    await rm(retryHome, { recursive: true, force: true });
+  }
+});
+
+test('OpenCodeRunner awaits ensureDbReady before spawning opencode run', async () => {
+  const events: string[] = [];
+  const runner = new OpenCodeRunner(
+    async () => {
+      events.push('exec');
+      return {
+        code: 0,
+        signal: null,
+        stdout: `${JSON.stringify({ type: 'text', sessionID: 'ses_1', part: { text: 'ok' } })}\n`,
+        stderr: '',
+        timedOut: false,
+        aborted: false,
+      };
+    },
+    async () => {
+      events.push('init');
+    },
+  );
+  await runner.run({
+    workdir: '/tmp',
+    role: 'researcher',
+    spec: 'check',
+    llmBaseUrl: 'http://orchestrator:8080/v1',
+    runKey: 'rk-init-order',
+    maxSeconds: 30,
+  });
+  assert.deepEqual(events, ['init', 'exec']);
 });
