@@ -2,6 +2,7 @@ import { NativeConnection, Worker } from '@temporalio/worker';
 import { parseSandboxShard, SANDBOX_QUEUE_PREFIX } from '@temporal-code-agent/core/config';
 import * as sandboxActivities from './activities';
 import { collectGarbage } from './gc';
+import { ensureOpenCodeDbInitialized, openCodeEnv } from './opencodeSession';
 
 export type StartSandboxWorkerOptions = {
   env?: NodeJS.ProcessEnv;
@@ -14,6 +15,10 @@ export async function startSandboxWorker(options: StartSandboxWorkerOptions = {}
   });
   const namespace = env.TEMPORAL_NAMESPACE ?? 'default';
   const shard = parseSandboxShard(env.SANDBOX_SHARD);
+
+  if ((env.AGENT_RUNNER ?? 'opencode') === 'opencode') {
+    await ensureOpenCodeDbInitialized({ env: { ...openCodeEnv(), ...env } });
+  }
 
   await collectGarbage().then(removed => removed.length && console.log('removed idle workspaces', removed));
   const gcTimer = setInterval(() => collectGarbage().catch(console.error), 3600_000);
