@@ -1,12 +1,16 @@
 import { randomBytes } from 'node:crypto';
-import { rm, writeFile } from 'node:fs/promises';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { withLock } from './fileLock';
 import { runProc, type ProcOptions, type ProcResult } from './proc';
 
 const SESSION_EXPORT_TIMEOUT_MS = 60_000;
 const SESSION_IMPORT_TIMEOUT_MS = 60_000;
+const DB_INIT_TIMEOUT_MS = 30_000;
 const MAX_STDERR_CHARS = 8_000;
+
+const initializedByDataHome = new Map<string, Promise<void>>();
 
 export type OpenCodeSessionOptions = {
   /** Working directory for invoking `opencode` (optional; session DB lives under XDG_DATA_HOME). */
@@ -32,6 +36,49 @@ export function openCodeEnv(): NodeJS.ProcessEnv {
     XDG_CACHE_HOME: process.env.XDG_CACHE_HOME ?? `${home}/.cache`,
     OPENCODE_DISABLE_AUTOUPDATE: '1',
   };
+}
+
+/**
+ * Ensures the OpenCode SQLite database under `XDG_DATA_HOME` has completed its
+ * initial schema migration once before concurrent `opencode` processes start.
+ * Deduplicates concurrent callers in-process and serializes across processes
+ * with an flock so multiple tasks on a fresh sandbox pod do not race on
+ * `CREATE TABLE`.
+ */
+export function ensureOpenCodeDbInitialized(options: OpenCodeSessionOptions = {}): Promise<void> {
+  const env = options.env ?? openCodeEnv();
+  const dataHome = env.XDG_DATA_HOME ?? `${env.HOME ?? '/tmp'}/.local/share`;
+  const existing = initializedByDataHome.get(dataHome);
+  if (existing) return existing;
+
+  const execProc = options.execProc ?? runProc;
+  const runInit = (async () => {
+    await mkdir(dataHome, { recursive: true });
+    await withLock(
+      join(dataHome, '.opencode-db-init.lock'),
+      async () => {
+        const proc = await execProc({
+          command: 'opencode',
+          args: ['session', 'list'],
+          cwd: options.cwd,
+          env,
+          timeoutMs: options.timeoutMs ?? DB_INIT_TIMEOUT_MS,
+          signal: options.signal,
+          maxStderr: MAX_STDERR_CHARS,
+        });
+        if (proc.code !== 0) {
+          throw new Error(`opencode db init failed (${proc.code}): ${proc.stderr.trim().slice(-500)}`);
+        }
+      },
+      options.signal,
+    );
+  })().catch(error => {
+    initializedByDataHome.delete(dataHome);
+    throw error;
+  });
+
+  initializedByDataHome.set(dataHome, runInit);
+  return runInit;
 }
 
 /**
