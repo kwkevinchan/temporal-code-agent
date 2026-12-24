@@ -281,7 +281,8 @@ export async function listGrantedBundleRepos(
 }
 
 function bundleBaseCommitKey(repo: string, branch: string): string {
-  return `${repo}\0${branch}`;
+  // PostgreSQL jsonb rejects NUL (\u0000) in any string; newline cannot appear in repo or branch names.
+  return `${repo}\n${branch}`;
 }
 
 function readBundleBaseCommits(extra: Record<string, unknown> | undefined): Record<string, string> {

@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import { Pool } from 'pg';
 import { LlmProxy } from '../http/orchestratorHttpServer';
 import { runContextFromStore } from '../mcp/runContext';
+import { authorizeBundleBaseCommit, recordAllowedBundleBaseCommit } from '../repo-access/repoAccess';
 import { orchestratorActivities } from '../temporal-activities';
 import { isWorkspaceError } from '../../domain/workspace/types';
 import type { McpCallLogStore, OrchestratorStores, RunStore, WorkspaceStore } from '../../domain/ledger/ports';
@@ -1088,6 +1089,30 @@ test(
       assert.deepEqual(listed.map(grant => grant.decision), ['granted', 'rejected', 'rejected']);
     } finally {
       await pool.query('DELETE FROM orchestrator_repo_grants WHERE run_id = $1', [runId]);
+      await pool.end();
+      await stores.close();
+    }
+  },
+);
+
+test(
+  'Postgres run store persists recordAllowedBundleBaseCommit in jsonb without 22P05 error',
+  { skip: !DATABASE_URL && !REQUIRE_PG },
+  async () => {
+    assert.ok(DATABASE_URL, 'DATABASE_URL must be set when REQUIRE_POSTGRES_TESTS=true');
+    const stores = await createPostgresOrchestratorStores({ databaseUrl: DATABASE_URL, sweepIntervalMs: 0 });
+    const pool = new Pool({ connectionString: DATABASE_URL });
+    const runId = `run-bundle-base-${randomUUID()}`;
+    const sha = '0123456789abcdef0123456789abcdef01234567';
+    try {
+      await recordAllowedBundleBaseCommit(stores.runs, runId, 'owner/novel-app', 'playground/base', sha);
+      assert.equal(await authorizeBundleBaseCommit(stores.runs, runId, 'owner/novel-app', 'playground/base', sha), undefined);
+      assert.ok(
+        await authorizeBundleBaseCommit(stores.runs, runId, 'owner/novel-app', 'playground/base', 'f'.repeat(40)),
+        'mismatched base commit must be denied',
+      );
+    } finally {
+      await pool.query('DELETE FROM orchestrator_runs WHERE run_id = $1', [runId]);
       await pool.end();
       await stores.close();
     }
