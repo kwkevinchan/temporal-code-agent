@@ -300,18 +300,25 @@ test('step.error preserves the underlying cause message of a wrapped ActivityFai
 });
 
 test('formatStepError uses shared redactors without mangling normal text and keeps trailing verify errors', () => {
-  assert.equal(
-    formatStepError(new Error('Property token: string is missing')),
+  for (const normal of [
     'Property token: string is missing',
-  );
+    "Unknown compiler option 'skipLibChek'",
+    "Property 'skipValidation' does not exist",
+    'src/skills/index.ts(12,3)',
+  ]) {
+    assert.equal(formatStepError(new Error(normal)), normal);
+  }
 
   const withSecrets = Object.assign(new Error('Activity task failed'), {
     cause: new Error(
-      'clone https://alice:topsecretpass@git.example.com/repo.git failed with Bearer supersecrettoken12345 sk-1234567890abcdef ghp_1234567890abcdef',
+      'clone https://alice:topsecretpass@git.example.com/repo.git failed with Bearer supersecrettoken12345 sk-1234567890abcdef sk_live_1234567890ab rk-1234567890abcdef ghp_1234567890abcdef github_pat_1234567890ab xoxb-1234567890abcdef',
     ),
   });
   const sanitized = formatStepError(withSecrets);
-  assert.doesNotMatch(sanitized, /topsecretpass|supersecrettoken12345|sk-1234567890abcdef|ghp_1234567890abcdef/);
+  assert.doesNotMatch(
+    sanitized,
+    /topsecretpass|supersecrettoken12345|sk-1234567890abcdef|sk_live_1234567890ab|rk-1234567890abcdef|ghp_1234567890abcdef|github_pat_1234567890ab|xoxb-1234567890abcdef/,
+  );
   assert.match(sanitized, /https:\/\/alice:\[REDACTED\]@git\.example\.com\/repo\.git/);
   assert.match(sanitized, /Bearer \[redacted\]/);
 
