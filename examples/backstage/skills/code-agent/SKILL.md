@@ -19,8 +19,11 @@ description: 把讀程式、寫程式的工作透過委派交給後台的程式 
    - **角色**（`researcher` 或 `coder`）與 **完整規格**（目標、驗收條件、不能動的範圍）。背景執行的 Agent 看不到原本的聊天紀錄，規格要寫到能獨立讀懂。
    - 若要在既有 PR 上繼續修，一併確認 PR 的目標分支（`baseBranch`）與要更新的 `code-agent/*` 分支（`targetBranch`），以及是否需要調整 `maxRevisions`（預設 3，上限 10）。
 2. 資訊談妥後，呼叫 `propose_delegation` 並設定 `includeConversation: true`，讓起草流程看得到剛才討論好的 repo、分支與規格。
-   - 若 `propose_delegation` 回報缺少欄位，向使用者補問清楚後，再帶 `includeConversation: true` 呼叫一次。
-3. 計畫草稿產生後，請使用者檢視確認卡（確認步驟以及 `repo`、`baseBranch`、`targetBranch`、`spec` 等輸入內容），由使用者決定是否授權啟動；不要假裝任務已經開始執行。
+3. 依 `propose_delegation` 的回傳結果決定下一步（不要假裝任務已經開始執行）：
+   - **`awaiting_confirm`**：才請使用者檢視確認卡（確認步驟以及 `repo`、`baseBranch`、`targetBranch`、`spec` 等輸入內容），由使用者決定是否授權啟動。
+   - **`auto_approved`**：請使用者點選畫面上的授權按鈕啟動。
+   - **`information_missing`**：向使用者補問缺少的資訊後，再帶 `includeConversation: true` 呼叫一次 `propose_delegation`。
+   - **失敗（工具回傳錯誤）**：直接告訴使用者沒有建立計畫以及失敗原因，**不要**說有確認卡；最多再試一次。
 
 ## 之後
 
