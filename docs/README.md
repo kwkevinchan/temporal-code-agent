@@ -2,7 +2,7 @@
 
 Guides for running and extending `temporal-code-agent`.
 
-Documentation on `main` describes unreleased **v0.2.0** behavior (`role` on workflow input, structured `delegation` envelope, Temporal Updates). The latest released tag is [`v0.1.1`](https://github.com/kwkevinchan/temporal-code-agent/tree/v0.1.1/docs), which uses `subagentType`. If you run `v0.1.x`, read the documentation at that tag.
+Documentation on `main` covers **v0.2.0+** (`role` on workflow input, structured `delegation` envelope, Temporal Updates). If you run `v0.1.x` (which uses `subagentType`), read the documentation at the [`v0.1.1`](https://github.com/kwkevinchan/temporal-code-agent/tree/v0.1.1/docs) tag.
 
 ## Recommended reading order
 

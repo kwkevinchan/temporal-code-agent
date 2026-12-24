@@ -1,6 +1,6 @@
 # Install on Kubernetes
 
-This guide covers **v0.2.0+** (unreleased on `main`). If you install **v0.1.x**, follow the documentation at that release tag ([`v0.1.1`](https://github.com/kwkevinchan/temporal-code-agent/tree/v0.1.1)). `v0.1.x` uses `subagentType` instead of `role`.
+This guide covers **v0.2.0+**. If you install **v0.1.x**, follow the documentation at that release tag ([`v0.1.1`](https://github.com/kwkevinchan/temporal-code-agent/tree/v0.1.1)). `v0.1.x` uses `subagentType` instead of `role`.
 
 Back to the [documentation index](./README.md).
 
@@ -14,7 +14,7 @@ The project ships as two container images and a Helm chart on GHCR. The artifact
 | Sandbox image | `ghcr.io/kwkevinchan/temporal-code-agent/sandbox:<version>` |
 | Helm chart | `oci://ghcr.io/kwkevinchan/temporal-code-agent/charts/temporal-code-agent` |
 
-Both images are built for `linux/amd64` and `linux/arm64` from a `v*` tag. An empty `image.*.tag` in values uses the chart `appVersion`. On `main` that `appVersion` is `0.0.0` until `v0.2.0` is tagged; set `image.orchestrator.tag` and `image.sandbox.tag` to an image you built, or install a published `0.2.x` chart.
+Both images are built for `linux/amd64` and `linux/arm64` from a `v*` tag. An empty `image.*.tag` in values uses the chart `appVersion`. A local checkout of `main` keeps `appVersion: 0.0.0` until packaged by a release tag; set `image.orchestrator.tag` and `image.sandbox.tag` when installing from source, or install a published `0.2.x` chart.
 
 ## Prerequisites
 
@@ -126,14 +126,14 @@ Further complete files live in [`charts/temporal-code-agent/ci/`](../charts/temp
 
 ## 4. Install the chart
 
-From this repository (`main`, unreleased v0.2.0):
+From a local checkout of this repository:
 
 ```sh
 helm install code-agent ./charts/temporal-code-agent \
   --namespace code-agent -f values.yaml
 ```
 
-From the public OCI chart after a `v0.2.x` tag exists:
+From the public OCI chart:
 
 ```sh
 helm install code-agent oci://ghcr.io/kwkevinchan/temporal-code-agent/charts/temporal-code-agent \

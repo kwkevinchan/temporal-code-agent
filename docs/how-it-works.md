@@ -2,7 +2,7 @@
 
 This page describes one run from start to an answer or a pull request. Read this before the [local quick start](./quick-start.md). Back to the [documentation index](./README.md).
 
-Documentation on `main` describes unreleased **v0.2.0** behavior. The latest released tag is [`v0.1.1`](https://github.com/kwkevinchan/temporal-code-agent/tree/v0.1.1/docs). That release uses `subagentType` instead of `role`.
+Documentation on `main` covers **v0.2.0+**. If you run `v0.1.x` (which uses `subagentType` instead of `role`), read the documentation at the [`v0.1.1`](https://github.com/kwkevinchan/temporal-code-agent/tree/v0.1.1/docs) tag.
 
 ![How a run works](./images/how-it-works.excalidraw.svg)
 
