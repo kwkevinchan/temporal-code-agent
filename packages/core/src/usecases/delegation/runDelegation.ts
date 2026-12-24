@@ -5,7 +5,7 @@ import {
   type DelegationStep,
   type DelegationWorkflowInput,
 } from '../../domain/delegation/types';
-import { messageOf } from '../../domain/shared/errorMessage';
+import { rootCauseMessageOf } from '../../domain/shared/errorMessage';
 import { isRecord } from '../../domain/shared/record';
 import { WorkflowFailure } from '../../domain/shared/workflowFailure';
 import { isWorkspaceLostError } from '../../domain/workspace/types';
@@ -53,7 +53,7 @@ export async function runDelegation(
     }
     // An invalid plan fails the workflow, like every other error in the plan: nothing started yet.
     if (failureTypeOf(error) === PLAN_TOO_LONG) throw error;
-    run.ending = { status: 'failed', reason: failureTypeOf(error) ?? messageOf(error) };
+    run.ending = { status: 'failed', reason: failureTypeOf(error) ?? rootCauseMessageOf(error) };
   }
   return finalizeDelegationChain(run);
 }
@@ -176,10 +176,10 @@ async function executeStep(run: DelegationRun, step: DelegationStep, index: numb
   if (runtime.isCancellation(error)) throw error;
   if (isWorkspaceLostError(error)) {
     run.lostWorktreeStepId = step.id;
-    recordFailure(`workspace_lost at step "${step.id}": ${messageOf(error)}`);
+    recordFailure(`workspace_lost at step "${step.id}": ${rootCauseMessageOf(error)}`);
     return { status: 'failed', reason: 'workspace_lost' };
   }
-  recordFailure(messageOf(error));
+  recordFailure(rootCauseMessageOf(error));
   run.consecutiveFailures += 1;
   if (run.consecutiveFailures < plan.limits.circuitBreakerThreshold) return undefined;
   run.circuitBreakerTrippedAt = runtime.now();

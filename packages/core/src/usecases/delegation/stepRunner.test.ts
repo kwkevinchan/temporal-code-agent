@@ -239,3 +239,62 @@ for (const { name, scenario, now, before, status, reason, steps } of cases) {
     });
   }
 }
+
+test('step.error preserves the underlying cause message of a wrapped ActivityFailure', async () => {
+  const lease = {
+    workspace: { id: 'ws-1' },
+    lease: { leaseId: 'lease-1' },
+    leaseHeartbeatMs: 30_000,
+    leaseTtlMs: 120_000,
+    maxSnapshotBytes: 1,
+  };
+  const wrapped = Object.assign(new Error('Activity task failed'), {
+    cause: new Error('No live sandbox workers found via Temporal DescribeTaskQueue or DNS "sandbox"'),
+  });
+  const deps = {
+    orchestrator: {
+      verifyGrant: async () => ({ verified: false }),
+      createWorkspace: async () => lease,
+      heartbeatWorkspaceLease: async () => ({}),
+      issueRunKey: async () => ({ key: 'key', baseUrl: 'http://orchestrator.test/v1' }),
+      revokeRunKey: async () => ({ usedTokens: 0 }),
+      runToolCallCount: async () => ({ calls: 0 }),
+      releaseWorkspaceLease: async () => {},
+    },
+    sandboxProvider: {
+      create: async () => {
+        throw wrapped;
+      },
+      exec: async () => assert.fail('should not reach exec'),
+      kill: async () => undefined,
+    },
+    invokeTarget: async () => assert.fail('no workflow step'),
+  } as unknown as DelegationDeps;
+  const runtime: DelegationRuntime = {
+    now: () => 0,
+    sleep: () => cancellable(new Promise(() => {})),
+    condition: async () => true,
+    createScope: () => new FakeScope(),
+    nonCancellable: fn => fn(),
+    isCancellation: error => error instanceof Cancelled,
+    patched: () => true,
+    setHandler: () => {},
+    log: { info: () => {}, warn: () => {} },
+  };
+  const result = await runDelegation(
+    {
+      owner: 'user:default/alice',
+      workspaceKey: 'ws-no-sandbox',
+      brief: { instructions: 'work' },
+      quota: { exempt: true },
+      steps: [{ id: 's1', title: 'Step 1', kind: 'agent', instructions: 'run' }],
+    },
+    deps,
+    runtime,
+    { workflowId: 'wf-no-sandbox', runId: 'run-no-sandbox', taskQueue: 'q' },
+  );
+  assert.equal(result.status, 'failed');
+  assert.equal(result.steps.length, 1);
+  assert.match(result.steps[0].error ?? '', /No live sandbox workers found/);
+  assert.doesNotMatch(result.steps[0].error ?? '', /^Activity task failed$/);
+});
