@@ -1412,25 +1412,25 @@ async function assertRedactedSpanNeedsOwnApproval(stores: OrchestratorStores, pr
   const runId = prefix + '-span';
   try {
     const key = (await issue(stack.acts, runId, true, 'alice')).key;
-    const skeleton = { entityRef: 'component:default/skeleton-service' };
-    const sky = { entityRef: 'component:default/sky-payments-prod' };
-    const first = await post(stack.port, key, rpc('tools/call', { name: 'docs__publish', arguments: skeleton }));
+    const firstArgs = { token: 'sk-first-secret-1111' };
+    const secondArgs = { token: 'sk-second-secret-2222' };
+    const first = await post(stack.port, key, rpc('tools/call', { name: 'docs__publish', arguments: firstArgs }));
     assert.equal(toolText(first), approvalRequestedMessage('docs__publish'));
     const stored = await approvalsOf(stores, runId);
     assert.equal(stored.length, 1);
-    assert.equal(stored[0].argsHash, argumentsHash(skeleton));
-    assert.notEqual(argumentsHash(skeleton), argumentsHash(sky));
-    assert.deepEqual(stored[0].arguments, { entityRef: 'component:default/[redacted]' });
+    assert.equal(stored[0].argsHash, argumentsHash(firstArgs));
+    assert.notEqual(argumentsHash(firstArgs), argumentsHash(secondArgs));
+    assert.deepEqual(stored[0].arguments, { token: '[redacted]' });
 
-    await approveMatching(stores, runId, item => item.argsHash === argumentsHash(skeleton));
-    const other = await post(stack.port, key, rpc('tools/call', { name: 'docs__publish', arguments: sky }));
+    await approveMatching(stores, runId, item => item.argsHash === argumentsHash(firstArgs));
+    const other = await post(stack.port, key, rpc('tools/call', { name: 'docs__publish', arguments: secondArgs }));
     assert.equal(toolText(other), approvalRequestedMessage('docs__publish'));
     assert.equal(callsOf(docs.hits, 'tools/call', 'publish').length, 0, 'a different redacted span needs its own approval');
     const after = await approvalsOf(stores, runId);
     assert.equal(after.filter(item => item.status === 'approved').length, 1);
-    assert.equal(after.some(item => item.status === 'pending' && item.argsHash === argumentsHash(sky)), true);
+    assert.equal(after.some(item => item.status === 'pending' && item.argsHash === argumentsHash(secondArgs)), true);
 
-    const same = await post(stack.port, key, rpc('tools/call', { name: 'docs__publish', arguments: { entityRef: 'component:default/skeleton-service' } }));
+    const same = await post(stack.port, key, rpc('tools/call', { name: 'docs__publish', arguments: { token: 'sk-first-secret-1111' } }));
     assert.equal(same.json?.result?.isError, false);
     assert.equal(callsOf(docs.hits, 'tools/call', 'publish').length, 1);
   } finally {

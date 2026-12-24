@@ -1,6 +1,6 @@
 const JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
 const BEARER_RE = /\bBearer\s+[A-Za-z0-9._~+/-]{6,}/gi;
-const LONG_SECRET_RE = /\b(?:sk|rk|ghp|gho|github_pat|xox[baprs]|AKIA)[A-Za-z0-9_+/=-]{8,}\b/g;
+const LONG_SECRET_RE = /\b(?:(?:sk|rk)[-_]|gh[po]_|github_pat_|xox[baprs]-|AKIA)[A-Za-z0-9_+/=-]{8,}\b/g;
 
 const DEFAULT_MAX_CHARS = 4_000;
 

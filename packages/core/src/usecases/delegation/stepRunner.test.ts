@@ -3,7 +3,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { test } from 'node:test';
 import type { CancelScope, DelegationRuntime } from '../ports/workflowRuntime';
 import { AGENT_STEP_LIMITS_PATCH, type DelegationDeps } from './delegationRun';
-import { runDelegation } from './runDelegation';
+import { formatStepError, runDelegation } from './runDelegation';
 import { BILL_ONCE_PATCH } from './stepRunner';
 
 class Cancelled extends Error {}
@@ -406,4 +406,101 @@ test('a workflow step hitting its own token limit does not fail the delegation a
   assert.equal(result.steps.length, 2);
   assert.equal(result.steps[0].status, 'failed');
   assert.equal(result.steps[1].status, 'completed');
+});
+
+test('step.error preserves the underlying cause message of a wrapped ActivityFailure', async () => {
+  const lease = {
+    workspace: { id: 'ws-1' },
+    lease: { leaseId: 'lease-1' },
+    leaseHeartbeatMs: 30_000,
+    leaseTtlMs: 120_000,
+    maxSnapshotBytes: 1,
+  };
+  const wrapped = Object.assign(new Error('Activity task failed'), {
+    cause: new Error('No live sandbox workers found via Temporal DescribeTaskQueue or DNS "sandbox"'),
+  });
+  const deps = {
+    orchestrator: {
+      verifyGrant: async () => ({ verified: false }),
+      createWorkspace: async () => lease,
+      heartbeatWorkspaceLease: async () => ({}),
+      issueRunKey: async () => ({ key: 'key', baseUrl: 'http://orchestrator.test/v1' }),
+      revokeRunKey: async () => ({ usedTokens: 0 }),
+      runToolCallCount: async () => ({ calls: 0 }),
+      releaseWorkspaceLease: async () => {},
+    },
+    sandboxProvider: {
+      create: async () => {
+        throw wrapped;
+      },
+      exec: async () => assert.fail('should not reach exec'),
+      kill: async () => undefined,
+    },
+    invokeTarget: async () => assert.fail('no workflow step'),
+  } as unknown as DelegationDeps;
+  const runtime: DelegationRuntime = {
+    now: () => 0,
+    sleep: () => cancellable(new Promise(() => {})),
+    condition: async () => true,
+    createScope: () => new FakeScope(),
+    nonCancellable: fn => fn(),
+    isCancellation: error => error instanceof Cancelled,
+    patched: () => true,
+    setHandler: () => {},
+    log: { info: () => {}, warn: () => {} },
+  };
+  const result = await runDelegation(
+    {
+      owner: 'user:default/alice',
+      workspaceKey: 'ws-no-sandbox',
+      brief: { instructions: 'work' },
+      quota: { exempt: true },
+      steps: [{ id: 's1', title: 'Step 1', kind: 'agent', instructions: 'run' }],
+    },
+    deps,
+    runtime,
+    { workflowId: 'wf-no-sandbox', runId: 'run-no-sandbox', taskQueue: 'q' },
+  );
+  assert.equal(result.status, 'failed');
+  assert.equal(result.steps.length, 1);
+  assert.match(result.steps[0].error ?? '', /No live sandbox workers found/);
+  assert.doesNotMatch(result.steps[0].error ?? '', /^Activity task failed$/);
+});
+
+test('formatStepError uses shared redactors without mangling normal text and keeps trailing verify errors', () => {
+  for (const normal of [
+    'Property token: string is missing',
+    "Unknown compiler option 'skipLibChek'",
+    "Property 'skipValidation' does not exist",
+    'src/skills/index.ts(12,3)',
+  ]) {
+    assert.equal(formatStepError(new Error(normal)), normal);
+  }
+
+  const withSecrets = Object.assign(new Error('Activity task failed'), {
+    cause: new Error(
+      'clone https://alice:topsecretpass@git.example.com/repo.git failed with Bearer supersecrettoken12345 sk-1234567890abcdef sk_live_1234567890ab rk-1234567890abcdef ghp_1234567890abcdef github_pat_1234567890ab xoxb-1234567890abcdef',
+    ),
+  });
+  const sanitized = formatStepError(withSecrets);
+  assert.doesNotMatch(
+    sanitized,
+    /topsecretpass|supersecrettoken12345|sk-1234567890abcdef|sk_live_1234567890ab|rk-1234567890abcdef|ghp_1234567890abcdef|github_pat_1234567890ab|xoxb-1234567890abcdef/,
+  );
+  assert.match(sanitized, /https:\/\/alice:\[REDACTED\]@git\.example\.com\/repo\.git/);
+  assert.match(sanitized, /Bearer \[redacted\]/);
+
+  const stackLine = '  at someHelper (/workspace/tests/sample.test.ts:10:5)\n';
+  const verifyOutput = `verify failed: ${stackLine.repeat(50)}AssertionError: expected 1 to equal 2`;
+  assert.ok(verifyOutput.length > 2_800 && verifyOutput.length < 3_500);
+  const kept = formatStepError(new Error(verifyOutput));
+  assert.equal(kept, verifyOutput);
+  assert.match(kept, /AssertionError: expected 1 to equal 2$/);
+
+  const hugeVerifyOutput = `verify failed: ${stackLine.repeat(120)}AssertionError: expected 1 to equal 2`;
+  assert.ok(hugeVerifyOutput.length > 5_000);
+  const truncated = formatStepError(new Error(hugeVerifyOutput));
+  assert.ok(truncated.length <= 4_000);
+  assert.match(truncated, /^verify failed: /);
+  assert.match(truncated, /AssertionError: expected 1 to equal 2$/);
 });

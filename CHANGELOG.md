@@ -40,6 +40,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Preserve the underlying cause message from wrapped Temporal `ActivityFailure` / `ChildWorkflowFailure` errors in delegation `step.error` and failure reasons (using shared secret redaction and head-tail truncation) instead of recording only `Activity task failed`.
 - Report `token_budget_exceeded` (and include it in the delegation summary) when an agent step fails because it reached the delegation token budget, instead of falling through to `step_failed`.
 - Create the OpenCode database once when a sandbox starts, before it accepts tasks. Tasks that started at the same time on a new sandbox each tried to create the tables, and some failed with `CREATE TABLE`. A sandbox where OpenCode cannot create its database now exits at startup.
 - Store the allowed base commit of a repository bundle in PostgreSQL. The key contained a NUL character, which `jsonb` rejects, so `sourceFor` failed with `22P05` when a run continued a repository workspace from a snapshot. The in-memory store was not affected.
