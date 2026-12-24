@@ -234,12 +234,13 @@ spec:
     approve:
       kind: update
       name: humanAnswer
-      label: Send reply
     reject:
       kind: update
       name: stopRun
-      label: Stop
-  # Backstage configuration for this entity:
+  # Backstage configuration for these entities:
+  # - AI Chat invokes `code-agent` through delegation (`delegationWorkflow`), not direct
+  #   dispatch: add `temporalworkflow:default/code-agent` to `aiChat.delegation.workflows`
+  #   and load `examples/backstage/skills/code-agent/SKILL.md`.
   # - temporal.searchAttributes.approvers: ApprovalGroups, so "Awaiting my approval"
   #   can filter on the ApprovalGroups search attribute.
   # - temporal.control.allowedUpdates must include humanAnswer, stopRun, and

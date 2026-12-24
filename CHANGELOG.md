@@ -25,6 +25,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Update the example Backstage AI Chat skill (`examples/backstage/skills/code-agent/SKILL.md`) and `docs/revise-and-human-wait.md` to guide AI Chat through delegation (`propose_delegation` with `includeConversation: true` and the confirmation card) instead of direct `temporal:start-workflow` dispatch.
 - Change the built-in `researcher` and `coder` prompts. Both now start with targeted `grep`/`glob` searches and read only the relevant files, and `researcher` stops when the answer is verified. `coder` also writes `.code-agent/question.md` when the task is ambiguous or underspecified, so a run can wait for a human more often than before. Custom prompts set with `AGENT_PROMPT_RESEARCHER` or `AGENT_PROMPT_CODER` are unchanged.
 - Count only `agent` steps toward the token, tool-call and execution-time limits of a delegation. A `workflow` step has the limits of its own workflow and may run for up to 23 hours, with the workspace lease and the run record renewed. Reported totals still include child workflows. Running delegations keep the old rules (`patched()` marker `delegation-agent-step-limits`).
 - Raise the default and the hard ceiling of the token limit of a delegation from `100,000` to `500,000` (`maxTokens`). One model call of an agent step can use more than 10,000 tokens, so the old limit ended before the limit of 40 tool calls.
@@ -40,6 +41,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Remove unsupported `label` fields from `spec.approval.approve` and `spec.approval.reject` in `examples/backstage/entities.yaml` so Backstage Catalog ingestion accepts the example `TemporalWorkflow` entity.
 - Preserve the underlying cause message from wrapped Temporal `ActivityFailure` / `ChildWorkflowFailure` errors in delegation `step.error` and failure reasons (using shared secret redaction and head-tail truncation) instead of recording only `Activity task failed`.
 - Report `token_budget_exceeded` (and include it in the delegation summary) when an agent step fails because it reached the delegation token budget, instead of falling through to `step_failed`.
 - Create the OpenCode database once when a sandbox starts, before it accepts tasks. Tasks that started at the same time on a new sandbox each tried to create the tables, and some failed with `CREATE TABLE`. A sandbox where OpenCode cannot create its database now exits at startup.
