@@ -40,6 +40,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Report `token_budget_exceeded` (and include it in the delegation summary) when an agent step fails because it reached the delegation token budget, instead of falling through to `step_failed`.
 - Run verify commands with `sh -c`, not `sh -lc`, so that they use the `PATH` of the sandbox image, as the agent does. The login shell replaced `PATH`, and a tool that the image adds outside the system directories, for example in a Python virtual environment, was missing only during verification. An image that sets `PATH` in `/etc/profile.d` or `~/.profile` must set it with `ENV` in its Dockerfile. Other variables that these files set, for example `JAVA_HOME`, are no longer set during verification, and `ENV` does not pass them on: set them in the verify command.
 - Rewrite a published MCP tool input schema when it contains a reference cycle, so the agent receives a schema with no `$ref`. A nested position is described with a short "Nested value ..." text. Schemas without a cycle are published unchanged, and `tools/call` arguments are still forwarded to the upstream and checked there.
 - Keep the longer lease of a delegation when a child workflow that shares its workspace, or a sandbox activity, renews it. The renewal shortened the lease to the normal TTL, so a child that needed more time for its last work could make the delegation lose the workspace and its final snapshot.
