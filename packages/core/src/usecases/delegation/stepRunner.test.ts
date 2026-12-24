@@ -239,3 +239,171 @@ for (const { name, scenario, now, before, status, reason, steps } of cases) {
     });
   }
 }
+
+test('a step failing after hitting the token budget reports token_budget_exceeded', async () => {
+  const lease = {
+    workspace: { id: 'ws-1' },
+    lease: { leaseId: 'lease-1' },
+    leaseHeartbeatMs: 30_000,
+    leaseTtlMs: 120_000,
+    maxSnapshotBytes: 1,
+  };
+  const runWith = async ({ maxTokens, usedTokens, execError }: { maxTokens: number; usedTokens: number; execError: Error }) => {
+    const deps = {
+      orchestrator: {
+        verifyGrant: async () => ({ verified: false }),
+        createWorkspace: async () => lease,
+        heartbeatWorkspaceLease: async () => ({}),
+        issueRunKey: async () => ({ key: 'key', baseUrl: 'http://orchestrator.test/v1' }),
+        revokeRunKey: async () => ({ usedTokens }),
+        runToolCallCount: async () => ({ calls: 1 }),
+        commitWorkspaceSnapshot: async () => ({}),
+        releaseWorkspaceLease: async () => {},
+        sourceFor: async () => ({}),
+        deliverDelegationResult: async () => ({ delivered: true }),
+      },
+      sandboxProvider: {
+        create: async () => ({ id: 'sandbox', path: '/workspace' }),
+        exec: async () => {
+          throw execError;
+        },
+        kill: async () => undefined,
+      },
+      invokeTarget: async () => ({}),
+    } as unknown as DelegationDeps;
+    const runtime: DelegationRuntime = {
+      now: () => 0,
+      sleep: () => cancellable(new Promise(() => {})),
+      condition: async () => true,
+      createScope: () => new FakeScope(),
+      nonCancellable: fn => fn(),
+      isCancellation: error => error instanceof Cancelled,
+      patched: () => true,
+      setHandler: () => {},
+      log: { info: () => {}, warn: () => {} },
+    };
+    return runDelegation(
+      {
+        owner: 'user:default/alice',
+        workspaceKey: 'ws-budget',
+        brief: { instructions: 'work' },
+        quota: { exempt: true },
+        limits: { maxTokens },
+        steps: [{ id: 's1', title: 'Step 1', kind: 'agent', instructions: 'run' }],
+      },
+      deps,
+      runtime,
+      { workflowId: 'wf-budget', runId: 'run-budget', taskQueue: 'q' },
+    );
+  };
+
+  // Case 1: billed usage exceeds maxTokens when an agent step fails
+  const over = await runWith({
+    maxTokens: 3000,
+    usedTokens: 7393,
+    execError: Object.assign(new Error('token limit of 3000 reached for this run'), { type: 'TokenLimitReached' }),
+  });
+  assert.equal(over.status, 'failed');
+  assert.equal(over.reason, 'token_budget_exceeded');
+  assert.match(over.summary, /token_budget_exceeded/);
+
+  // Case 2: wrapped cause carries type TokenLimitReached even if billed tokens stayed below maxTokens
+  const byType = await runWith({
+    maxTokens: 3000,
+    usedTokens: 2500,
+    execError: Object.assign(new Error('Activity task failed'), {
+      cause: Object.assign(new Error('token limit of 3000 reached for this run'), { type: 'TokenLimitReached' }),
+    }),
+  });
+  assert.equal(byType.status, 'failed');
+  assert.equal(byType.reason, 'token_budget_exceeded');
+  assert.match(byType.summary, /token_budget_exceeded/);
+
+  // Case 3: arbitrary error text containing "token limit of ... reached" without TokenLimitReached type is NOT misclassified
+  const textOnly = await runWith({
+    maxTokens: 3000,
+    usedTokens: 500,
+    execError: new Error('verify failed: expected "token limit of 1000 reached" in test output'),
+  });
+  assert.equal(textOnly.status, 'failed');
+  assert.equal(textOnly.reason, 'step_failed');
+});
+
+test('a workflow step hitting its own token limit does not fail the delegation as token_budget_exceeded', async () => {
+  const lease = {
+    workspace: { id: 'ws-1' },
+    lease: { leaseId: 'lease-1' },
+    leaseHeartbeatMs: 30_000,
+    leaseTtlMs: 120_000,
+    maxSnapshotBytes: 1,
+  };
+  let agentRan = false;
+  const deps = {
+    orchestrator: {
+      verifyGrant: async () => ({ verified: false }),
+      createWorkspace: async () => lease,
+      heartbeatWorkspaceLease: async () => ({}),
+      issueRunKey: async () => ({ key: 'key', baseUrl: 'http://orchestrator.test/v1' }),
+      revokeRunKey: async () => ({ usedTokens: 100 }),
+      runToolCallCount: async () => ({ calls: 1 }),
+      commitWorkspaceSnapshot: async () => ({}),
+      releaseWorkspaceLease: async () => {},
+      sourceFor: async () => ({}),
+      deliverDelegationResult: async () => ({ delivered: true }),
+    },
+    sandboxProvider: {
+      create: async () => ({ id: 'sandbox', path: '/workspace' }),
+      exec: async () => {
+        agentRan = true;
+        return { summary: 'step 2 done', artifacts: [] };
+      },
+      kill: async () => undefined,
+    },
+    invokeTarget: async () => {
+      throw Object.assign(new Error('Child Workflow execution failed'), {
+        cause: Object.assign(new Error('token limit of 200000 reached for this run'), { type: 'TokenLimitReached' }),
+      });
+    },
+  } as unknown as DelegationDeps;
+  const runtime: DelegationRuntime = {
+    now: () => 0,
+    sleep: () => cancellable(new Promise(() => {})),
+    condition: async () => true,
+    createScope: () => new FakeScope(),
+    nonCancellable: fn => fn(),
+    isCancellation: error => error instanceof Cancelled,
+    patched: () => true,
+    setHandler: () => {},
+    log: { info: () => {}, warn: () => {} },
+  };
+
+  const result = await runDelegation(
+    {
+      owner: 'user:default/alice',
+      workspaceKey: 'ws-child-limit',
+      brief: { instructions: 'work' },
+      quota: { exempt: true },
+      limits: { maxTokens: 500_000 },
+      steps: [
+        {
+          id: 's1',
+          title: 'Child workflow',
+          kind: 'workflow',
+          entityRef: 'temporalworkflow:default/child',
+          target: { entityRef: 'temporalworkflow:default/child', workflowType: 'childWf', taskQueue: 'child-q' },
+          input: {},
+        },
+        { id: 's2', title: 'Agent step', kind: 'agent', instructions: 'continue' },
+      ],
+    },
+    deps,
+    runtime,
+    { workflowId: 'wf-child-limit', runId: 'run-child-limit', taskQueue: 'q' },
+  );
+
+  assert.equal(agentRan, true);
+  assert.equal(result.status, 'completed');
+  assert.equal(result.steps.length, 2);
+  assert.equal(result.steps[0].status, 'failed');
+  assert.equal(result.steps[1].status, 'completed');
+});
