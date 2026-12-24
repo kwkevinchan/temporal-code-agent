@@ -3,7 +3,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { test } from 'node:test';
 import type { CancelScope, DelegationRuntime } from '../ports/workflowRuntime';
 import { AGENT_STEP_LIMITS_PATCH, type DelegationDeps } from './delegationRun';
-import { runDelegation } from './runDelegation';
+import { formatStepError, runDelegation } from './runDelegation';
 import { BILL_ONCE_PATCH } from './stepRunner';
 
 class Cancelled extends Error {}
@@ -297,4 +297,35 @@ test('step.error preserves the underlying cause message of a wrapped ActivityFai
   assert.equal(result.steps.length, 1);
   assert.match(result.steps[0].error ?? '', /No live sandbox workers found/);
   assert.doesNotMatch(result.steps[0].error ?? '', /^Activity task failed$/);
+});
+
+test('formatStepError uses shared redactors without mangling normal text and keeps trailing verify errors', () => {
+  assert.equal(
+    formatStepError(new Error('Property token: string is missing')),
+    'Property token: string is missing',
+  );
+
+  const withSecrets = Object.assign(new Error('Activity task failed'), {
+    cause: new Error(
+      'clone https://alice:topsecretpass@git.example.com/repo.git failed with Bearer supersecrettoken12345 sk-1234567890abcdef ghp_1234567890abcdef',
+    ),
+  });
+  const sanitized = formatStepError(withSecrets);
+  assert.doesNotMatch(sanitized, /topsecretpass|supersecrettoken12345|sk-1234567890abcdef|ghp_1234567890abcdef/);
+  assert.match(sanitized, /https:\/\/alice:\[REDACTED\]@git\.example\.com\/repo\.git/);
+  assert.match(sanitized, /Bearer \[redacted\]/);
+
+  const stackLine = '  at someHelper (/workspace/tests/sample.test.ts:10:5)\n';
+  const verifyOutput = `verify failed: ${stackLine.repeat(50)}AssertionError: expected 1 to equal 2`;
+  assert.ok(verifyOutput.length > 2_800 && verifyOutput.length < 3_500);
+  const kept = formatStepError(new Error(verifyOutput));
+  assert.equal(kept, verifyOutput);
+  assert.match(kept, /AssertionError: expected 1 to equal 2$/);
+
+  const hugeVerifyOutput = `verify failed: ${stackLine.repeat(120)}AssertionError: expected 1 to equal 2`;
+  assert.ok(hugeVerifyOutput.length > 5_000);
+  const truncated = formatStepError(new Error(hugeVerifyOutput));
+  assert.ok(truncated.length <= 4_000);
+  assert.match(truncated, /^verify failed: /);
+  assert.match(truncated, /AssertionError: expected 1 to equal 2$/);
 });

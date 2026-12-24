@@ -5,8 +5,10 @@ import {
   type DelegationStep,
   type DelegationWorkflowInput,
 } from '../../domain/delegation/types';
-import { rootCauseMessageOf } from '../../domain/shared/errorMessage';
+import { redactSecrets, redactText } from '../../domain/security/redact';
+import { causeMessageOf } from '../../domain/shared/errorMessage';
 import { isRecord } from '../../domain/shared/record';
+import { truncateHeadTail } from '../../domain/shared/truncate';
 import { WorkflowFailure } from '../../domain/shared/workflowFailure';
 import { isWorkspaceLostError } from '../../domain/workspace/types';
 import type { DelegationRuntime } from '../ports/workflowRuntime';
@@ -18,6 +20,15 @@ import { runStep } from './stepRunner';
 
 /** Replay marker, read only when a completed step went over a limit. Without it, the chain fails there. */
 export const FINISHED_CHAIN_COMPLETES_PATCH = 'delegation-finished-chain-completes';
+
+const DEFAULT_MAX_ERROR_CHARS = 4_000;
+
+/** Unwraps Temporal failure causes, redacts secrets with shared redactors, and truncates head+tail. */
+export function formatStepError(error: unknown, maxLength = DEFAULT_MAX_ERROR_CHARS): string {
+  const unwrapped = causeMessageOf(error);
+  const sanitized = redactText(redactSecrets(unwrapped), []);
+  return truncateHeadTail(sanitized, maxLength);
+}
 
 const EXECUTION_TIMEOUT: Ending = { status: 'timed_out', reason: 'execution_timeout' };
 const PLAN_EXPIRED: Ending = { status: 'expired', reason: 'plan_expired' };
@@ -53,7 +64,7 @@ export async function runDelegation(
     }
     // An invalid plan fails the workflow, like every other error in the plan: nothing started yet.
     if (failureTypeOf(error) === PLAN_TOO_LONG) throw error;
-    run.ending = { status: 'failed', reason: failureTypeOf(error) ?? rootCauseMessageOf(error) };
+    run.ending = { status: 'failed', reason: failureTypeOf(error) ?? formatStepError(error) };
   }
   return finalizeDelegationChain(run);
 }
@@ -176,10 +187,10 @@ async function executeStep(run: DelegationRun, step: DelegationStep, index: numb
   if (runtime.isCancellation(error)) throw error;
   if (isWorkspaceLostError(error)) {
     run.lostWorktreeStepId = step.id;
-    recordFailure(`workspace_lost at step "${step.id}": ${rootCauseMessageOf(error)}`);
+    recordFailure(`workspace_lost at step "${step.id}": ${formatStepError(error)}`);
     return { status: 'failed', reason: 'workspace_lost' };
   }
-  recordFailure(rootCauseMessageOf(error));
+  recordFailure(formatStepError(error));
   run.consecutiveFailures += 1;
   if (run.consecutiveFailures < plan.limits.circuitBreakerThreshold) return undefined;
   run.circuitBreakerTrippedAt = runtime.now();
