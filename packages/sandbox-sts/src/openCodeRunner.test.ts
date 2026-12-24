@@ -118,6 +118,13 @@ test('a reference directory is readable and not writable, and the prompt names i
 test('coder prompt tells the agent to write .code-agent/question.md only when stuck', () => {
   assert.match(PROMPTS.coder, /\.code-agent\/question\.md/);
   assert.match(PROMPTS.coder, /only when you are stuck/);
+  assert.match(PROMPTS.coder, /targeted grep\/glob/);
+  assert.match(PROMPTS.coder, /stop exploring immediately/);
+});
+
+test('researcher prompt guides targeted search and early stop', () => {
+  assert.match(PROMPTS.researcher, /targeted grep\/glob/);
+  assert.match(PROMPTS.researcher, /stop exploring once you have verified/);
 });
 
 test('coder prompt is unchanged when repository memory is off', () => {
