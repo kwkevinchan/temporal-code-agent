@@ -10,7 +10,7 @@ import {
   parseOpenCode,
   TOKEN_LIMIT_REACHED_CODE,
 } from './opencode';
-import { openCodeEnv } from './opencodeSession';
+import { ensureOpenCodeDbInitialized, openCodeEnv } from './opencodeSession';
 import { runProc, type ProcOptions, type ProcResult } from './proc';
 import { buildStsBashPermissions, parseExtraBashAllow } from './softGuard';
 
@@ -209,12 +209,19 @@ export function buildOpenCodeConfig(
 export class OpenCodeRunner implements AgentRunner {
   readonly name = 'opencode';
 
-  constructor(private readonly execProc: (options: ProcOptions) => Promise<ProcResult> = runProc) {}
+  constructor(
+    private readonly execProc: (options: ProcOptions) => Promise<ProcResult> = runProc,
+    private readonly ensureDbReady: (signal?: AbortSignal) => Promise<void> = execProc === runProc
+      ? signal => ensureOpenCodeDbInitialized({ signal })
+      : async () => {},
+  ) {}
 
   async run(input: AgentRunInput): Promise<AgentRunResult> {
     if (input.signal?.aborted) {
       throw ApplicationFailure.retryable('sandbox worker shutting down', 'SandboxShutdown');
     }
+
+    await this.ensureDbReady(input.signal);
 
     const config = buildOpenCodeConfig(input);
     const env = {

@@ -965,3 +965,25 @@ test('request_repo_access auto-approves concrete repos matching a GIT_READABLE_R
     },
   );
 });
+
+test('recordAllowedBundleBaseCommit stores keys without NUL characters for PostgreSQL jsonb compatibility', async () => {
+  const stores = createMemoryOrchestratorStores();
+  const sha = 'a'.repeat(40);
+  try {
+    const { recordAllowedBundleBaseCommit, authorizeBundleBaseCommit } = await import('./repoAccess');
+    await recordAllowedBundleBaseCommit(stores.runs, 'run/base-commit', 'owner/app', 'playground/base', sha);
+    const record = await stores.runs.find('run/base-commit', { includeExpired: true });
+    assert.ok(record);
+    assert.equal(JSON.stringify(record.extra).includes('\\u0000'), false);
+    assert.equal(
+      await authorizeBundleBaseCommit(stores.runs, 'run/base-commit', 'owner/app', 'playground/base', sha),
+      undefined,
+    );
+    assert.match(
+      (await authorizeBundleBaseCommit(stores.runs, 'run/base-commit', 'owner/app', 'playground/base', 'b'.repeat(40))) ?? '',
+      /not allowed|does not match|mismatch|base/i,
+    );
+  } finally {
+    await stores.close();
+  }
+});
