@@ -78,8 +78,9 @@ See [`.gitlab/code-agent/README.md`](../.gitlab/code-agent/README.md), [`.gitlab
 
 See [`examples/backstage/entities.yaml`](../examples/backstage/entities.yaml) and [`examples/backstage/skills/code-agent/SKILL.md`](../examples/backstage/skills/code-agent/SKILL.md):
 
-- Starting a task directly with `temporal:start-workflow` works only when `grant.allowUnverifiedRuns` is true. That run has no user identity. AI Chat uses delegation instead. `entities.yaml` registers a `TemporalWorkflow` Catalog entity (`workflowType: codeAgentWorkflow`, `taskQueue: code-agent`) so a caller can dispatch through `temporal:start-workflow` and inspect or signal the run in the Backstage UI when unverified runs are allowed.
-- To revise an existing PR/MR from Backstage or AI Chat, pass `args` as a JSON object with `role: "coder"`, the same `workspaceKey` used for the original run, `baseBranch` set to the PR/MR base branch, and `targetBranch` set to the `code-agent/*` branch (plus optional `maxRevisions` and `approvers`).
+- `examples/backstage/entities.yaml` registers both `temporalworkflow:default/delegation` (`workflowType: delegationWorkflow`) and `temporalworkflow:default/code-agent` (`workflowType: codeAgentWorkflow`, `taskQueue: code-agent`) in the Backstage Catalog, together with their contracts and update forms (`humanAnswer`, `stopRun`, `reauth`) so Backstage can validate plans and inspect or signal runs.
+- AI Chat starts both new and revise runs through **delegation** (`delegationWorkflow`), not direct `temporal:start-workflow`. List `temporalworkflow:default/code-agent` under `aiChat.delegation.workflows` and load `examples/backstage/skills/code-agent/SKILL.md`: the chat model agrees on the repository, `baseBranch` (and `targetBranch` on `code-agent/*` when revising an existing PR/MR, plus optional `maxRevisions` and `approvers`), and `spec` with the user, calls `propose_delegation` with `includeConversation: true`, and asks the user to review the confirmation card before starting.
+- Direct dispatch through `temporal:start-workflow` is not used by AI Chat; for non-AI-Chat Backstage callers it works only when `grant.allowUnverifiedRuns` is `true` and carries no user identity.
 
 ## Human wait
 
@@ -127,8 +128,8 @@ Upserting an unregistered search attribute causes Temporal to fail the workflow 
 1. **`spec.messages.updates`** declares JSON Schema forms for `humanAnswer` (required `answer` textarea, `userField: answeredBy` auto-filled by Backstage) and `stopRun` (optional `reason` with `pattern: '\S'`, `userField: stoppedBy`).
 2. **`spec.approval`** wires the Approval Drawer:
    - `searchAttribute: ApprovalPending` and `summaryQuery: pendingQuestion` display the pending reason, question/approval details, verification output, and PR/branch links when `ApprovalPending` is `true`.
-   - `approve` sends update `humanAnswer` (labeled **Send reply**). Note: when answering a `write_approval` or `repo_access` wait from this drawer, start the reply text with an approval word (such as `approve` or `yes`) to approve, or enter a non-approval reason (such as `no, use staging`) to reject the tool call while letting the run continue.
-   - `reject` sends update `stopRun` (labeled **Stop**), which terminates the entire run without pushing.
+   - `approve` sends update `humanAnswer`. Note: when answering a `write_approval` or `repo_access` wait from this drawer, start the reply text with an approval word (such as `approve` or `yes`) to approve, or enter a non-approval reason (such as `no, use staging`) to reject the tool call while letting the run continue.
+   - `reject` sends update `stopRun`, which terminates the entire run without pushing.
 3. **Backstage `app-config.yaml`**:
    - Set `temporal.searchAttributes.approvers: ApprovalGroups` so the **Awaiting my approval** view filters runs by the `ApprovalGroups` search attribute.
    - Include `humanAnswer` and `stopRun` (plus `reauth` if [token exchange](./token-exchange.md) is enabled) in `temporal.control.allowedUpdates`.
