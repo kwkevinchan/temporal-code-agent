@@ -239,3 +239,83 @@ for (const { name, scenario, now, before, status, reason, steps } of cases) {
     });
   }
 }
+
+test('a step failing after hitting the token budget reports token_budget_exceeded', async () => {
+  const lease = {
+    workspace: { id: 'ws-1' },
+    lease: { leaseId: 'lease-1' },
+    leaseHeartbeatMs: 30_000,
+    leaseTtlMs: 120_000,
+    maxSnapshotBytes: 1,
+  };
+  const runWith = async ({ maxTokens, usedTokens, execError }: { maxTokens: number; usedTokens: number; execError: Error }) => {
+    const deps = {
+      orchestrator: {
+        verifyGrant: async () => ({ verified: false }),
+        createWorkspace: async () => lease,
+        heartbeatWorkspaceLease: async () => ({}),
+        issueRunKey: async () => ({ key: 'key', baseUrl: 'http://orchestrator.test/v1' }),
+        revokeRunKey: async () => ({ usedTokens }),
+        runToolCallCount: async () => ({ calls: 1 }),
+        commitWorkspaceSnapshot: async () => ({}),
+        releaseWorkspaceLease: async () => {},
+        sourceFor: async () => ({}),
+        deliverDelegationResult: async () => ({ delivered: true }),
+      },
+      sandboxProvider: {
+        create: async () => ({ id: 'sandbox', path: '/workspace' }),
+        exec: async () => {
+          throw execError;
+        },
+        kill: async () => undefined,
+      },
+      invokeTarget: async () => ({}),
+    } as unknown as DelegationDeps;
+    const runtime: DelegationRuntime = {
+      now: () => 0,
+      sleep: () => cancellable(new Promise(() => {})),
+      condition: async () => true,
+      createScope: () => new FakeScope(),
+      nonCancellable: fn => fn(),
+      isCancellation: error => error instanceof Cancelled,
+      patched: () => true,
+      setHandler: () => {},
+      log: { info: () => {}, warn: () => {} },
+    };
+    return runDelegation(
+      {
+        owner: 'user:default/alice',
+        workspaceKey: 'ws-budget',
+        brief: { instructions: 'work' },
+        quota: { exempt: true },
+        limits: { maxTokens },
+        steps: [{ id: 's1', title: 'Step 1', kind: 'agent', instructions: 'run' }],
+      },
+      deps,
+      runtime,
+      { workflowId: 'wf-budget', runId: 'run-budget', taskQueue: 'q' },
+    );
+  };
+
+  // Case 1: billed usage exceeds maxTokens when the step fails
+  const over = await runWith({
+    maxTokens: 3000,
+    usedTokens: 7393,
+    execError: new Error('APIError (403, token_limit_reached): token limit of 3000 reached for this run'),
+  });
+  assert.equal(over.status, 'failed');
+  assert.equal(over.reason, 'token_budget_exceeded');
+  assert.match(over.summary, /token_budget_exceeded/);
+
+  // Case 2: proxy rejected with token_limit_reached even if billed tokens stayed below maxTokens
+  const byError = await runWith({
+    maxTokens: 3000,
+    usedTokens: 2500,
+    execError: Object.assign(new Error('Activity task failed'), {
+      cause: new Error('token limit of 3000 reached for this run'),
+    }),
+  });
+  assert.equal(byError.status, 'failed');
+  assert.equal(byError.reason, 'token_budget_exceeded');
+  assert.match(byError.summary, /token_budget_exceeded/);
+});

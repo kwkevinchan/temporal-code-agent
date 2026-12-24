@@ -180,10 +180,27 @@ async function executeStep(run: DelegationRun, step: DelegationStep, index: numb
     return { status: 'failed', reason: 'workspace_lost' };
   }
   recordFailure(messageOf(error));
+  if (usage.overBudget) return usage.overBudget;
+  if (isTokenLimitError(error)) return { status: 'failed', reason: 'token_budget_exceeded' };
   run.consecutiveFailures += 1;
   if (run.consecutiveFailures < plan.limits.circuitBreakerThreshold) return undefined;
   run.circuitBreakerTrippedAt = runtime.now();
   return { status: 'failed', reason: 'circuit_breaker' };
+}
+
+/** True when an error or its cause chain reports hitting the run token limit. */
+function isTokenLimitError(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < 8 && current && typeof current === 'object'; depth++) {
+    const { cause, message, type } = current as { cause?: unknown; message?: unknown; type?: unknown };
+    for (const text of [type, message]) {
+      if (typeof text === 'string' && /token_limit_reached|token limit of \d+ reached/i.test(text)) {
+        return true;
+      }
+    }
+    current = cause;
+  }
+  return false;
 }
 
 /** The Temporal failure type of an error or of its cause. */
