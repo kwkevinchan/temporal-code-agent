@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Changed
+
+- Update `examples/backstage/skills/code-agent/SKILL.md` and `docs/revise-and-human-wait.md` so the chat model inspects the `propose_delegation` outcome (`awaiting_confirm`, `auto_approved`, `information_missing`, or failure) instead of always instructing the user to review a confirmation card.
+
 ## [0.2.0] - 2026-12-24
 
 See [Upgrading from v0.1.x to v0.2.0](./docs/upgrading.md#v01x-to-v020-breaking-changes) before deploying.
