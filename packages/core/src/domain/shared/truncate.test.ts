@@ -20,7 +20,7 @@ test('long string keeps both head and tail with an exact omitted character count
   assert.ok(out.startsWith(head), 'must preserve head');
   assert.ok(out.endsWith(tail), 'must preserve tail');
 
-  const match = /\n\.\.\. \[省略 (\d+) 字\] \.\.\.\n/.exec(out);
+  const match = /\n\.\.\. \[(\d+) characters omitted\] \.\.\.\n/.exec(out);
   assert.ok(match, `missing omission marker in: ${out}`);
   const omitted = Number(match[1]);
   const keptHead = out.slice(0, match.index);
@@ -36,7 +36,7 @@ test('handles omitted count crossing digit boundary without exceeding maxChars',
     assert.ok(out.length <= 60, `len=${len} produced ${out.length} > 60`);
     assert.ok(out.startsWith('A'));
     assert.ok(out.endsWith('Z'));
-    const match = /\n\.\.\. \[省略 (\d+) 字\] \.\.\.\n/.exec(out);
+    const match = /\n\.\.\. \[(\d+) characters omitted\] \.\.\.\n/.exec(out);
     assert.ok(match);
     const kept = out.length - match[0].length;
     assert.equal(Number(match[1]), input.length - kept);
@@ -55,7 +55,7 @@ test('does not split emoji surrogate pairs and counts Unicode code points', () =
   assert.ok(Array.from(out).length <= 200);
   // No lone surrogates anywhere in output.
   assert.equal(/[\uD800-\uDFFF]/.test(out.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, '')), false);
-  const match = /\n\.\.\. \[省略 (\d+) 字\] \.\.\.\n/.exec(out);
+  const match = /\n\.\.\. \[(\d+) characters omitted\] \.\.\.\n/.exec(out);
   assert.ok(match);
   const kept = Array.from(out).length - Array.from(match[0]).length;
   assert.equal(Number(match[1]), 3000 - kept);

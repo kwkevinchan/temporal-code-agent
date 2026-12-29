@@ -111,7 +111,7 @@ async function checkRevisionLimit(run: CodeAgentRun, waits: HumanWaits): Promise
   if (!coder || !targetBranch) return undefined;
   const revisions = await deps.git.countAgentRevisions({ repo, baseBranch, targetBranch });
   if (revisions < maxRevisions) return undefined;
-  const question = `來回次數達上限（${revisions}/${maxRevisions}）`;
+  const question = `Revision limit reached (${revisions}/${maxRevisions})`;
   if (!runtime.patched(ASK_HUMAN_WAIT_PATCH)) {
     return { summary: question, artifacts: [], usedTokens: 0, reason: 'revision_limit' };
   }
@@ -324,7 +324,7 @@ async function askAfterLastRound(run: CodeAgentRun, waits: HumanWaits): Promise<
   const { completedRounds, lastVerify, maxAttempts } = run;
   return waits.askAndResume({
     reason: 'verify_failed',
-    question: `驗證失敗（已嘗試 ${completedRounds}/${maxAttempts} 輪）`,
+    question: `Verification failed (${completedRounds}/${maxAttempts} rounds tried)`,
     ...(lastVerify ? { lastVerify } : {}),
   });
 }

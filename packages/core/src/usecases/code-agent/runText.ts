@@ -42,9 +42,9 @@ export function retrySpec(baseSpec: string, round: number, maxAttempts: number, 
   return (
     `${baseSpec}\n\n` +
     `---\n` +
-    `自動驗證失敗（第 ${round - 1}/${maxAttempts} 輪），請直接在目前工作目錄修正後重試（第 ${round}/${maxAttempts} 輪）。\n` +
-    `失敗指令：${failedCmd}\n` +
-    `錯誤輸出（已截斷）：\n${details}`
+    `Verification failed (round ${round - 1}/${maxAttempts}). Fix it in the current working directory and try again (round ${round}/${maxAttempts}).\n` +
+    `Failed command: ${failedCmd}\n` +
+    `Error output (truncated):\n${details}`
   );
 }
 
@@ -71,9 +71,9 @@ export function verificationText(verify: VerifyResult | undefined): string {
 export function verifyFailedSummary(progress: VerifyProgress, ending?: string): string {
   const { completedRounds, maxAttempts, lastVerify } = progress;
   const header =
-    `驗證失敗（已嘗試 ${completedRounds}/${maxAttempts} 輪），未推分支。\n` +
-    `最後失敗指令：${lastVerify?.failedCommand ?? 'unknown'}\n` +
-    `失敗原因：\n`;
+    `Verification failed (${completedRounds}/${maxAttempts} rounds tried). No branch was pushed.\n` +
+    `Last failed command: ${lastVerify?.failedCommand ?? 'unknown'}\n` +
+    `Reason:\n`;
   const lastLine = ending === undefined ? '' : `\n${ending}`;
   const budget = Math.max(0, MAX_FINAL_SUMMARY_CHARS - textLength(header) - textLength(lastLine));
   const reason = truncateHeadTail(lastVerify?.errorOutput ?? '(no output)', budget);
@@ -82,9 +82,9 @@ export function verifyFailedSummary(progress: VerifyProgress, ending?: string): 
 
 /** The last line of a run that a person stopped, or that got no answer in time. */
 export function waitEndedLine(wait: Exclude<SharedWaitOutcome<HumanAnswer>, { status: 'answered' }>): string {
-  if (wait.status === 'timeout') return '等待人工回覆逾時，未推分支。';
+  if (wait.status === 'timeout') return 'Timed out waiting for a human answer. No branch was pushed.';
   const { stoppedBy, reason } = wait;
-  return `已停止${stoppedBy ? `（${stoppedBy}）` : ''}${reason ? `：${reason}` : ''}，未推分支。`;
+  return `Stopped${stoppedBy ? ` by ${stoppedBy}` : ''}${reason ? `: ${reason}` : ''}. No branch was pushed.`;
 }
 
 export function questionEndedSummary(question: string, ending: string): string {
@@ -169,12 +169,12 @@ export function pushedSummary(
   memoryNote: string,
 ): string {
   const filesPart = truncateHeadTail(pushed.files.join(', '), MAX_FILES_LIST_CHARS);
-  const changeLine = pushed.changeUrl ? `PR／MR：${pushed.changeUrl}` : `開 PR：${pushed.compareUrl}`;
-  const reviewNote = pushed.changeUrl ? '' : '（未開 PR，等人審）';
-  const meta = `\n\n分支：${pushed.branchUrl}\n${changeLine}\n變更檔案：${filesPart}${reviewNote}${memoryNote}`;
+  const changeLine = pushed.changeUrl ? `PR/MR: ${pushed.changeUrl}` : `Open a PR: ${pushed.compareUrl}`;
+  const reviewNote = pushed.changeUrl ? '' : ' (no PR opened; waiting for review)';
+  const meta = `\n\nBranch: ${pushed.branchUrl}\n${changeLine}\nChanged files: ${filesPart}${reviewNote}${memoryNote}`;
   const commands = artifacts.flatMap(({ name, description }) => (name === 'bash' && description ? [description] : []));
   const bashSection = commands.length
-    ? `\nsandbox 內執行的指令：\n${truncateHeadTail(commands.join('\n'), MAX_BASH_LIST_CHARS)}`
+    ? `\nCommands run in the sandbox:\n${truncateHeadTail(commands.join('\n'), MAX_BASH_LIST_CHARS)}`
     : '';
   const budget = Math.max(0, MAX_FINAL_SUMMARY_CHARS - textLength(meta) - textLength(bashSection));
   return `${truncateHeadTail(agentSummary, budget)}${meta}${bashSection}`;

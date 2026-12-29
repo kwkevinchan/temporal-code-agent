@@ -456,9 +456,9 @@ test('coder workflow passes patchRef to pushAndOpenPR and keeps conclusion/links
   assert.deepEqual(calls.pushed[0].patchRef, samplePatchRef);
   assert.ok(Array.from(result.summary).length <= 2000, `got ${Array.from(result.summary).length} chars`);
   assert.ok(result.summary.includes('FINAL_CONCLUSION'), 'agent conclusion must survive 100 files + long bash');
-  assert.ok(result.summary.includes('分支：https://github.com/owner/repo/tree/code-agent/billing-abcdef123456'));
-  assert.ok(result.summary.includes('開 PR：https://github.com/owner/repo/compare/main...code-agent/billing-abcdef123456'));
-  assert.ok(result.summary.includes('變更檔案：packages/service-0/src/index.ts'));
+  assert.ok(result.summary.includes('Branch: https://github.com/owner/repo/tree/code-agent/billing-abcdef123456'));
+  assert.ok(result.summary.includes('Open a PR: https://github.com/owner/repo/compare/main...code-agent/billing-abcdef123456'));
+  assert.ok(result.summary.includes('Changed files: packages/service-0/src/index.ts'));
   assert.ok(result.summary.includes('packages/service-99/src/index.ts'));
   assert.equal(result.usedTokens, 4321);
   assert.equal(sandbox.killed.length, 1);
@@ -519,7 +519,7 @@ test('coder workflow with no patchRef returns noChangesResult and skips verify a
   const { deps, calls } = makeDeps(sandbox);
 
   const result = await runCodeAgentWorkflow([baseCoderInput], deps);
-  assert.ok(result.summary.includes('沒有變更'));
+  assert.ok(result.summary.includes('No changes'));
   assert.equal(sandbox.verified.length, 0);
   assert.equal(calls.pushed.length, 0);
   assert.equal(sandbox.killed.length, 1);
@@ -542,7 +542,7 @@ test('coder workflow returns noChangesResult without verifying or pushing when r
   const { deps, calls, events } = makeDeps(sandbox);
 
   const result = await runCodeAgentWorkflow([baseCoderInput], deps);
-  assert.ok(result.summary.includes('沒有變更'));
+  assert.ok(result.summary.includes('No changes'));
   assert.equal(sandbox.executed.length, 2);
   assert.equal(sandbox.verified.length, 1, 'round 2 empty patch must skip verify');
   assert.equal(calls.pushed.length, 0);
@@ -659,7 +659,7 @@ test('coder workflow stops without pushing after exceeding maxVerifyAttempts and
   assert.ok(result.summary.includes('npm run typecheck'));
   assert.ok(result.summary.includes('FIRST_ERR_'));
   assert.ok(result.summary.includes('TS2322 on round 3'));
-  assert.match(result.summary, /省略 \d+ 字/);
+  assert.match(result.summary, /\d+ characters omitted/);
   assert.deepEqual(runtime.upserts[0], { ApprovalPending: [true] });
   assert.deepEqual(runtime.upserts[runtime.upserts.length - 1], { ApprovalPending: [false] });
 
@@ -801,8 +801,8 @@ test('coder workflow displays PR/MR changeUrl and adds change artifact when GitH
   const { deps } = makeDeps(sandbox, { changeUrl: prUrl, changeNumber: 99 });
 
   const result = await runCodeAgentWorkflow([baseCoderInput], deps);
-  assert.ok(result.summary.includes(`PR／MR：${prUrl}`));
-  assert.ok(!result.summary.includes('未開 PR'));
+  assert.ok(result.summary.includes(`PR/MR: ${prUrl}`));
+  assert.ok(!result.summary.includes('no PR opened'));
   assert.ok(result.artifacts.some(a => a.name === 'change' && a.description === prUrl));
 });
 
@@ -888,8 +888,8 @@ test('coder workflow with targetBranch checks out that branch and pushes a fast-
   assert.equal(calls.pushed.length, 1);
   assert.equal(calls.pushed[0].branch, targetBranch);
   assert.equal(calls.pushed[0].revise, true);
-  assert.ok(result.summary.includes(`PR／MR：${prUrl}`));
-  assert.ok(result.summary.includes(`分支：https://github.com/owner/repo/tree/${targetBranch}`));
+  assert.ok(result.summary.includes(`PR/MR: ${prUrl}`));
+  assert.ok(result.summary.includes(`Branch: https://github.com/owner/repo/tree/${targetBranch}`));
   assert.ok(events.includes('countAgentRevisions'));
   assert.ok(events.includes('pushAndOpenPR'));
 });
@@ -920,8 +920,8 @@ test('coder workflow stops without running the agent when the revision cap is re
   );
 
   assert.equal(pending?.reason, 'revision_limit');
-  assert.match(pending?.question ?? '', /來回次數達上限（3\/3）/);
-  assert.match(result.summary, /來回次數達上限（3\/3）/);
+  assert.match(pending?.question ?? '', /Revision limit reached \(3\/3\)/);
+  assert.match(result.summary, /Revision limit reached \(3\/3\)/);
   assert.equal(result.reason, 'human_answer_timeout');
   assert.equal(sandbox.created.length, 0);
   assert.equal(sandbox.executed.length, 0);
@@ -945,7 +945,7 @@ test('unpatched revision-cap histories still conclude immediately without waitin
     deps,
   );
   assert.equal(result.reason, 'revision_limit');
-  assert.match(result.summary, /來回次數達上限（3\/3）/);
+  assert.match(result.summary, /Revision limit reached \(3\/3\)/);
   assert.equal(sandbox.created.length, 0);
   assert.equal(calls.issued.length, 0);
   assert.deepEqual(events, ['verifyGrant', 'countAgentRevisions']);
@@ -1265,7 +1265,7 @@ test('stopRun during a passing round ends with a stopped conclusion that does no
   const result = await runCodeAgentWorkflow([baseCoderInput], deps);
   assert.equal(result.reason, 'stopped');
   assert.match(result.summary, /user:erin/);
-  assert.doesNotMatch(result.summary, /驗證失敗/);
+  assert.doesNotMatch(result.summary, /Verification failed/);
 });
 
 test('unpatched histories ignore a returned question and do not wait', async () => {
@@ -2255,7 +2255,7 @@ test('a committed memory proposal adds a summary line and artifact with the PR l
   });
   const result = await runCodeAgentWorkflow([baseCoderInput], deps);
   assert.equal(calls.proposeMemory.length, 1);
-  assert.match(result.summary, /記憶：https:\/\/github.com\/owner\/repo\/pull\/9/);
+  assert.match(result.summary, /Memory: https:\/\/github.com\/owner\/repo\/pull\/9/);
   assert.ok(result.artifacts.some(a => a.name === 'repo-memory' && a.description === prUrl));
 });
 

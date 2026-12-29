@@ -110,7 +110,7 @@ test('readInput truncates a very large spec with truncateHeadTail', () => {
   assert.ok(Array.from(input.spec).length <= MAX_SPEC_CHARS);
   assert.ok(input.spec.startsWith('HEAD_SPEC_'));
   assert.ok(input.spec.endsWith('_TAIL_END'));
-  assert.match(input.spec, /省略 \d+ 字/);
+  assert.match(input.spec, /\d+ characters omitted/);
   assert.equal(readInput([{ ...body, spec: 'short' }]).spec, 'short');
 });
 

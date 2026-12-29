@@ -40,7 +40,7 @@ export function truncateHeadTail(text, maxChars, options = {}) {
   if (chars.length <= maxChars) return text;
 
   const headRatio = options.headRatio ?? 0.4;
-  const markerFor = omitted => `\n... [省略 ${omitted} 字] ...\n`;
+  const markerFor = omitted => `\n... [${omitted} characters omitted] ...\n`;
 
   let omitted = chars.length - maxChars + Array.from(markerFor(chars.length)).length;
   let keep = maxChars - Array.from(markerFor(omitted)).length;
