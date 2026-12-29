@@ -1,4 +1,4 @@
-import type { AgentRole } from '../shared/constants';
+import { MAX_RUN_COUNT, type AgentRole } from '../shared/constants';
 import { isRecord } from '../shared/record';
 
 export const DEFAULT_CIRCUIT_BREAKER_THRESHOLD = 3;
@@ -9,8 +9,6 @@ export const DEFAULT_MAX_EXECUTION_MS = 2 * 60 * 60 * 1000;
 
 /** Accepted instead of a number for every budget of a delegation, in the input and in the settings. */
 export const UNLIMITED = 'unlimited';
-/** The run counters are 32-bit integers, so an unlimited count ends here. */
-export const MAX_COUNT = 2_147_483_647;
 /** An unlimited duration ends after one year, which Temporal timers and run records can hold. */
 const MAX_DURATION_MS = 365 * 24 * 60 * 60 * 1000;
 
@@ -343,9 +341,9 @@ export function normalizeDelegationLimits(
   const budget = (name: DelegationBudget, fallback: number, max: number) =>
     clampLimit(given[name] === UNLIMITED ? max : given[name], toNumber(ceilings[name] ?? fallback, max));
   return {
-    maxSteps: budget('maxSteps', DEFAULT_MAX_STEPS, MAX_COUNT),
-    maxToolCalls: budget('maxToolCalls', DEFAULT_MAX_TOOL_CALLS, MAX_COUNT),
-    maxTokens: budget('maxTokens', DEFAULT_MAX_TOKENS, MAX_COUNT),
+    maxSteps: budget('maxSteps', DEFAULT_MAX_STEPS, MAX_RUN_COUNT),
+    maxToolCalls: budget('maxToolCalls', DEFAULT_MAX_TOOL_CALLS, MAX_RUN_COUNT),
+    maxTokens: budget('maxTokens', DEFAULT_MAX_TOKENS, MAX_RUN_COUNT),
     maxExecutionMs: budget('maxExecutionMs', DEFAULT_MAX_EXECUTION_MS, MAX_DURATION_MS),
     approvalTimeoutMs: clampLimit(given.approvalTimeoutMs, DEFAULT_APPROVAL_TIMEOUT_MS),
     circuitBreakerThreshold: clampLimit(given.circuitBreakerThreshold, DEFAULT_CIRCUIT_BREAKER_THRESHOLD),

@@ -1,9 +1,10 @@
 import type { CodeAgentInput } from '../../domain/contracts/input';
-import { MAX_COUNT, UNLIMITED, type BudgetValue } from '../../domain/delegation/types';
+import { UNLIMITED, type BudgetValue } from '../../domain/delegation/types';
 import {
   DEFAULT_CODE_AGENT_MAX_TOKENS_PER_ATTEMPT,
   DEFAULT_HUMAN_ANSWER_TIMEOUT_HOURS,
   DEFAULT_MAX_VERIFY_ATTEMPTS,
+  MAX_RUN_COUNT,
   type AgentResult,
   type VerifyResult,
 } from '../../domain/shared/constants';
@@ -100,7 +101,7 @@ export class CodeAgentRun {
     this.checkoutBranch = this.coder && input.targetBranch ? input.targetBranch : input.baseBranch;
     const perAttempt = grant.codeAgentMaxTokensPerAttempt ?? DEFAULT_CODE_AGENT_MAX_TOKENS_PER_ATTEMPT;
     this.maxTokens =
-      perAttempt === UNLIMITED ? UNLIMITED : Math.min(perAttempt * (this.coder ? this.maxAttempts : 1), MAX_COUNT);
+      perAttempt === UNLIMITED ? UNLIMITED : Math.min(perAttempt * (this.coder ? this.maxAttempts : 1), MAX_RUN_COUNT);
     // The TTL covers every failover attempt, because each one restarts the verify rounds.
     // The token budget is shared across them, and the final revoke ends the key at once.
     this.ttlSeconds =
@@ -123,7 +124,7 @@ export class CodeAgentRun {
 
   /** The limit for the run key. As in a delegation, `unlimited` ends at the largest count of a run counter. */
   get tokenCeiling(): number {
-    return this.maxTokens === UNLIMITED ? MAX_COUNT : this.maxTokens;
+    return this.maxTokens === UNLIMITED ? MAX_RUN_COUNT : this.maxTokens;
   }
 
   get waitTimeoutSeconds(): number {
