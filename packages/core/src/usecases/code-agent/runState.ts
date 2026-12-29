@@ -75,6 +75,10 @@ export class CodeAgentRun {
   artifacts: Artifact[] = [];
   /** Candidate learnings from every round of the current sandbox attempt; the sandbox deletes each file after reading it. */
   memoryCandidates = '';
+  /** The newest pull request text of the current sandbox attempt. */
+  prTitle?: string;
+  prBody?: string;
+  prTemplate?: string;
   verifyPassed = true;
   lastVerify?: VerifyResult;
   completedRounds = 0;
@@ -134,6 +138,7 @@ export class CodeAgentRun {
   startAttempt(): void {
     this.artifacts = [];
     this.memoryCandidates = '';
+    this.prTitle = this.prBody = this.prTemplate = undefined;
     this.restartVerification();
     this.verifyPassed = !this.coder || this.scratchOnly;
   }

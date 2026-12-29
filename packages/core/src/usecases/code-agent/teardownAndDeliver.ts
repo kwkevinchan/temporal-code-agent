@@ -1,9 +1,10 @@
+import { changeTitle } from '../../domain/shared/changeText';
 import { noChangesResult, type CodeAgentResult } from '../../domain/shared/coderResult';
 import type { AgentResult, PatchRef } from '../../domain/shared/constants';
 import { messageOf } from '../../domain/shared/errorMessage';
 import type { PushResult } from '../ports/orchestratorActivities';
 import type { CodeAgentRun } from './runState';
-import { pushedSummary, verifyFailedSummary, type Artifact } from './runText';
+import { pushedSummary, verificationText, verifyFailedSummary, type Artifact } from './runText';
 
 /**
  * Capture a chain-end snapshot before revoking the run key (snapshot upload authenticates with it),
@@ -51,8 +52,9 @@ async function pushChanges(
     baseBranch: input.baseBranch,
     branch,
     patchRef,
-    title: input.spec.split('\n')[0],
-    ...(input.targetBranch ? { revise: true } : {}),
+    title: changeTitle(input.prTitle, run.prTitle, input.spec),
+    // A revision keeps the description of the existing PR/MR, which a person may have edited.
+    ...(input.targetBranch ? { revise: true } : description(run, result)),
   });
   const memory = repoMemoryOn ? await proposeMemory(run, result.summary, branch, pushed) : undefined;
   return {
@@ -65,6 +67,17 @@ async function pushChanges(
       ...artifacts,
     ],
     usedTokens: run.keys.usedTokens,
+  };
+}
+
+/** The description template and the values its placeholders take after verification. */
+function description(run: CodeAgentRun, result: AgentResult) {
+  const body = run.prBody ?? run.prTemplate;
+  return {
+    ...(body ? { body } : {}),
+    summary: result.summary,
+    verification: verificationText(run.lastVerify),
+    workflowId: run.workflowId,
   };
 }
 

@@ -205,6 +205,8 @@ async function runAgentRound(run: CodeAgentRun, handle: SandboxHandle, spec: str
     ...(mcpUrl ? { mcpUrl } : {}),
     ...(sessionId ? { sessionId } : {}),
     ...(workspace.delegated ? { expectExistingWorktree: true } : {}),
+    ...(input.prTemplate ? { prTemplate: input.prTemplate } : {}),
+    ...(input.prTemplatePath ? { prTemplatePath: input.prTemplatePath } : {}),
     ...(lease ? { workspaceLease: lease } : {}),
     maxSeconds: 40 * 60,
   });
@@ -265,6 +267,9 @@ async function runCoderRound(
   const spec = round > 1 && run.lastVerify ? retrySpec(run.spec, round, maxAttempts, run.lastVerify) : run.spec;
   const result = await runAgentRound(run, handle, spec);
   run.artifacts.push(...result.artifacts);
+  run.prTitle = result.prTitle ?? run.prTitle;
+  run.prBody = result.prBody ?? run.prBody;
+  run.prTemplate = result.prTemplate ?? run.prTemplate;
   if (result.memoryCandidates) {
     const candidates = [run.memoryCandidates, result.memoryCandidates].filter(Boolean).join('\n\n');
     run.memoryCandidates = truncateHeadTail(candidates, MAX_MEMORY_CANDIDATE_CHARS);

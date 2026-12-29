@@ -6,6 +6,12 @@ import { promisify } from 'node:util';
 import { findBlockedPaths, parseNameStatusZ } from '../../domain/security/blockedPaths';
 import { redactSecrets } from '../../domain/security/redact';
 import {
+  DEFAULT_PR_BODY,
+  fillPlaceholders,
+  MAX_PR_BODY_CHARS,
+  type PrPlaceholders,
+} from '../../domain/shared/changeText';
+import {
   AGENT_COMMITTER_EMAIL,
   AGENT_COMMITTER_NAME,
   MEMORY_COMMIT_TITLE,
@@ -247,7 +253,9 @@ export type PushInput = {
   title: string;
   /** Apply on the current head of `branch` and fast-forward push; never open a new PR/MR. */
   revise?: boolean;
-};
+  /** Description template of a new PR/MR. The built-in one applies when it is missing. */
+  body?: string;
+} & Omit<PrPlaceholders, 'diffStat'>;
 
 function branchNotFound(branch: string): ApplicationFailure {
   return ApplicationFailure.nonRetryable(`branch ${branch} does not exist`, 'BranchNotFound');
@@ -355,6 +363,14 @@ async function publishStaged(
   throw ApplicationFailure.nonRetryable(`branch ${branch} already exists with different content`, 'BranchExists');
 }
 
+/** Fills the description from the staged change. Secrets are redacted before truncating. */
+async function changeBody(work: GitDir, input: PushInput): Promise<string> {
+  const { body = DEFAULT_PR_BODY, summary, verification, workflowId, workflowUrl = workflowId } = input;
+  const diffStat = (await work.text(['diff', '--cached', '--stat'])).trimEnd();
+  const filled = fillPlaceholders(body, { summary, diffStat, verification, workflowId, workflowUrl });
+  return truncateHeadTail(redactSecrets(filled, work.cred.redactTokens), MAX_PR_BODY_CHARS);
+}
+
 /**
  * Applies the sandbox's patch on a fresh checkout of the base branch, enforces
  * blocked CI/config path rules before committing, pushes a new branch (or
@@ -365,7 +381,7 @@ async function publishStaged(
  * fast-forward only, and returns the existing PR/MR via `GitHost.findChange`.
  */
 export async function pushPatch(input: PushInput, options: GitOperationOptions = {}): Promise<PushResult> {
-  const { repo, baseBranch, branch, title, revise } = input;
+  const { repo, baseBranch, branch, revise } = input;
   const host = hostFor(options);
   assertPushTarget(repo, branch);
 
@@ -379,6 +395,8 @@ export async function pushPatch(input: PushInput, options: GitOperationOptions =
   return withWorktree(mirror, options, worktree, async work => {
     const alreadyApplied = await applyPatch(work, input);
     const urls = host.branchUrls(repo, baseBranch, branch);
+    const title = redactSecrets(input.title, work.cred.redactTokens);
+    let body = '';
     let sha: string;
     let files: string[];
     if (alreadyApplied) {
@@ -387,11 +405,13 @@ export async function pushPatch(input: PushInput, options: GitOperationOptions =
     } else {
       await assertNoBlockedPaths(work, host, options);
       files = await work.lines(['diff', '--cached', '--name-only']);
-      sha = await publishStaged(work, mirror, input, options);
+      // Before publishing: the commit empties the index that the diff statistics come from.
+      if (!revise) body = await changeBody(work, input);
+      sha = await publishStaged(work, mirror, { ...input, title }, options);
     }
     const { changeUrl, changeNumber } = revise
       ? await host.findChange(repo, branch)
-      : await host.openChange({ repo, baseBranch, headBranch: branch, title });
+      : await host.openChange({ repo, baseBranch, headBranch: branch, title, ...(body ? { body } : {}) });
     return {
       branchUrl: urls.branchUrl,
       compareUrl: urls.compareUrl,

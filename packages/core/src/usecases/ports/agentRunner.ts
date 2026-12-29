@@ -13,6 +13,13 @@ export type AgentRunInput = {
   runKey: string;
   /** Orchestrator MCP gateway for this run. The run key is not embedded in the URL. */
   mcpUrl?: string;
+  /** coder: also ask for the pull request title, and for the description when there is a template. */
+  changeRequest?: {
+    titlePrompt?: string;
+    titleFormat?: string;
+    /** Untrusted text. */
+    template?: string;
+  };
   /** Absolute directory of read-only reference repositories, outside the worktree. */
   refsDir?: string;
   /** OpenCode session id to resume via `-s <sessionId>` (never `--continue`). */

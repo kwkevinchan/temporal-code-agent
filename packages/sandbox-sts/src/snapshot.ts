@@ -5,7 +5,7 @@ import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'no
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { DEFAULT_MAX_PATCH_BYTES } from '@temporal-code-agent/core/config';
 import { WorkspaceError, type WorkspaceSnapshotKind } from '@temporal-code-agent/core/workspaceTypes';
-import { MEMORY_PATH, QUESTION_PATH, git, headCommit, isGitDirectory, stageAll, stagedDiff } from './git';
+import { SIDECAR_PATHS, git, headCommit, isGitDirectory, stageAll, stagedDiff } from './git';
 import {
   exportOpenCodeSession,
   importOpenCodeSession,
@@ -13,7 +13,7 @@ import {
 } from './opencodeSession';
 
 const SCRATCH_SKIP_DIRS = new Set(['.git', 'node_modules']);
-const SCRATCH_SKIP_REL = new Set([QUESTION_PATH, MEMORY_PATH]);
+const SCRATCH_SKIP_REL = new Set<string>(SIDECAR_PATHS);
 
 export type ScratchSnapshotFile = {
   /** POSIX-style relative path within the workspace root. */

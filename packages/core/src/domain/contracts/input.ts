@@ -4,6 +4,7 @@ import {
   MAX_SPEC_CHARS,
   type AgentRole,
 } from '../shared/constants';
+import { isSafeTemplatePath, MAX_PR_TEMPLATE_CHARS } from '../shared/changeText';
 import { BRANCH_RE, isAgentBranch } from '../shared/repoPath';
 import { truncateHeadTail } from '../shared/truncate';
 import { isWorkspaceId, isWorkspaceLeaseId, type WorkspaceRunInput } from '../workspace/types';
@@ -55,6 +56,12 @@ export type CodeAgentInput = {
   approvers?: string[];
   /** Override the 12h human-answer wait; must be > 0 and < 24. */
   humanAnswerTimeoutHours?: number;
+  /** Title of the commit and of the pull or merge request. */
+  prTitle?: string;
+  /** Inline description template. It wins over `prTemplatePath`. */
+  prTemplate?: string;
+  /** Description template file, relative to the root of the target repository. */
+  prTemplatePath?: string;
 };
 
 const REQUIRED_FIELDS = ['role', 'workspaceKey', 'spec'] as const;
@@ -72,6 +79,11 @@ function asPlainObject(value: unknown, message: string): Record<string, unknown>
     throw new Error(message);
   }
   return value as Record<string, unknown>;
+}
+
+function requireText(value: unknown, name: string): string {
+  if (typeof value !== 'string' || !value.trim()) throw new Error(`${name} must be a non-empty string`);
+  return value;
 }
 
 function requireBoundedInt(value: unknown, name: string, max: number): number {
@@ -228,6 +240,21 @@ export function readInput(args: unknown[]): CodeAgentInput {
     }
     return value;
   });
+  const prTitle = optional(body.prTitle, value => requireText(value, 'prTitle'));
+  const prTemplate = optional(body.prTemplate, value => {
+    const text = requireText(value, 'prTemplate');
+    if (Array.from(text).length > MAX_PR_TEMPLATE_CHARS) {
+      throw new Error(`prTemplate must be at most ${MAX_PR_TEMPLATE_CHARS} characters`);
+    }
+    return text;
+  });
+  const prTemplatePath = optional(body.prTemplatePath, value => {
+    const path = requireText(value, 'prTemplatePath');
+    if (!isSafeTemplatePath(path)) {
+      throw new Error('prTemplatePath must be a relative path inside the repository');
+    }
+    return path;
+  });
   const spec = truncateHeadTail(body.spec as string, MAX_SPEC_CHARS);
 
   return {
@@ -245,5 +272,8 @@ export function readInput(args: unknown[]): CodeAgentInput {
     ...(maxRevisions !== undefined ? { maxRevisions } : {}),
     ...(approvers ? { approvers } : {}),
     ...(humanAnswerTimeoutHours !== undefined ? { humanAnswerTimeoutHours } : {}),
+    ...(prTitle ? { prTitle } : {}),
+    ...(prTemplate ? { prTemplate } : {}),
+    ...(prTemplatePath ? { prTemplatePath } : {}),
   };
 }
