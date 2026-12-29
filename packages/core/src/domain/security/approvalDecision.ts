@@ -1,15 +1,24 @@
-/**
- * Approval words. An English word must stand alone or be followed by
- * whitespace or punctuation, so "okay" or "yesterday" do not approve.
- */
-const APPROVAL_RE = /^(?:(?:approved?|yes|ok)(?=$|[\s\p{P}])|核准|同意)/u;
+const APPROVAL_WORDS: ReadonlySet<string> = new Set([
+  'approve',
+  'approved',
+  'yes',
+  'ok',
+  'lgtm',
+  '核准',
+  '同意',
+  '好',
+  '可以',
+  '沒問題',
+]);
 
 /**
- * A reply approves every pending call only when the trimmed text starts with
- * an approval word. Everything else rejects them, and the trimmed reply is
- * the reason.
+ * A reply approves every pending call only when the whole reply is an approval
+ * word. Case, surrounding whitespace, and trailing periods or exclamation marks
+ * are ignored. Everything else rejects them, and the trimmed reply is the
+ * reason.
  */
 export function parseApprovalReply(answer: string): { decision: 'approve' } | { decision: 'reject'; reason: string } {
   const reply = answer.trim();
-  return APPROVAL_RE.test(reply.toLowerCase()) ? { decision: 'approve' } : { decision: 'reject', reason: reply };
+  const word = reply.replace(/[.。!！]+$/u, '').toLowerCase();
+  return APPROVAL_WORDS.has(word) ? { decision: 'approve' } : { decision: 'reject', reason: reply };
 }

@@ -98,8 +98,8 @@ export function approvalQuestion(writes: readonly WriteApprovalView[], repos: re
     lines.push('These repositories need read-only access approval:', ...repoLines, '');
   }
   lines.push(
-    'To approve all of them, start the reply with "approve", "approved", "yes", or "ok", or with 「核准」 or 「同意」.',
-    'Any other reply rejects them and continues the run; the reply is the reason.',
+    'To approve all of them, reply with only one of these words: "approve", "approved", "yes", "ok", "lgtm", 「核准」, 「同意」, 「好」, 「可以」, or 「沒問題」.',
+    'Any other reply, including one of these words with more text, rejects them and continues the run; the reply is the reason.',
     'The approval drawer reject button sends stop, which ends the run.',
   );
   return lines.join('\n');

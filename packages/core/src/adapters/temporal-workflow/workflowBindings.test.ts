@@ -1697,7 +1697,7 @@ test('approving pending write calls runs another researcher round with the appro
   assert.ok(reissue < events.lastIndexOf('exec'));
 });
 
-test('a reply that does not start with an approval word rejects, and the reply is the reason', async () => {
+test('a reply that is not an approval word rejects, and the reply is the reason', async () => {
   const sandbox = new FakeSandboxProvider({
     execResult: (_handle, input, call) => ({
       summary: call === 1 ? 'asked' : 'continued',
@@ -1731,7 +1731,7 @@ test('a reply that does not start with an approval word rejects, and the reply i
   assert.match(zh.executed[1].input.spec, /Reason: 拒絕 不可以/);
 });
 
-test('only an explicit approval word at the start approves write calls', async () => {
+test('only a reply that is exactly an approval word approves write calls', async () => {
   const run = async (answer: string) => {
     const sandbox = new FakeSandboxProvider({
       execResult: (_handle, _input, call) => ({ summary: call === 1 ? 'asked' : 'continued', artifacts: [] }),
@@ -1743,10 +1743,26 @@ test('only an explicit approval word at the start approves write calls', async (
     await runCodeAgentWorkflow([researcherInput], d.deps);
     return d.calls.writeDecisions[0];
   };
-  for (const answer of ['approve', '  Approved.  ', 'YES please', 'ok', 'Ok, go ahead', '核准', '同意，可以']) {
+  for (const answer of ['approve', '  Approved.  ', 'ok', 'LGTM', '核准', '好', '可以', '沒問題']) {
     assert.equal((await run(answer)).decision, 'approve', answer);
   }
-  for (const answer of ['no', "please don't", 'okay', 'yesterday', 'Ship it', 'do not approve', '不核准']) {
+  for (const answer of [
+    'no',
+    "please don't",
+    'okay',
+    'yesterday',
+    'Ship it',
+    'do not approve',
+    '不核准',
+    'YES please',
+    'Ok, go ahead',
+    '同意，可以',
+    '核准前先問我',
+    '同意不了',
+    'OK 但是不要',
+    '好像不對',
+    '可以？',
+  ]) {
     const decided = await run(answer);
     assert.equal(decided.decision, 'reject', answer);
     assert.equal(decided.reason, answer.trim() || undefined, answer);
@@ -1826,7 +1842,7 @@ test('a question in the same round is handled after the write-approval wait', as
     wait: {
       writeApproval: true,
       actions: [
-        { type: 'answer', answer: 'approve the call', answeredBy: 'user:sam' },
+        { type: 'answer', answer: 'approve', answeredBy: 'user:sam' },
         { type: 'answer', answer: 'use prod', answeredBy: 'user:sam' },
       ],
     },
