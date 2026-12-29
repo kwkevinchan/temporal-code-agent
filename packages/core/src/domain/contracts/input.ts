@@ -1,10 +1,10 @@
+import { isSafeTemplatePath, MAX_PR_TEMPLATE_CHARS } from '../shared/changeText';
 import {
   MAX_APPROVERS,
   MAX_HUMAN_ANSWER_TIMEOUT_HOURS,
   MAX_SPEC_CHARS,
   type AgentRole,
 } from '../shared/constants';
-import { isSafeTemplatePath, MAX_PR_TEMPLATE_CHARS } from '../shared/changeText';
 import { BRANCH_RE, isAgentBranch } from '../shared/repoPath';
 import { truncateHeadTail } from '../shared/truncate';
 import { isWorkspaceId, isWorkspaceLeaseId, type WorkspaceRunInput } from '../workspace/types';
