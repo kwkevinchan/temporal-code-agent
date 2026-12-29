@@ -51,7 +51,7 @@ The tool never blocks inside the HTTP call and never returns a raw bundle URL. W
 - After the round ends, the workflow enters a [human wait](./revise-and-human-wait.md#human-wait) (`ApprovalPending = true`, `pendingQuestion` query):
   - `pendingQuestion.reason` is `"repo_access"` when only repository requests are pending, or `"write_approval"` when both MCP write-tool calls and repository requests are pending in the same round.
   - One `humanAnswer` update decides all pending requests from that round together:
-    - A trimmed reply starting with `approve`, `approved`, `yes`, or `ok` (standing alone or followed by whitespace or punctuation), or starting with `核准` or `同意`, approves every pending request. Approved repositories are added to `extra.repos` (updating the branch if already present) and `GET /bundle` permits downloading that `{ repo, branch }` for this run even though it is not in `GIT_READABLE_REPOS`.
+    - A reply that is exactly `approve`, `approved`, `yes`, `ok`, `lgtm`, `核准`, `同意`, `好`, `可以`, or `沒問題` (case-insensitive; surrounding whitespace and trailing periods or exclamation marks are ignored) approves every pending request. Approved repositories are added to `extra.repos` (updating the branch if already present) and `GET /bundle` permits downloading that `{ repo, branch }` for this run even though it is not in `GIT_READABLE_REPOS`.
     - Any other reply rejects all pending requests with the trimmed reply as the reason.
     - Waiting past `humanAnswerTimeoutHours` rejects pending requests with `timed out waiting for approval` and continues the run.
     - `stopRun` ends the run without pushing and leaves pending rows undecided.
