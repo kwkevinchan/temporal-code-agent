@@ -4,7 +4,8 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { resolveContractOperation, validateJsonSchema } from '../../domain/contracts/contractValidator';
-import { parseDelegationCeilings } from '../env-config/delegationEnv';
+import { parseCodeAgentMaxTokensPerAttempt, parseDelegationCeilings } from '../env-config/delegationEnv';
+import { createVerifyGrantActivity } from './grantAndKey';
 import { normalizeDelegationLimits } from '../../domain/delegation/types';
 import type { DelegationFinalResult, WorkflowContract } from '../../domain/delegation/types';
 import {
@@ -434,6 +435,32 @@ test('parseDelegationCeilings reads positive integers and "unlimited"', () => {
   for (const bad of ['0', '-1', '1.5', 'none']) {
     assert.throws(() => parseDelegationCeilings({ DELEGATION_MAX_TOOL_CALLS: bad }), /DELEGATION_MAX_TOOL_CALLS must be/);
   }
+});
+
+test('CODE_AGENT_MAX_TOKENS_PER_ATTEMPT: verifyGrant returns it only when set, and a bad value stops the startup', async () => {
+  const read = (value?: string) => parseCodeAgentMaxTokensPerAttempt({ CODE_AGENT_MAX_TOKENS_PER_ATTEMPT: value });
+  assert.equal(read(undefined), undefined);
+  assert.equal(read(' '), undefined);
+  assert.equal(read('500000'), 500_000);
+  assert.equal(read('unlimited'), 'unlimited');
+  for (const bad of ['0', '-1', '1.5', 'none']) {
+    assert.throws(() => read(bad), /CODE_AGENT_MAX_TOKENS_PER_ATTEMPT must be/);
+  }
+
+  const verifyGrant = (env: NodeJS.ProcessEnv) =>
+    createVerifyGrantActivity({
+      grantVerifier: { verify: async () => ({ verified: false }) },
+      internalChildGrantPrefix: 'internal:',
+      verifyInternalChildGrant: async () => ({ verified: false }),
+      env,
+    });
+  const args = { workflowId: 'wf', runId: 'run' };
+  assert.deepEqual(await verifyGrant({})(args), { verified: false });
+  assert.deepEqual(await verifyGrant({ CODE_AGENT_MAX_TOKENS_PER_ATTEMPT: 'unlimited' })(args), {
+    verified: false,
+    codeAgentMaxTokensPerAttempt: 'unlimited',
+  });
+  assert.throws(() => verifyGrant({ CODE_AGENT_MAX_TOKENS_PER_ATTEMPT: '0' }), /CODE_AGENT_MAX_TOKENS_PER_ATTEMPT/);
 });
 
 test('normalizeDelegationLimits: a ceiling is also the default, and "unlimited" stops at the ceiling', () => {

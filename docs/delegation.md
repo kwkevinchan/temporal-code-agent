@@ -121,7 +121,7 @@ mcp:
 | Run record between two steps | 24 hours of execution | The record holds the encrypted ticket of the user. The workflow renews it before each step. |
 | Offline session of the user | Set in the identity provider | When the session ends, the delegation can no longer call tools as the user. |
 | Workflow history | About 50,000 events | Temporal ends a workflow with a longer history. A delegation does not continue as new. |
-| `codeAgentWorkflow` as a workflow step | 200,000 tokens for each attempt | It is a separate workflow with its own limits. |
+| `codeAgentWorkflow` as a workflow step | 200,000 tokens for each attempt (`CODE_AGENT_MAX_TOKENS_PER_ATTEMPT`) | It is a separate workflow with its own limits. |
 
 With `unlimited`, nothing in this service stops the cost of a delegation. Set a spending limit at your model provider.
 
