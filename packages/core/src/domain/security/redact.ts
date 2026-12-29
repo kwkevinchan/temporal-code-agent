@@ -1,10 +1,13 @@
 const JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
 const BEARER_RE = /\bBearer\s+[A-Za-z0-9._~+/-]{6,}/gi;
-const LONG_SECRET_RE = /\b(?:(?:sk|rk)[-_]|gh[po]_|github_pat_|xox[baprs]-|AKIA)[A-Za-z0-9_+/=-]{8,}\b/g;
+const LONG_SECRET_RE = /\b(?:(?:sk|rk)[-_]|gh[po]_|github_pat_|glpat-|xox[baprs]-|AKIA)[A-Za-z0-9_+/=-]{8,}\b/g;
 
 const DEFAULT_MAX_CHARS = 4_000;
 
 const PEM_KEY_RE = /-----BEGIN [A-Z ]*PRIVATE KEY-----/;
+/** The whole key: up to the END line, or the base64 text after a header whose key was cut off. */
+const PEM_BLOCK_RE =
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----|[A-Za-z0-9+/=\s]*)/g;
 const BASIC_AUTH_RE = /https?:\/\/[^:@/\s]+:[^@/\s]+@/i;
 
 /** True when `text` looks like it contains a token, key, or embedded password. */
@@ -31,6 +34,7 @@ export function redactText(input: string, secrets: readonly string[]): string {
   for (const secret of new Set(secrets)) {
     if (secret && secret.length >= 6) out = out.split(secret).join('[redacted]');
   }
+  out = out.replace(PEM_BLOCK_RE, '[redacted]');
   return out.replace(JWT_RE, '[redacted]').replace(BEARER_RE, 'Bearer [redacted]').replace(LONG_SECRET_RE, '[redacted]');
 }
 

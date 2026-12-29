@@ -89,12 +89,28 @@ test('pushPatch fills the description after the change is staged, redacts it, an
     assert.equal(opened[1].body, shaped);
     assert.equal(subject('code-agent/c'), shaped);
 
+    const pem = (body: string) => `-----BEGIN RSA PRIVATE KEY-----\n${body}\n-----END RSA PRIVATE KEY-----`;
+    const glpat = `glpat-${'g'.repeat(20)}`;
+    await pushPatch(
+      {
+        ...target,
+        branch: 'code-agent/d',
+        patch: patchFor('two-c\n'),
+        title: `${glpat} -----BEGIN PRIVATE KEY----- MIIabc== -----END PRIVATE KEY-----`,
+        body: `${glpat}\n${pem('MIIabc+/=')}\nbetween\n-----BEGIN PRIVATE KEY-----\nMIIcutoff`,
+      },
+      options,
+    );
+    assert.equal(opened[2].title, '[redacted] [redacted]');
+    assert.equal(subject('code-agent/d'), '[redacted] [redacted]');
+    assert.equal(opened[2].body, '[redacted]\n[redacted]\nbetween\n[redacted]');
+
     // Without a template the built-in description applies.
     await pushPatch(
       { ...target, branch: 'code-agent/b', patch: patchFor('three\n'), title: 'T', workflowUrl: 'https://ui/wf-2' },
       options,
     );
-    assert.match(opened[2].body!, /## Summary[\s\S]*app\.txt[\s\S]*## Verification[\s\S]*https:\/\/ui\/wf-2/);
+    assert.match(opened[3].body!, /## Summary[\s\S]*app\.txt[\s\S]*## Verification[\s\S]*https:\/\/ui\/wf-2/);
 
     await pushPatch(
       {
@@ -107,7 +123,7 @@ test('pushPatch fills the description after the change is staged, redacts it, an
       },
       options,
     );
-    assert.equal(opened.length, 3);
+    assert.equal(opened.length, 4);
     assert.equal(subject('code-agent/a'), 'Revised [REDACTED]');
   } finally {
     if (saved === undefined) delete process.env.GIT_ALLOWED_REPOS;
