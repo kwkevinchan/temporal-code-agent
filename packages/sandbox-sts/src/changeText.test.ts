@@ -90,6 +90,8 @@ test('runAgent returns the pull request text of the coder and keeps its files ou
 
   let uploaded = '';
   const server = createServer((req, res) => {
+    // 404 on the repository list means that repository access is off.
+    if (req.method !== 'POST') return void res.writeHead(404).end();
     const chunks: Buffer[] = [];
     req.on('data', chunk => chunks.push(chunk));
     req.on('end', () => {
