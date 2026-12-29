@@ -55,16 +55,16 @@ function defaultRuntime(): WaitRuntime {
  * replay contract: a change breaks runs that are already in flight.
  */
 export async function runCodeAgent(args: unknown[], deps: CodeAgentWorkflowDeps): Promise<CodeAgentResult> {
+  const info = deps.workflowInfo();
   let input: CodeAgentInput;
   try {
-    input = readInput(args);
+    input = readInput(args, info.workflowId);
   } catch (error) {
     throw new WorkflowFailure((error as Error).message, 'BadInput');
   }
 
   const runtime = deps.runtime ?? defaultRuntime();
   const sessions = registerWaitHandlers(runtime);
-  const info = deps.workflowInfo();
   const grant = await deps.orchestrator.verifyGrant({
     grant: input.delegation?.grant,
     workflowId: info.workflowId,

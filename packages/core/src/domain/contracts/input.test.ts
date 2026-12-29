@@ -3,7 +3,9 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { test } from 'node:test';
 import { MAX_SPEC_CHARS } from '../shared/constants';
-import { readInput } from './input';
+import { readInput as readWorkflowInput } from './input';
+
+const readInput = (args: unknown[], workflowId = 'wf-test') => readWorkflowInput(args, workflowId);
 
 const body = { role: 'coder', workspaceKey: 'w', repo: 'o/r', baseBranch: 'main', spec: 's' };
 const delegation = {
@@ -43,6 +45,29 @@ test('delegation validates field types and ignores empty strings', () => {
 test('missing fields are rejected', () => {
   assert.throws(() => readInput([{ ...body, repo: '' }]), /repo/);
   assert.throws(() => readInput([{ workspaceKey: 'w', repo: 'o/r', baseBranch: 'main', spec: 's' }]), /role/);
+});
+
+test('an omitted workspaceKey is derived from the workflow ID, the same on every replay', () => {
+  const { workspaceKey: _, ...withoutKey } = body;
+  const prefix = 'delegation:'.repeat(10);
+  const ids = ['PR_42:Revise', '修復-登入 Bug', '修復', `${prefix}a`, `${prefix}b`];
+  const keys = ids.map(id => readInput([withoutKey], id).workspaceKey);
+  for (const [index, key] of keys.entries()) {
+    assert.match(key, /^[a-z0-9][a-z0-9-]{0,62}$/, ids[index]);
+    assert.equal(readInput([{ ...withoutKey, workspaceKey: undefined }], ids[index]).workspaceKey, key);
+  }
+  assert.equal(keys[0], 'pr-42-revise');
+  assert.equal(keys[1], 'bug');
+  assert.match(keys[2], /^wf-[0-9a-f]{8}$/);
+  assert.equal(keys[3].length, 63);
+  assert.notEqual(keys[3], keys[4]);
+});
+
+test('a given workspaceKey is kept when valid and rejected when not', () => {
+  assert.equal(readInput([{ ...body, workspaceKey: 'fix-login-1' }], 'other-id').workspaceKey, 'fix-login-1');
+  for (const workspaceKey of ['', '  ', 'Fix', 'fix_login', '-fix', '修復', 'a'.repeat(64), 1, null]) {
+    assert.throws(() => readInput([{ ...body, workspaceKey }]), /workspaceKey must match/, String(workspaceKey));
+  }
 });
 
 test('rejects role other than researcher or coder', () => {
@@ -133,6 +158,6 @@ test('contracts/code-agent.contract.json defines versioned execute input/output 
   assert.equal(contract.version, '1.0.0');
   assert.equal(contract.operations.length, 1);
   assert.equal(contract.operations[0].name, 'execute');
-  assert.deepEqual(contract.operations[0].inputSchema.required, ['role', 'workspaceKey', 'spec']);
+  assert.deepEqual(contract.operations[0].inputSchema.required, ['role', 'spec']);
   assert.deepEqual(contract.operations[0].outputSchema.required, ['summary', 'artifacts', 'usedTokens']);
 });
