@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { promisify } from 'node:util';
 import { ApplicationFailure, CancelledFailure } from '@temporalio/workflow';
 import { runCodeAgentWorkflow, type CodeAgentWorkflowDeps } from '../../adapters/temporal-workflow/codeAgentEntry';
-import { readInput } from '../../domain/contracts/input';
+import { readInput as readWorkflowInput } from '../../domain/contracts/input';
 import { FakeSandboxProvider } from '../../adapters/sandbox-fake/fakeProvider';
 import type { WaitRuntime } from '../ports/workflowRuntime';
 import { isWorkspaceError, isWorkspaceLostError } from '../../domain/workspace/types';
@@ -19,6 +19,8 @@ import { LlmProxy } from '../../adapters/http/orchestratorHttpServer';
 import { authorizeBundleBaseCommit } from '../../adapters/repo-access/repoAccess';
 import { createMemoryOrchestratorStores } from '../../adapters/store-memory/memoryStores';
 import { parseWorkspaceConfig, WorkspaceError, WorkspaceService } from '../../adapters/env-config/workspaceEntry';
+
+const readInput = (args: unknown[]) => readWorkflowInput(args, 'wf-test');
 
 const run = promisify(execFile);
 

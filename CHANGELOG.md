@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Make `workspaceKey` optional in the input of `codeAgentWorkflow`. When it is omitted, the workflow derives one from its workflow ID. A given value must match `^[a-z0-9][a-z0-9-]{0,62}$`, or the workflow fails with `BadInput`.
 - Update `examples/backstage/skills/code-agent/SKILL.md` and `docs/revise-and-human-wait.md` so the chat model inspects the `propose_delegation` outcome (`awaiting_confirm`, `auto_approved`, `information_missing`, or failure) instead of always instructing the user to review a confirmation card.
 
 ## [0.2.0] - 2026-12-24
