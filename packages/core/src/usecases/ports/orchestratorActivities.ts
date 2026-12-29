@@ -234,6 +234,11 @@ export interface OrchestratorActivities {
     patchRef: PatchRef;
     title: string;
     revise?: boolean;
+    /** Description template of a new PR/MR; the placeholders are filled when the patch is applied. */
+    body?: string;
+    summary?: string;
+    verification?: string;
+    workflowId?: string;
   }): Promise<PushResult>;
   branchLinks(args: {
     repo: string;

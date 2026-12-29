@@ -157,6 +157,19 @@ spec:
               type: number
               exclusiveMinimum: 0
               exclusiveMaximum: 24
+            prTitle:
+              type: string
+              minLength: 1
+              description: 'Title of the commit and of the pull or merge request. Omit it to let the coder write one from its changes.'
+            prTemplate:
+              type: string
+              minLength: 1
+              maxLength: 16000
+              description: 'Template of the pull or merge request description. It wins over `prTemplatePath` and the template of the repository.'
+            prTemplatePath:
+              type: string
+              minLength: 1
+              description: 'Template file in the target repository, as a relative path such as `.gitlab/merge_request_templates/feature.md`.'
         outputSchema:
           type: object
           required: [summary, artifacts, usedTokens]

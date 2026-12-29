@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 
 - Add `CODE_AGENT_MAX_TOKENS_PER_ATTEMPT` on `orchestrator` to set the token limit of one attempt of a `codeAgentWorkflow` run: a positive integer or `unlimited`, default `200000`. A `coder` run gets the limit multiplied by `maxVerifyAttempts` — [Configuration reference](./docs/configuration.md#environment-variables).
+- Make the title and the description of the pull or merge request of `codeAgentWorkflow` configurable. New optional workflow inputs `prTitle`, `prTemplate` and `prTemplatePath`; repository templates for GitHub and GitLab are detected; operators set `PR_TITLE_PROMPT`, `PR_TITLE_FORMAT`, `PR_DESCRIPTION_TEMPLATE_FILE` or `PR_DESCRIPTION_TEMPLATE` on `sandbox` and `WORKFLOW_UI_BASE_URL` on `orchestrator` — [Pull request title and description](./docs/connect-a-git-host.md#pull-request-title-and-description). The title is now written by the coder from its changes, at most 72 characters, instead of the whole first line of `spec`, and a new pull or merge request now has a description. Upgrade `orchestrator` and `sandbox` together to get both.
 
 ### Changed
 

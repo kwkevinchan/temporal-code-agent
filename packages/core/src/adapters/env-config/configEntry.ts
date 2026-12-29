@@ -46,6 +46,17 @@ export {
 } from '../../domain/shared/constants';
 export { sandboxQueue } from '../../domain/shared/rendezvous';
 export {
+  MAX_PR_TEMPLATE_CHARS,
+  MAX_PR_BODY_CHARS,
+  PR_TITLE_REL,
+  PR_BODY_REL,
+  GITLAB_TEMPLATE_DIR,
+  GITHUB_TEMPLATE_PATHS,
+  shortTitle,
+} from '../../domain/shared/changeText';
+export { wrapUntrusted } from '../../domain/security/untrustedWrap';
+export { parseChangeTextEnv, type ChangeTextSettings } from './changeTextEnv';
+export {
   REPO_RE,
   isRepoPath,
   BRANCH_RE,

@@ -5,6 +5,11 @@ import { basename, join } from 'node:path';
 import {
   MAX_MEMORY_CANDIDATE_CHARS,
   MAX_QUESTION_CHARS,
+  MAX_PR_BODY_CHARS,
+  PR_BODY_REL,
+  PR_TITLE_REL,
+  parseChangeTextEnv,
+  shortTitle,
   parseMaxPatchBytes,
   parseSnapshotMaxBytes,
   repoMemoryEnabled,
@@ -21,7 +26,8 @@ import {
 } from '@temporal-code-agent/core/config';
 import { truncateHeadTail } from '@temporal-code-agent/core/truncate';
 import { isWorkspaceError } from '@temporal-code-agent/core/workspaceTypes';
-import type { AgentRunResult, AgentRunner } from '@temporal-code-agent/core/agentRunner';
+import type { AgentRunInput, AgentRunResult, AgentRunner } from '@temporal-code-agent/core/agentRunner';
+import { readContainedFile, resolveTemplate } from './changeText';
 import { withLock } from './fileLock';
 import { MEMORY_PATH, QUESTION_PATH, isGitDirectory } from './git';
 import { createAgentRunner } from './openCodeRunner';
@@ -47,6 +53,25 @@ async function readAndDeleteSidecar(workdir: string, rel: string, maxChars: numb
   const trimmed = text.trim();
   if (!trimmed) return undefined;
   return truncateHeadTail(trimmed, maxChars);
+}
+
+/** Like `readAndDeleteSidecar`, for files whose text leaves in a pull request: a symlink out of the worktree is ignored. */
+async function takeChangeSidecar(workdir: string, rel: string, maxChars: number): Promise<string | undefined> {
+  const file = await readContainedFile(workdir, rel);
+  if (file.status !== 'ok') return undefined;
+  await rm(join(workdir, rel), { force: true }).catch(() => {});
+  const trimmed = file.text.trim();
+  return trimmed ? truncateHeadTail(trimmed, maxChars) : undefined;
+}
+
+/** The pull request text the coder wrote, or the template that stands in for a missing description. */
+async function collectChangeText(workdir: string, template: string | undefined, skipPrBody?: boolean) {
+  const prTitle = shortTitle((await takeChangeSidecar(workdir, PR_TITLE_REL, MAX_PR_BODY_CHARS)) ?? '');
+  const prBody = await takeChangeSidecar(workdir, PR_BODY_REL, MAX_PR_BODY_CHARS);
+  return {
+    ...(prTitle ? { prTitle } : {}),
+    ...(skipPrBody ? {} : prBody ? { prBody } : template ? { prTemplate: template } : {}),
+  };
 }
 
 async function ensureWorktreeExists(workdir: string): Promise<void> {
@@ -112,13 +137,14 @@ function spawnQuiet(cmd: string, args: string[]) {
 }
 
 /** Collects what a coder run leaves behind: shell log, sidecar files, and the uploaded patch. */
-async function collectCoderResult(input: RunAgentInput, run: AgentRunResult, gitRepo: boolean) {
+async function collectCoderResult(input: RunAgentInput, run: AgentRunResult, gitRepo: boolean, template?: string) {
   const question = await readAndDeleteSidecar(input.path, QUESTION_PATH, MAX_QUESTION_CHARS);
   const memoryCandidates = repoMemoryEnabled()
     ? await readAndDeleteSidecar(input.path, MEMORY_PATH, MAX_MEMORY_CANDIDATE_CHARS)
     : undefined;
   return {
     artifacts: run.bashLog.map(line => ({ name: 'bash', description: line })),
+    ...(gitRepo ? await collectChangeText(input.path, template, input.skipPrBody) : {}),
     ...(gitRepo ? await uploadChanges(input) : {}),
     ...(question ? { question } : {}),
     ...(memoryCandidates ? { memoryCandidates } : {}),
@@ -242,7 +268,21 @@ export function createSandboxActivities(deps: SandboxActivitiesDeps = {}) {
         }
         try {
           const runner = getRunner();
+          let template: string | undefined;
           const run = await locked(async () => {
+            // Only a coder in a repository can end in a pull request. The template is read before
+            // this agent round runs.
+            let changeRequest: AgentRunInput['changeRequest'];
+            if (writes && (await isGitDirectory(input.path))) {
+              const settings = parseChangeTextEnv();
+              template = input.skipPrBody ? undefined : await resolveTemplate(input.path, input, settings);
+              const { titlePrompt, titleFormat } = settings;
+              changeRequest = {
+                ...(titlePrompt ? { titlePrompt } : {}),
+                ...(titleFormat ? { titleFormat } : {}),
+                ...(template ? { template } : {}),
+              };
+            }
             const refs = await syncReferenceRepos({
               workspaceKey: input.workspaceKey,
               taskId: basename(input.path),
@@ -257,6 +297,7 @@ export function createSandboxActivities(deps: SandboxActivitiesDeps = {}) {
               runKey: input.runKey,
               ...(input.mcpUrl ? { mcpUrl: input.mcpUrl } : {}),
               ...(refs.dir ? { refsDir: refs.dir } : {}),
+              ...(changeRequest ? { changeRequest } : {}),
               ...(input.sessionId ? { sessionId: input.sessionId } : {}),
               maxSeconds: input.maxSeconds,
               signal,
@@ -266,7 +307,7 @@ export function createSandboxActivities(deps: SandboxActivitiesDeps = {}) {
           if (!writes && gitRepo) await assertUnchanged(input.path);
           return {
             summary: truncateHeadTail(run.summary, 2000),
-            ...(writes ? await collectCoderResult(input, run, gitRepo) : { artifacts: [] }),
+            ...(writes ? await collectCoderResult(input, run, gitRepo, template) : { artifacts: [] }),
             ...(run.sessionId ? { sessionId: run.sessionId } : {}),
           };
         } finally {

@@ -128,6 +128,12 @@ export type RunAgentInput = {
   /** Optional lease heartbeat config renewed during agent execution. */
   workspaceLease?: WorkspaceActivityLease;
   maxSeconds: number;
+  /** coder: pull request template from the workflow input. */
+  prTemplate?: string;
+  /** coder: pull request template file in the target repository. */
+  prTemplatePath?: string;
+  /** coder: the run revises an existing PR/MR, whose description stays. Only the title is asked for. */
+  skipPrBody?: boolean;
 };
 
 export type SnapshotWorkspaceInput = {
@@ -189,6 +195,12 @@ export type AgentResult = {
    * Optional so existing activity results keep replaying.
    */
   memoryCandidates?: string;
+  /** coder: text of `.code-agent/pr-title.txt`. */
+  prTitle?: string;
+  /** coder: text of `.code-agent/pr-body.md`. */
+  prBody?: string;
+  /** coder: the template that applies, when the agent wrote no description. */
+  prTemplate?: string;
   /** OpenCode session id observed during this run, for cross-step or snapshot resumption. */
   sessionId?: string;
 };

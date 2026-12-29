@@ -22,6 +22,9 @@ This guide covers `codeAgentWorkflow` inputs, revise mode on existing `code-agen
 | `maxRevisions` | No | `3` (integer `1..10`) | Maximum `code-agent` commits on `targetBranch` ahead of `baseBranch` before waiting for a human. |
 | `approvers` | No | `1..20` `group:<name>` or `user:<name>` refs | Copied into the `ApprovalGroups` search attribute while the run waits for a human. |
 | `humanAnswerTimeoutHours` | No | `12` (`> 0` and `< 24`) | Hours to wait for a human signal before timing out (must stay shorter than the 24-hour workspace garbage collection sweep). |
+| `prTitle` | No | Written by the coder, else the first line of `spec` | Title of the commit and of the pull or merge request. See [Pull request title and description](./connect-a-git-host.md#pull-request-title-and-description). |
+| `prTemplate` | No | Template of the repository or the operator | Description template, at most 16000 characters. |
+| `prTemplatePath` | No | — | Description template file, relative to the root of the repository. `prTemplate` wins over it. |
 
 ## Revise mode
 

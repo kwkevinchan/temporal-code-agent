@@ -2,6 +2,7 @@ import { ApplicationFailure } from '@temporalio/activity';
 import type { PatchStoreBackend, RunStore } from '../../domain/ledger/ports';
 import type { PatchRef } from '../../domain/shared/constants';
 import type { OrchestratorActivities } from '../../usecases/ports/orchestratorActivities';
+import { workflowUrlFor } from '../env-config/changeTextEnv';
 import { isReadable } from '../env-config/repoAllowlistEnv';
 import { branchLinksFor, countAgentRevisions, pushPatch } from '../git-cli/gitCli';
 import type { LlmAuthProvider } from '../llm-client/llmAuth';
@@ -59,10 +60,11 @@ export function createGitAndMemoryActivities({
       return { bundleUrl: `${orchestratorUrl}/bundle/${repo}/${encodeURIComponent(branch)}${query}` };
     },
     /** Fetches the patch from the orchestrator store, verifies its SHA-256, applies it, and pushes a new branch. */
-    async pushAndOpenPR({ patchRef, repo, baseBranch, branch, title, revise }) {
+    async pushAndOpenPR({ patchRef, ...input }) {
       const patch = await readPatch(patchStore, patchRef);
+      const workflowUrl = input.workflowId ? workflowUrlFor(input.workflowId) : undefined;
       // Pushes the branch and opens a PR/MR when GIT_HOST=github|gitlab (SSH fallback returns compareUrl only).
-      const pushed = await pushImpl({ repo, baseBranch, branch, patch, title, ...(revise ? { revise } : {}) });
+      const pushed = await pushImpl({ ...input, patch, ...(workflowUrl ? { workflowUrl } : {}) });
       // Only remove after push succeeds so Temporal activity retries still find the patch.
       await patchStore.remove(patchRef.id).catch(() => {});
       return pushed;

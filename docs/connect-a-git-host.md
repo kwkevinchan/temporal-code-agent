@@ -59,6 +59,36 @@ Before a commit is pushed, these paths are rejected. `GIT_BLOCKED_PATHS` (`git.b
 | GitLab | `.gitlab-ci.yml`, `.gitlab/**` |
 | SSH | GitHub and GitLab lists, both |
 
+## Pull request title and description
+
+A `coder` run that opens a new pull or merge request sets its title and description.
+
+The title is the first of these:
+
+1. The `prTitle` workflow input.
+2. The title the coder writes from its changes, at most 72 characters. `PR_TITLE_PROMPT` and `PR_TITLE_FORMAT` on `sandbox` guide it.
+3. The first line of `spec`, at most 72 characters.
+
+The description template is the first of these:
+
+1. The `prTemplate` workflow input, at most 16000 characters.
+2. The file that the `prTemplatePath` workflow input names, relative to the root of the repository. A path that leaves the repository fails the run with `BadInput`. A missing file is skipped.
+3. A template of the repository, in this order: `.gitlab/merge_request_templates/Default.md` (any letter case), `.github/pull_request_template.md`, `.github/PULL_REQUEST_TEMPLATE.md`, `docs/pull_request_template.md`, `PULL_REQUEST_TEMPLATE.md`.
+4. `PR_DESCRIPTION_TEMPLATE_FILE`, then `PR_DESCRIPTION_TEMPLATE`, on `sandbox`. In the chart, set them with `sandbox.extraEnv`.
+5. A built-in summary.
+
+The coder fills in the template from its changes. The template is passed to it as untrusted data. After verification, these placeholders are replaced. Other `{{...}}` text stays as it is.
+
+| Placeholder | Value |
+|---|---|
+| `{{summary}}` | The final answer of the agent. |
+| `{{diffStat}}` | `git diff --stat` of the committed change. |
+| `{{verification}}` | The verify commands and their results. |
+| `{{workflowId}}` | The workflow id. |
+| `{{workflowUrl}}` | `WORKFLOW_UI_BASE_URL` on `orchestrator` followed by `/<workflowId>`, or the workflow id. |
+
+Secrets are redacted from the title and the description. A revision (`targetBranch`) keeps the existing description and uses the new title for its commit only.
+
 ## Settings
 
 | Setting | Default | Reference |
@@ -68,6 +98,11 @@ Before a commit is pushed, these paths are rejected. `GIT_BLOCKED_PATHS` (`git.b
 | `GIT_WRITABLE_REPOS` | Empty list | [Configuration reference](./configuration.md#environment-variables) |
 | `GIT_READABLE_REPOS` | Empty list | [Configuration reference](./configuration.md#environment-variables) |
 | `GIT_BLOCKED_PATHS` | Empty (built-in CI globs still apply) | [Configuration reference](./configuration.md#environment-variables) |
+| `WORKFLOW_UI_BASE_URL` | Unset | [Configuration reference](./configuration.md#environment-variables) |
+| `PR_TITLE_PROMPT` | Unset | [Configuration reference](./configuration.md#environment-variables) |
+| `PR_TITLE_FORMAT` | Unset | [Configuration reference](./configuration.md#environment-variables) |
+| `PR_DESCRIPTION_TEMPLATE_FILE` | Unset | [Configuration reference](./configuration.md#environment-variables) |
+| `PR_DESCRIPTION_TEMPLATE` | Unset | [Configuration reference](./configuration.md#environment-variables) |
 | `GIT_SSH_KEY_FILE` | Unset outside the chart | [Configuration reference](./configuration.md#environment-variables) |
 | `GITHUB_APP_ID` | Required when `GIT_HOST=github` | [Configuration reference](./configuration.md#environment-variables) |
 | `GITHUB_APP_PRIVATE_KEY_FILE` | Required when `GIT_HOST=github` | [Configuration reference](./configuration.md#environment-variables) |

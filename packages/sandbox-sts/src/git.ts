@@ -1,3 +1,4 @@
+import { PR_BODY_REL, PR_TITLE_REL } from '@temporal-code-agent/core/config';
 import { execFile, spawn } from 'node:child_process';
 import { rm } from 'node:fs/promises';
 import { promisify } from 'node:util';
@@ -16,6 +17,8 @@ const GIT_ENV: NodeJS.ProcessEnv = {
 export const QUESTION_PATH = '.code-agent/question.md';
 /** Candidate learnings the coder may write; kept out of patches and snapshots. */
 export const MEMORY_PATH = '.code-agent/memory.md';
+/** Every file the coder writes for the workflow, never for the repository. */
+export const SIDECAR_PATHS = [QUESTION_PATH, MEMORY_PATH, PR_TITLE_REL, PR_BODY_REL];
 
 export type GitOptions = {
   cwd?: string;
@@ -47,9 +50,10 @@ export async function headCommit(cwd: string): Promise<string> {
 
 /** Stages every change, including untracked files, except the agent's sidecar files. */
 export async function stageAll(options: GitOptions): Promise<void> {
-  await git(['add', '-A', '--', '.', `:(exclude)${QUESTION_PATH}`, `:(exclude)${MEMORY_PATH}`], options);
-  await git(['reset', '-q', 'HEAD', '--', QUESTION_PATH], options).catch(() => undefined);
-  await git(['reset', '-q', 'HEAD', '--', MEMORY_PATH], options).catch(() => undefined);
+  await git(['add', '-A', '--', '.', ...SIDECAR_PATHS.map(path => `:(exclude)${path}`)], options);
+  for (const path of SIDECAR_PATHS) {
+    await git(['reset', '-q', 'HEAD', '--', path], options).catch(() => undefined);
+  }
 }
 
 /** Streams the binary-safe diff of the staged changes. Stopping early kills git. */
