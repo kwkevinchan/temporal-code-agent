@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Add `CODE_AGENT_MAX_TOKENS_PER_ATTEMPT` on `orchestrator` to set the token limit of one attempt of a `codeAgentWorkflow` run: a positive integer or `unlimited`, default `200000`. A `coder` run gets the limit multiplied by `maxVerifyAttempts` — [Configuration reference](./docs/configuration.md#environment-variables).
+
 ### Changed
 
 - Update `examples/backstage/skills/code-agent/SKILL.md` and `docs/revise-and-human-wait.md` so the chat model inspects the `propose_delegation` outcome (`awaiting_confirm`, `auto_approved`, `information_missing`, or failure) instead of always instructing the user to review a confirmation card.

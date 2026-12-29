@@ -1,6 +1,7 @@
 import type { PatchRef, RunKey } from '../../domain/shared/constants';
 import type { VerifiedGrant, VerifyGrantInput } from './grantVerifier';
 import type {
+  BudgetValue,
   DelegationCeilings,
   DelegationFinalResult,
   DelegationResultDeliveryConfig,
@@ -24,6 +25,8 @@ import type { WorkspaceLease, WorkspaceRecord } from '../../domain/workspace/typ
 export type VerifyGrantSettings = {
   upsertSearchAttributes?: boolean;
   delegationCeilings?: DelegationCeilings;
+  /** Omitted when unset, and absent in older histories: the default applies. */
+  codeAgentMaxTokensPerAttempt?: BudgetValue;
 };
 
 export type PushResult = {

@@ -10,7 +10,7 @@ export const DEFAULT_MAX_EXECUTION_MS = 2 * 60 * 60 * 1000;
 /** Accepted instead of a number for every budget of a delegation, in the input and in the settings. */
 export const UNLIMITED = 'unlimited';
 /** The run counters are 32-bit integers, so an unlimited count ends here. */
-const MAX_COUNT = 2_147_483_647;
+export const MAX_COUNT = 2_147_483_647;
 /** An unlimited duration ends after one year, which Temporal timers and run records can hold. */
 const MAX_DURATION_MS = 365 * 24 * 60 * 60 * 1000;
 

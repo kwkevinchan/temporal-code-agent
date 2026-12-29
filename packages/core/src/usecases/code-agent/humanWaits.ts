@@ -69,14 +69,14 @@ export class HumanWaits {
 
   /** The activity sees only ciphertext. With the switch off it does not decrypt. */
   async acceptTicket(ticket: string, verified: boolean): Promise<void> {
-    const { runId, workflowId, requestedBy, maxTokens, ttlSeconds, waitTimeoutSeconds } = this.run;
+    const { runId, workflowId, requestedBy, tokenCeiling, ttlSeconds, waitTimeoutSeconds } = this.run;
     const accepted = await this.run.deps.orchestrator.acceptTicket({
       runId,
       workflowId,
       verified,
       requestedBy,
       ticket,
-      maxTokens,
+      maxTokens: tokenCeiling,
       ttlSeconds: Math.max(ttlSeconds, waitTimeoutSeconds),
     });
     this.ticketAccepted = accepted.accepted === true;
