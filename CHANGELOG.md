@@ -16,6 +16,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Approve a `write_approval` or `repo_access` wait only when the whole `humanAnswer` reply is an approval word. Before, a reply that only started with one approved, so `核准前先問我` or `OK 但是不要` ran the write call. The words `lgtm`, `好`, `可以`, and `沒問題` now approve too. A longer reply such as `yes, go ahead` approved before and is now a rejection: the run continues and the agent gets the reply as the reason.
 - Make `workspaceKey` optional in the input of `codeAgentWorkflow`. When it is omitted, the workflow derives one from its workflow ID. A given value must match `^[a-z0-9][a-z0-9-]{0,62}$`, or the workflow fails with `BadInput`.
 - Update `examples/backstage/skills/code-agent/SKILL.md` and `docs/revise-and-human-wait.md` so the chat model inspects the `propose_delegation` outcome (`awaiting_confirm`, `auto_approved`, `information_missing`, or failure) instead of always instructing the user to review a confirmation card.
+- Write every message of `codeAgentWorkflow` in English: the run summary, the questions of the `revision_limit` and `verify_failed` waits, the retry instructions after a failed verification, the missing patch error, and the omitted-count marker of truncated text (now `... [N characters omitted] ...`). Before, these were in Chinese. If you match the text of a summary or a question, update your patterns. The approval words do not change.
+- Translate `examples/backstage/skills/code-agent/SKILL.md` to English. The Chinese version is now `SKILL.zh-TW.md` in the same directory.
 
 ## [0.2.0] - 2026-12-24
 

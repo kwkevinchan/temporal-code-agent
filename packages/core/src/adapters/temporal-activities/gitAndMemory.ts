@@ -30,7 +30,7 @@ async function readPatch(patchStore: PatchStoreBackend, patchRef: PatchRef): Pro
     const { code, message } = error as NodeJS.ErrnoException;
     if (code === 'ENOENT') {
       throw ApplicationFailure.nonRetryable(
-        `patch ${patchRef.id} 不在 orchestrator 的 patch store（orchestrator 可能重啟過）`,
+        `patch ${patchRef.id} is not in the patch store of the orchestrator (it may have restarted)`,
         'PatchNotFound',
       );
     }

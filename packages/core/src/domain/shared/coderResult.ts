@@ -15,7 +15,7 @@ export type CodeAgentResult = AgentResult & {
  */
 export function noChangesResult(result: AgentResult, usedTokens: number): CodeAgentResult | undefined {
   if (result.patchRef && result.patchRef.bytes > 0) return undefined;
-  const summary = `${result.summary}\n\n沒有變更：coder 沒有改任何檔案，沒有推分支。`;
+  const summary = `${result.summary}\n\nNo changes: the coder changed no files, so no branch was pushed.`;
   return {
     summary: truncateHeadTail(summary, 2000),
     artifacts: result.artifacts,

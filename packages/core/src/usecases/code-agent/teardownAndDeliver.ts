@@ -104,7 +104,7 @@ async function proposeMemory(
     if (memory?.status !== 'committed') return undefined;
     const link = memory.changeUrl ?? memory.branchUrl ?? changeUrl ?? branchUrl;
     return {
-      note: link ? `\n記憶：${link}` : '\n記憶：已追加 commit',
+      note: link ? `\nMemory: ${link}` : '\nMemory: commit added',
       artifact: { name: 'repo-memory', description: link ?? memory.sha ?? 'committed' },
     };
   } catch {
