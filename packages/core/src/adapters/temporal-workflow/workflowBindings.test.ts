@@ -880,6 +880,7 @@ test('coder workflow with targetBranch checks out that branch and pushes a fast-
   assert.equal(sandbox.created.length, 1);
   assert.equal(sandbox.created[0].checkoutBranch, targetBranch);
   assert.equal(sandbox.created[0].baseBranch, 'main');
+  assert.equal(sandbox.executed[0].input.skipPrBody, true);
   assert.equal(calls.pushed.length, 1);
   assert.equal(calls.pushed[0].branch, targetBranch);
   assert.equal(calls.pushed[0].revise, true);

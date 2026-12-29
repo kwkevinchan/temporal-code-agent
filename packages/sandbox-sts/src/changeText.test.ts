@@ -1,7 +1,7 @@
 import { strict as assert } from 'node:assert';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -67,6 +67,28 @@ test('a symlink that leaves the repository is never read', async () => {
     await assert.rejects(resolveTemplate(repo, { prTemplatePath: 'link.md' }, {}), { type: 'BadInput' });
     assert.equal(await resolveTemplate(repo, {}, {}), undefined);
   } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+// Root reads every directory, so this one needs an unprivileged user.
+test('a directory the sandbox may not read does not fail the lookup', { skip: process.getuid?.() === 0 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pr-template-denied-'));
+  const repo = join(root, 'repo');
+  write(root, 'secret/t.md', 'secret');
+  write(repo, 'locked/t.md', 'locked');
+  mkdirSync(join(repo, '.github'));
+  symlinkSync(join(root, 'secret'), join(repo, 'dirlink'));
+  symlinkSync(join(root, 'secret/t.md'), join(repo, '.github/pull_request_template.md'));
+  chmodSync(join(root, 'secret'), 0o000);
+  chmodSync(join(repo, 'locked'), 0o000);
+  try {
+    await assert.rejects(resolveTemplate(repo, { prTemplatePath: 'dirlink/t.md' }, {}), { type: 'BadInput' });
+    assert.equal(await resolveTemplate(repo, { prTemplatePath: 'locked/t.md' }, { template: 'next' }), 'next');
+    assert.equal(await resolveTemplate(repo, {}, {}), undefined);
+  } finally {
+    chmodSync(join(root, 'secret'), 0o700);
+    chmodSync(join(repo, 'locked'), 0o700);
     await rm(root, { recursive: true, force: true });
   }
 });
@@ -143,6 +165,15 @@ test('runAgent returns the pull request text of the coder and keeps its files ou
     const second = await acts.runAgent(input);
     assert.equal(second.prBody, undefined);
     assert.equal(second.prTemplate, '## What');
+
+    // A revision asks for the title only.
+    writesBody = true;
+    const revision = await acts.runAgent({ ...input, skipPrBody: true });
+    assert.deepEqual(seen[2].changeRequest, {});
+    assert.equal(revision.prTitle, 'Add new.txt More words');
+    assert.equal(revision.prBody, undefined);
+    assert.equal(revision.prTemplate, undefined);
+    assert.throws(() => readFileSync(join(workdir, '.code-agent/pr-body.md')), { code: 'ENOENT' });
   } finally {
     server.close();
     await rm(root, { recursive: true, force: true });

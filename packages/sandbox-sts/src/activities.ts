@@ -65,12 +65,12 @@ async function takeChangeSidecar(workdir: string, rel: string, maxChars: number)
 }
 
 /** The pull request text the coder wrote, or the template that stands in for a missing description. */
-async function collectChangeText(workdir: string, template: string | undefined) {
+async function collectChangeText(workdir: string, template: string | undefined, skipPrBody?: boolean) {
   const prTitle = shortTitle((await takeChangeSidecar(workdir, PR_TITLE_REL, MAX_PR_BODY_CHARS)) ?? '');
   const prBody = await takeChangeSidecar(workdir, PR_BODY_REL, MAX_PR_BODY_CHARS);
   return {
     ...(prTitle ? { prTitle } : {}),
-    ...(prBody ? { prBody } : template ? { prTemplate: template } : {}),
+    ...(skipPrBody ? {} : prBody ? { prBody } : template ? { prTemplate: template } : {}),
   };
 }
 
@@ -144,7 +144,7 @@ async function collectCoderResult(input: RunAgentInput, run: AgentRunResult, git
     : undefined;
   return {
     artifacts: run.bashLog.map(line => ({ name: 'bash', description: line })),
-    ...(gitRepo ? await collectChangeText(input.path, template) : {}),
+    ...(gitRepo ? await collectChangeText(input.path, template, input.skipPrBody) : {}),
     ...(gitRepo ? await uploadChanges(input) : {}),
     ...(question ? { question } : {}),
     ...(memoryCandidates ? { memoryCandidates } : {}),
@@ -275,7 +275,7 @@ export function createSandboxActivities(deps: SandboxActivitiesDeps = {}) {
             let changeRequest: AgentRunInput['changeRequest'];
             if (writes && (await isGitDirectory(input.path))) {
               const settings = parseChangeTextEnv();
-              template = await resolveTemplate(input.path, input, settings);
+              template = input.skipPrBody ? undefined : await resolveTemplate(input.path, input, settings);
               const { titlePrompt, titleFormat } = settings;
               changeRequest = {
                 ...(titlePrompt ? { titlePrompt } : {}),

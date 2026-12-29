@@ -6,12 +6,25 @@ import {
   type ChangeTextSettings,
 } from '@temporal-code-agent/core/config';
 import { truncateHeadTail } from '@temporal-code-agent/core/truncate';
-import { readdir, readFile, realpath, stat } from 'node:fs/promises';
+import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { join, sep } from 'node:path';
 
 const MISSING_CODES = new Set(['ENOENT', 'ENOTDIR', 'ELOOP', 'ENAMETOOLONG', 'EISDIR']);
+const DENIED_CODES = new Set(['EACCES', 'EPERM']);
 
 export type ContainedFile = { status: 'ok'; text: string } | { status: 'missing' | 'outside' };
+
+/** Stops at the first symlink of the path, so it never looks behind one. */
+async function passesThroughSymlink(workdir: string, rel: string): Promise<boolean> {
+  let path = workdir;
+  for (const part of rel.split('/')) {
+    path = join(path, part);
+    const info = await lstat(path).catch(() => undefined);
+    if (!info) return false;
+    if (info.isSymbolicLink()) return true;
+  }
+  return false;
+}
 
 /** Reads a regular file of the worktree. A symlink that leaves the worktree is `outside` and is not read. */
 export async function readContainedFile(workdir: string, rel: string): Promise<ContainedFile> {
@@ -22,7 +35,10 @@ export async function readContainedFile(workdir: string, rel: string): Promise<C
     if (!(await stat(target)).isFile()) return { status: 'missing' };
     return { status: 'ok', text: await readFile(target, 'utf8') };
   } catch (error) {
-    if (MISSING_CODES.has((error as NodeJS.ErrnoException).code ?? '')) return { status: 'missing' };
+    const code = (error as NodeJS.ErrnoException).code ?? '';
+    if (MISSING_CODES.has(code)) return { status: 'missing' };
+    // A link into a directory that the sandbox may not read is not a reason to retry the run.
+    if (DENIED_CODES.has(code)) return { status: (await passesThroughSymlink(workdir, rel)) ? 'outside' : 'missing' };
     throw error;
   }
 }

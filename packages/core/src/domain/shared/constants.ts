@@ -132,6 +132,8 @@ export type RunAgentInput = {
   prTemplate?: string;
   /** coder: pull request template file in the target repository. */
   prTemplatePath?: string;
+  /** coder: the run revises an existing PR/MR, whose description stays. Only the title is asked for. */
+  skipPrBody?: boolean;
 };
 
 export type SnapshotWorkspaceInput = {

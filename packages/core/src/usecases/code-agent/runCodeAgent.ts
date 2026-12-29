@@ -205,8 +205,13 @@ async function runAgentRound(run: CodeAgentRun, handle: SandboxHandle, spec: str
     ...(mcpUrl ? { mcpUrl } : {}),
     ...(sessionId ? { sessionId } : {}),
     ...(workspace.delegated ? { expectExistingWorktree: true } : {}),
-    ...(input.prTemplate ? { prTemplate: input.prTemplate } : {}),
-    ...(input.prTemplatePath ? { prTemplatePath: input.prTemplatePath } : {}),
+    // A revision keeps the description of its PR/MR, so no template goes to the sandbox.
+    ...(input.targetBranch
+      ? { skipPrBody: true }
+      : {
+          ...(input.prTemplate ? { prTemplate: input.prTemplate } : {}),
+          ...(input.prTemplatePath ? { prTemplatePath: input.prTemplatePath } : {}),
+        }),
     ...(lease ? { workspaceLease: lease } : {}),
     maxSeconds: 40 * 60,
   });

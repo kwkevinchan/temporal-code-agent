@@ -77,12 +77,24 @@ test('pushPatch fills the description after the change is staged, redacts it, an
     assert.match(opened[0].body!, /^Changed \[REDACTED\]\n app\.txt \| 2 \+-\n 1 file changed/);
     assert.match(opened[0].body!, /- `npm test`: passed\nwf-1 wf-1 \{\{keep\}\}$/);
 
+    // Tokens are also recognised by their shape.
+    const jwt = `eyJ${'a'.repeat(10)}.${'b'.repeat(10)}.${'c'.repeat(10)}`;
+    const tokens = `ghp_${'x'.repeat(36)} sk-${'y'.repeat(24)} ${jwt} Bearer ${'z'.repeat(20)}`;
+    await pushPatch(
+      { ...target, branch: 'code-agent/c', patch: patchFor('two-b\n'), title: tokens, body: tokens },
+      options,
+    );
+    const shaped = '[redacted] [redacted] [redacted] Bearer [redacted]';
+    assert.equal(opened[1].title, shaped);
+    assert.equal(opened[1].body, shaped);
+    assert.equal(subject('code-agent/c'), shaped);
+
     // Without a template the built-in description applies.
     await pushPatch(
       { ...target, branch: 'code-agent/b', patch: patchFor('three\n'), title: 'T', workflowUrl: 'https://ui/wf-2' },
       options,
     );
-    assert.match(opened[1].body!, /## Summary[\s\S]*app\.txt[\s\S]*## Verification[\s\S]*https:\/\/ui\/wf-2/);
+    assert.match(opened[2].body!, /## Summary[\s\S]*app\.txt[\s\S]*## Verification[\s\S]*https:\/\/ui\/wf-2/);
 
     await pushPatch(
       {
@@ -95,7 +107,7 @@ test('pushPatch fills the description after the change is staged, redacts it, an
       },
       options,
     );
-    assert.equal(opened.length, 2);
+    assert.equal(opened.length, 3);
     assert.equal(subject('code-agent/a'), 'Revised [REDACTED]');
   } finally {
     if (saved === undefined) delete process.env.GIT_ALLOWED_REPOS;
