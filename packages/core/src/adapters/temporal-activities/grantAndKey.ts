@@ -3,7 +3,7 @@ import type { McpCallLogStore, RepoGrantStore, RunStore } from '../../domain/led
 import type { GrantVerifier, VerifiedGrant, VerifyGrantInput } from '../../usecases/ports/grantVerifier';
 import type { IssueRunKeyArgs, OrchestratorActivities, VerifyGrantSettings } from '../../usecases/ports/orchestratorActivities';
 import { parseUpsertSearchAttributes } from '../env-config/configEntry';
-import { parseDelegationCeilings } from '../env-config/delegationEnv';
+import { parseCodeAgentMaxTokensPerAttempt, parseDelegationCeilings } from '../env-config/delegationEnv';
 import { repoAccessEnabled } from '../env-config/repoAllowlistEnv';
 import type { LlmProxy } from '../http/orchestratorHttpServer';
 import { resolveRunUpstreams, servableUpstreams, type McpRuntime } from '../mcp/config';
@@ -26,6 +26,7 @@ export type VerifyGrantActivityDeps = {
 export function createVerifyGrantActivity(deps: VerifyGrantActivityDeps) {
   const env = deps.env ?? process.env;
   const delegationCeilings = parseDelegationCeilings(env);
+  const codeAgentMaxTokensPerAttempt = parseCodeAgentMaxTokensPerAttempt(env);
   return async function verifyGrant(
     args: VerifyGrantInput,
   ): Promise<VerifiedGrant & VerifyGrantSettings> {
@@ -38,11 +39,12 @@ export function createVerifyGrantActivity(deps: VerifyGrantActivityDeps) {
     // cannot catch a failed upsert of an unregistered attribute, so operators turn
     // this off with UPSERT_SEARCH_ATTRIBUTES=false.
     const upsert = parseUpsertSearchAttributes(env.UPSERT_SEARCH_ATTRIBUTES);
-    if (upsert && !delegationCeilings) return result;
+    if (upsert && !delegationCeilings && codeAgentMaxTokensPerAttempt === undefined) return result;
     return {
       ...result,
       ...(upsert ? {} : { upsertSearchAttributes: false }),
       ...(delegationCeilings ? { delegationCeilings } : {}),
+      ...(codeAgentMaxTokensPerAttempt !== undefined ? { codeAgentMaxTokensPerAttempt } : {}),
     };
   };
 }

@@ -22,7 +22,7 @@ Confirm a delegation plan in AI Chat. AI Chat starts `delegationWorkflow`. It do
 
 ### CI and the CLI
 
-GitHub Actions, GitLab CI, and `temporal workflow start --type codeAgentWorkflow --task-queue code-agent` start `codeAgentWorkflow` directly. Pass one JSON object. Required fields are `role` (`researcher` or `coder`), `workspaceKey`, `repo`, `baseBranch`, and `spec`, except a scratch workspace, which can omit `repo` and `baseBranch`.
+GitHub Actions, GitLab CI, and `temporal workflow start --type codeAgentWorkflow --task-queue code-agent` start `codeAgentWorkflow` directly. Pass one JSON object. Required fields are `role` (`researcher` or `coder`), `repo`, `baseBranch`, and `spec`, except a scratch workspace, which can omit `repo` and `baseBranch`. `workspaceKey` is optional: without it, the workflow derives one from its workflow ID.
 
 Full commands are in the [local quick start](./quick-start.md) and in [Install on Kubernetes](./install-kubernetes.md#8-run-the-first-task). Those deployments set `grant.allowUnverifiedRuns: true` or provide `grant.existingSecret`. A missing grant fails the workflow immediately with `InvalidGrant`.
 

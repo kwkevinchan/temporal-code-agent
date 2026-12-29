@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { ActivityFailure, ApplicationFailure, TimeoutFailure, type SearchAttributes } from '@temporalio/workflow';
 import { MAX_SANDBOX_RETRIES, runCodeAgentWorkflow, type CodeAgentWorkflowDeps } from './codeAgentEntry';
 import type { PatchRef } from '../../domain/shared/constants';
-import { readInput } from '../../domain/contracts/input';
+import { readInput as readWorkflowInput } from '../../domain/contracts/input';
 import type {
   AcceptTicketArgs,
   AcceptTicketResult,
@@ -12,10 +12,14 @@ import type {
   PendingWriteApprovals,
   ReauthStatus,
 } from '../temporal-activities';
+import type { VerifyGrantSettings } from '../../usecases/ports/orchestratorActivities';
 import type { VerifiedGrant, VerifyGrantInput } from '../../usecases/ports/grantVerifier';
 import { FakeSandboxProvider } from '../sandbox-fake/fakeProvider';
+import { CodeAgentRun } from '../../usecases/code-agent/runState';
 import type { PendingQuestion, PendingReauth } from '../../usecases/code-agent/waitLoop';
 import type { WaitRuntime } from '../../usecases/ports/workflowRuntime';
+
+const readInput = (args: unknown[]) => readWorkflowInput(args, 'wf-test');
 
 type WaitAction =
   | { type: 'timeout' }
@@ -148,7 +152,7 @@ function makeDeps(
   sandboxProvider: CodeAgentWorkflowDeps['sandboxProvider'],
   options: {
     verifyGrantError?: Error;
-    verifyGrantResult?: (VerifiedGrant & { upsertSearchAttributes?: boolean }) | undefined;
+    verifyGrantResult?: (VerifiedGrant & VerifyGrantSettings) | undefined;
     mcpUrl?: string;
     pushedFiles?: string[];
     changeUrl?: string;
@@ -2320,4 +2324,49 @@ test('child workflow cancellation revokes the run key, kills the sandbox, and cl
   assert.ok(events.includes('revokeRunKey'), 'run key must be revoked on cancellation');
   const lastUpsert = runtime.upserts[runtime.upserts.length - 1];
   assert.deepEqual(lastUpsert, { ApprovalPending: [false], ApprovalGroups: [] });
+});
+
+/** The key limits of one run. Without a setting this is what a history recorded before the setting replays. */
+async function issuedTokenLimits(
+  role: 'coder' | 'researcher',
+  settings: VerifyGrantSettings,
+  usedBeforeWait = 4321,
+): Promise<number[]> {
+  const sandbox = new FakeSandboxProvider({
+    execResult: (_handle, _input, call) =>
+      call === 1 ? { summary: 'asked', artifacts: [], question: 'need input' } : { summary: 'done', artifacts: [] },
+  });
+  const { deps, calls } = makeDeps(sandbox, {
+    verifyGrantResult: { verified: false, ...settings },
+    revokeUsedTokens: [usedBeforeWait],
+    wait: { actions: [{ type: 'answer', answer: 'go on' }] },
+  });
+  await runCodeAgentWorkflow([{ ...baseCoderInput, role }], deps);
+  return calls.issued.map(args => args.maxTokens);
+}
+
+test('the token limit of a code agent run follows the per-attempt setting, with 200,000 as the default', async () => {
+  assert.equal((await issuedTokenLimits('researcher', {}))[0], 200_000);
+  assert.equal((await issuedTokenLimits('coder', {}))[0], 600_000);
+  const raised = { codeAgentMaxTokensPerAttempt: 500_000 };
+  assert.equal((await issuedTokenLimits('researcher', raised))[0], 500_000);
+  assert.equal((await issuedTokenLimits('coder', raised))[0], 1_500_000);
+});
+
+test('an unlimited token limit ends at the largest run counter and keeps the zero-token snapshot key', async () => {
+  const unlimited = { codeAgentMaxTokensPerAttempt: 'unlimited' as const };
+  // The coder asks after its round, so the second key is issued with what is left.
+  assert.deepEqual(await issuedTokenLimits('coder', unlimited, 5_000_000), [2_147_483_647, 2_142_483_647]);
+
+  const { deps, calls, runtime } = makeDeps(new FakeSandboxProvider({}));
+  const run = new CodeAgentRun(
+    readInput([baseCoderInput]),
+    deps,
+    runtime,
+    { verified: false, ...unlimited },
+    deps.workflowInfo(),
+  );
+  assert.equal(run.maxTokens, 'unlimited');
+  await run.keys.forSnapshot();
+  assert.equal(calls.issued[0].maxTokens, 0);
 });

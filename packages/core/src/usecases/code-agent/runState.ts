@@ -1,13 +1,16 @@
 import type { CodeAgentInput } from '../../domain/contracts/input';
+import { UNLIMITED, type BudgetValue } from '../../domain/delegation/types';
 import {
+  DEFAULT_CODE_AGENT_MAX_TOKENS_PER_ATTEMPT,
   DEFAULT_HUMAN_ANSWER_TIMEOUT_HOURS,
   DEFAULT_MAX_VERIFY_ATTEMPTS,
+  MAX_RUN_COUNT,
   type AgentResult,
   type VerifyResult,
 } from '../../domain/shared/constants';
 import type { CodeAgentResult } from '../../domain/shared/coderResult';
 import type { VerifiedGrant } from '../ports/grantVerifier';
-import type { OrchestratorActivities } from '../ports/orchestratorActivities';
+import type { OrchestratorActivities, VerifyGrantSettings } from '../ports/orchestratorActivities';
 import type { SandboxHandle, SandboxProvider } from '../ports/sandboxProvider';
 import type { WaitRuntime } from '../ports/workflowRuntime';
 import { RunKeys } from './runKeys';
@@ -60,7 +63,7 @@ export class CodeAgentRun {
   /** The verified initiator. Null when the grant was not verified. */
   readonly requestedBy: string | null;
   readonly checkoutBranch: string;
-  readonly maxTokens: number;
+  readonly maxTokens: BudgetValue;
   readonly ttlSeconds: number;
   readonly waitTimeoutMs: number;
   readonly keys: RunKeys;
@@ -89,7 +92,7 @@ export class CodeAgentRun {
     readonly input: CodeAgentInput,
     readonly deps: CodeAgentWorkflowDeps,
     readonly runtime: WaitRuntime,
-    grant: VerifiedGrant,
+    grant: VerifiedGrant & VerifyGrantSettings,
     info: { workflowId: string; runId: string },
   ) {
     this.coder = input.role === 'coder';
@@ -100,7 +103,9 @@ export class CodeAgentRun {
     this.taskId = info.runId.replace(/-/g, '').slice(-12).toLowerCase();
     this.requestedBy = grant.verified ? grant.requestedBy : null;
     this.checkoutBranch = this.coder && input.targetBranch ? input.targetBranch : input.baseBranch;
-    this.maxTokens = this.coder ? 200_000 * this.maxAttempts : 200_000;
+    const perAttempt = grant.codeAgentMaxTokensPerAttempt ?? DEFAULT_CODE_AGENT_MAX_TOKENS_PER_ATTEMPT;
+    this.maxTokens =
+      perAttempt === UNLIMITED ? UNLIMITED : Math.min(perAttempt * (this.coder ? this.maxAttempts : 1), MAX_RUN_COUNT);
     // The TTL covers every failover attempt, because each one restarts the verify rounds.
     // The token budget is shared across them, and the final revoke ends the key at once.
     this.ttlSeconds =
@@ -111,7 +116,7 @@ export class CodeAgentRun {
       {
         runId: this.runId,
         ttlSeconds: this.ttlSeconds,
-        maxTokens: this.maxTokens,
+        maxTokens: this.tokenCeiling,
         // The initiator comes only from a verified grant; the input on its own is never trusted.
         mcp: { verified: grant.verified, requestedBy: this.requestedBy },
       },
@@ -119,6 +124,11 @@ export class CodeAgentRun {
     );
     this.workspace = new WorkspaceSession(input, deps.orchestrator, this.waitTimeoutMs);
     this.spec = input.spec;
+  }
+
+  /** The limit for the run key. As in a delegation, `unlimited` ends at the largest count of a run counter. */
+  get tokenCeiling(): number {
+    return this.maxTokens === UNLIMITED ? MAX_RUN_COUNT : this.maxTokens;
   }
 
   get waitTimeoutSeconds(): number {

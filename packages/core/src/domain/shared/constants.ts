@@ -162,6 +162,10 @@ export type SnapshotWorkspaceResult = {
   createdAt: number;
 };
 
+/** Token limit of one attempt of a code agent run, unless CODE_AGENT_MAX_TOKENS_PER_ATTEMPT sets another one. */
+export const DEFAULT_CODE_AGENT_MAX_TOKENS_PER_ATTEMPT = 200_000;
+/** The run counters are 32-bit integers, so an unlimited count ends here. */
+export const MAX_RUN_COUNT = 2_147_483_647;
 export const DEFAULT_MAX_VERIFY_ATTEMPTS = 3;
 export const DEFAULT_MAX_REVISIONS = 3;
 

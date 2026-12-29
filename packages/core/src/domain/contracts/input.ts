@@ -5,7 +5,7 @@ import {
   MAX_SPEC_CHARS,
   type AgentRole,
 } from '../shared/constants';
-import { BRANCH_RE, isAgentBranch } from '../shared/repoPath';
+import { BRANCH_RE, isAgentBranch, sha256Hex } from '../shared/repoPath';
 import { truncateHeadTail } from '../shared/truncate';
 import { isWorkspaceId, isWorkspaceLeaseId, type WorkspaceRunInput } from '../workspace/types';
 
@@ -29,6 +29,7 @@ export type DelegationEnvelope = {
 
 export type CodeAgentInput = {
   role: AgentRole;
+  /** Optional in the workflow input: `readInput` derives it from the workflow ID when it is omitted. */
   workspaceKey: string;
   /** Target repository; empty string when running in scratch-only mode (`workspace.scratch: true`). */
   repo: string;
@@ -64,10 +65,34 @@ export type CodeAgentInput = {
   prTemplatePath?: string;
 };
 
-const REQUIRED_FIELDS = ['role', 'workspaceKey', 'spec'] as const;
+const REQUIRED_FIELDS = ['role', 'spec'] as const;
 const REPO_FIELDS = ['repo', 'baseBranch'] as const;
 const MAX_ALLOWED_VERIFY_ATTEMPTS = 10;
 const MAX_ALLOWED_REVISIONS = 10;
+const WORKSPACE_KEY_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
+const MAX_WORKSPACE_KEY_CHARS = 63;
+const WORKSPACE_KEY_HASH_CHARS = 8;
+
+/** Uses only the workflow ID, so that a replay gets the same key. */
+function deriveWorkspaceKey(workflowId: string): string {
+  const slug = workflowId
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/-{2,}/g, '-')
+    .replace(/^-|-$/g, '');
+  const hash = () => sha256Hex(workflowId).slice(0, WORKSPACE_KEY_HASH_CHARS);
+  if (!slug) return `wf-${hash()}`;
+  if (slug.length <= MAX_WORKSPACE_KEY_CHARS) return slug;
+  // The hash keeps long IDs with the same prefix apart.
+  return `${slug.slice(0, MAX_WORKSPACE_KEY_CHARS - WORKSPACE_KEY_HASH_CHARS - 1)}-${hash()}`;
+}
+
+function parseWorkspaceKey(value: unknown): string {
+  if (typeof value !== 'string' || !WORKSPACE_KEY_RE.test(value)) {
+    throw new Error(`workspaceKey must match ${WORKSPACE_KEY_RE.source}`);
+  }
+  return value;
+}
 
 function optional<T>(value: unknown, parse: (value: unknown) => T): T | undefined {
   if (value === undefined) return undefined;
@@ -170,7 +195,7 @@ function parseWorkspaceInput(value: unknown): WorkspaceRunInput {
 /**
  * Validates and normalizes the structured workflow input object (`args[0]`).
  */
-export function readInput(args: unknown[]): CodeAgentInput {
+export function readInput(args: unknown[], workflowId: string): CodeAgentInput {
   const body = asPlainObject(args[0], 'The workflow input must be a JSON object.');
   const workspace = optional(body.workspace, parseWorkspaceInput);
   const scratchOnly = workspace?.scratch === true && !body.repo && !body.baseBranch;
@@ -181,6 +206,7 @@ export function readInput(args: unknown[]): CodeAgentInput {
     body.role === 'researcher' || body.role === 'coder' ? body.role : undefined;
   if (role === undefined) throw new Error('role must be "researcher" or "coder"');
 
+  const workspaceKey = optional(body.workspaceKey, parseWorkspaceKey) ?? deriveWorkspaceKey(workflowId);
   const delegation = optional(body.delegation, parseDelegation);
   const verifyCommands = optional(body.verifyCommands, value => {
     if (
@@ -259,7 +285,7 @@ export function readInput(args: unknown[]): CodeAgentInput {
 
   return {
     role,
-    workspaceKey: body.workspaceKey as string,
+    workspaceKey,
     repo: typeof body.repo === 'string' ? body.repo : '',
     baseBranch: typeof body.baseBranch === 'string' ? body.baseBranch : '',
     spec,

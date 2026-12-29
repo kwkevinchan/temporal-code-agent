@@ -172,7 +172,7 @@ test('delegation.contract.json v1.0.0 validates execute inputs and outputs', () 
 
 test('readInput enforces required fields, scratch exemptions, branch rules, and numeric bounds', () => {
   assert.throws(() => readInput([null]), /must be a JSON object/);
-  assert.throws(() => readInput([{}]), /Missing input: role, workspaceKey, spec, repo, baseBranch/);
+  assert.throws(() => readInput([{}]), /Missing input: role, spec, repo, baseBranch/);
 
   // Scratch mode exempts repo and baseBranch
   const scratch = readInput([

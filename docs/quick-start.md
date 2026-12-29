@@ -48,7 +48,7 @@ Wait until the orchestrator logs `LLM proxy on :8080` and the sandbox worker is 
 
 ## Run a researcher task
 
-The orchestrator worker registers workflow type `codeAgentWorkflow` on task queue `code-agent` (constant `ORCHESTRATOR_QUEUE`). Input is a JSON object. Required fields are `role`, `workspaceKey`, `spec`, `repo`, and `baseBranch` (`role` must be `"researcher"` or `"coder"`).
+The orchestrator worker registers workflow type `codeAgentWorkflow` on task queue `code-agent` (constant `ORCHESTRATOR_QUEUE`). Input is a JSON object. Required fields are `role`, `spec`, `repo`, and `baseBranch` (`role` must be `"researcher"` or `"coder"`). `workspaceKey` is optional.
 
 Compose publishes only port `8233` (the UI) to the host; the gRPC frontend listens on `7233` inside the `temporal` container. Run the `temporal` CLI inside that container from a second terminal:
 

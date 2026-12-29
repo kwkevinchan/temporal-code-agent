@@ -29,9 +29,9 @@ test('placeholders are replaced once, as plain text, and others stay', () => {
 test('readInput refuses a template path that leaves the repository and a template that is too long', () => {
   const base = { role: 'coder', workspaceKey: 'w', repo: 'o/r', baseBranch: 'main', spec: 's' };
   for (const prTemplatePath of ['../secret.md', 'docs/../../secret.md', '/etc/passwd', 'a\0b']) {
-    assert.throws(() => readInput([{ ...base, prTemplatePath }]), /prTemplatePath must be a relative path/);
+    assert.throws(() => readInput([{ ...base, prTemplatePath }], 'wf'), /prTemplatePath must be a relative path/);
   }
-  assert.throws(() => readInput([{ ...base, prTemplate: 'x'.repeat(16_001) }]), /at most 16000/);
-  const read = readInput([{ ...base, prTitle: 'T', prTemplate: '# {{summary}}', prTemplatePath: 'docs/a..b.md' }]);
+  assert.throws(() => readInput([{ ...base, prTemplate: 'x'.repeat(16_001) }], 'wf'), /at most 16000/);
+  const read = readInput([{ ...base, prTitle: 'T', prTemplate: '# {{summary}}', prTemplatePath: 'docs/a..b.md' }], 'wf');
   assert.deepEqual([read.prTitle, read.prTemplate, read.prTemplatePath], ['T', '# {{summary}}', 'docs/a..b.md']);
 });
