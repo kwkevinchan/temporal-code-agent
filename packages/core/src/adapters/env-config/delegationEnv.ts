@@ -45,6 +45,14 @@ export function parseDelegationCeilings(env: NodeJS.ProcessEnv = process.env): D
   return Object.keys(ceilings).length > 0 ? ceilings : undefined;
 }
 
+/**
+ * The token limit of one attempt of a code agent run, in the format of `DELEGATION_MAX_TOKENS`.
+ * Undefined when the setting is unset, so the default applies.
+ */
+export function parseCodeAgentMaxTokensPerAttempt(env: NodeJS.ProcessEnv = process.env): BudgetValue | undefined {
+  return parseBudget(env.CODE_AGENT_MAX_TOKENS_PER_ATTEMPT, 'CODE_AGENT_MAX_TOKENS_PER_ATTEMPT');
+}
+
 function parseBudget(value: string | undefined, name: string): BudgetValue | undefined {
   const raw = value?.trim();
   if (!raw) return undefined;

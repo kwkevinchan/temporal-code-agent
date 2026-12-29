@@ -14,7 +14,7 @@ Validate every workflow input and runtime configuration deterministically before
 1. **Workflow Input and JSON Schema Contracts**
    - **Behavior**:
      - `readInput` accepts a single structured object input (rejecting non-objects and legacy JSON-encoded strings).
-     - `role` must be `'researcher'` or `'coder'`; `workspaceKey` must match `^[a-z0-9][a-z0-9-]{0,62}$`; `spec` is truncated via `truncateHeadTail` to `MAX_SPEC_CHARS` (`32000` Unicode code points).
+     - `role` must be `'researcher'` or `'coder'`; `workspaceKey` is optional, must match `^[a-z0-9][a-z0-9-]{0,62}$` when given, and is otherwise derived from the workflow ID; `spec` is truncated via `truncateHeadTail` to `MAX_SPEC_CHARS` (`32000` Unicode code points).
      - `repo` and `baseBranch` are required unless `workspace.scratch === true` (in which case omitted `repo`/`baseBranch` normalize to `''`).
      - `targetBranch`, when provided, must match `^code-agent/` and `BRANCH_RE` (without `..`), and `baseBranch` must not itself be a `code-agent/*` branch (`readInput` currently validates `isAgentBranch` + `BRANCH_RE` and accepts `code-agent/memory`, while `pushPatch` and `proposeRepoMemory` separately guard `^code-agent/memory(?:$|[-/])`).
      - `maxVerifyAttempts` and `maxRevisions` accept integers in `1..10` (default `3`); `humanAnswerTimeoutHours` must be `> 0` and `< 24` (default `12`); `approvers` accepts `1..20` entries matching `^(group|user):.+$`.
