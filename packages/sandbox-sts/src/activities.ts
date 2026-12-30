@@ -31,6 +31,7 @@ import { readContainedFile, resolveTemplate } from './changeText';
 import { withLock } from './fileLock';
 import { MEMORY_PATH, QUESTION_PATH, isGitDirectory } from './git';
 import { createAgentRunner } from './openCodeRunner';
+import { hasHeldConfig, restoreProjectConfig } from './projectConfig';
 import { startLeaseHeartbeat, uploadPatchFile, uploadSnapshotArchive } from './orchestratorHttp';
 import { lockFile } from './paths';
 import { syncReferenceRepos } from './refRepos';
@@ -184,7 +185,10 @@ export function createSandboxActivities(deps: SandboxActivitiesDeps = {}) {
     const stopHeartbeat = startHeartbeat(context, phase, heartbeatMs, input.workspaceLease);
     try {
       await ensureWorktreeExists(input.path);
-      return await step(fn => withLock(resolveLockFile(input.workspaceKey), fn, signal), signal);
+      const locked = <R>(fn: () => Promise<R>) => withLock(resolveLockFile(input.workspaceKey), fn, signal);
+      // A read-only run that was cut off can leave files aside. No step may see them as deleted.
+      if (await hasHeldConfig(input.path)) await locked(() => restoreProjectConfig(input.path));
+      return await step(locked, signal);
     } finally {
       stopHeartbeat();
       await touch(input.path).catch(() => {});

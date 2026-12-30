@@ -90,6 +90,8 @@ jobs:
           done
           hardened -v "$PWD/packages/sandbox-sts/scripts:/check:ro" temporal-code-agent-sandbox:smoke \
             node /check/check-tool-call-metadata.mjs
+          hardened -v "$PWD/packages/sandbox-sts/scripts:/check:ro" temporal-code-agent-sandbox:smoke \
+            node /check/check-project-config.mjs
           hardened temporal-code-agent-orchestrator:smoke ssh -V
           set +e
           ORCH_OUT=$(hardened temporal-code-agent-orchestrator:smoke 2>&1)

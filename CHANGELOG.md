@@ -18,6 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Stop OpenCode from taking its configuration from the repository in the work directory, so that a `researcher` run is read-only as documented. OpenCode also no longer puts the `AGENTS.md` or `CLAUDE.md` of the repository into the prompt — [Workspaces](./docs/workspaces.md#project-configuration-of-opencode).
 - Give each push of `orchestrator` its own Git worktree, run pushes to the same branch one after the other within one replica, keep the process running when `git` exits before it reads its input, and check `GIT_BLOCKED_PATHS` again on the commit that is pushed.
 - Enforce the token limit of a run across concurrent requests of the LLM proxy. The proxy books the `max_tokens` of a request before it forwards it, so a request can now be refused with `403 token_limit_reached` while another request of the same run still holds the rest of the limit.
 - Limit the LLM proxy to 4 concurrent requests per run key and orchestrator replica (`429 too_many_requests`) and to 8 MiB per request (`413 request_too_large`), send `n` as `1`, and apply the output token cap to `max_completion_tokens` too.
