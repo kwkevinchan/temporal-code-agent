@@ -75,7 +75,12 @@ spec:
             - { name: tmp, mountPath: /tmp }
       volumes:
         - name: tmp
+          {{- with .Values.sandbox.tmpSizeLimit }}
+          emptyDir:
+            sizeLimit: {{ . | quote }}
+          {{- else }}
           emptyDir: {}
+          {{- end }}
       {{- with .Values.sandbox.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

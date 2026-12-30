@@ -8,7 +8,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Add the Helm value `sandbox.tmpSizeLimit` to limit the size of `/tmp` on a sandbox pod. It is empty by default.
+
 - Show the input of a `workflow` step that waits for approval. `waitingForApproval` of `delegationStatus` has `input` (secrets redacted), `inputHash`, and `selfAdded`. `approveStep` takes an optional `inputHash` and rejects a value that does not match — [Delegation](./docs/delegation.md#temporal-updates-and-queries).
+
+### Changed
+
+- The Helm chart sets resource limits on each sandbox pod by default: cpu `2` and memory `4Gi`. If your `sandbox.resources.requests` are higher, set higher limits too, or Kubernetes rejects the pod. A run that needs more memory than the limit is stopped by Kubernetes.
 
 ### Fixed
 

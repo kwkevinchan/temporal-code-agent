@@ -113,6 +113,11 @@ sandbox:
   replicas: 1
   resources:
     requests: { cpu: '1', memory: 1Gi }
+    # Raise a limit together with a request that would pass it.
+    limits: { cpu: '2', memory: 4Gi }
+  # Size limit of the /tmp emptyDir of a sandbox pod, for example 2Gi. Kubernetes evicts a pod that
+  # passes it. Empty means no limit.
+  tmpSizeLimit: ''
   persistence:
     size: 10Gi
     storageClass: '' # empty means the cluster default
