@@ -18,6 +18,7 @@ import {
 } from './opencode';
 import { ensureOpenCodeDbInitialized, openCodeEnv } from './opencodeSession';
 import { runProc, type ProcOptions, type ProcResult } from './proc';
+import { holdProjectConfig } from './projectConfig';
 import { buildStsBashPermissions, parseExtraBashAllow } from './softGuard';
 
 const MAX_STDERR_BUFFER_CHARS = 16_000;
@@ -270,14 +271,21 @@ export class OpenCodeRunner implements AgentRunner {
       }),
     );
 
-    const proc = await this.execProc({
-      command: 'opencode',
-      args,
-      env,
-      timeoutMs: input.maxSeconds * 1000,
-      signal: input.signal,
-      maxStderr: MAX_STDERR_BUFFER_CHARS,
-    });
+    // A coder run already executes the code of the repository, and it may have to edit these files.
+    const release = input.role === 'researcher' ? await holdProjectConfig(input.workdir) : undefined;
+    let proc: ProcResult;
+    try {
+      proc = await this.execProc({
+        command: 'opencode',
+        args,
+        env,
+        timeoutMs: input.maxSeconds * 1000,
+        signal: input.signal,
+        maxStderr: MAX_STDERR_BUFFER_CHARS,
+      });
+    } finally {
+      await release?.();
+    }
     if (proc.aborted) {
       throw ApplicationFailure.retryable('sandbox worker shutting down', 'SandboxShutdown');
     }

@@ -8,6 +8,7 @@ import { git, headCommit, removeTree, stageAll, stagedDiff } from './git';
 import { getWithRunKey } from './orchestratorHttp';
 import { KEY, ROOT, lockFile, refsDir, sessionDir, sourceFile } from './paths';
 import { restoreWorkspaceSnapshot } from './snapshot';
+import { heldConfigDir } from './projectConfig';
 
 const MAX_MIRROR_KEY_PREFIX = 160;
 const mkdirp = (...parts: string[]) => mkdir(join(ROOT, ...parts), { recursive: true });
@@ -154,6 +155,7 @@ export async function cleanupWorktree(worktreePath: string): Promise<void> {
   const [workspaceKey, taskId, ...rest] = resolved.slice(sessionsRoot.length).split('/');
   if (rest.length > 0 || !KEY.test(workspaceKey) || !taskId || !KEY.test(taskId)) return;
   await removeTree(resolved).catch(() => {});
+  await removeTree(heldConfigDir(resolved)).catch(() => {});
   await rm(sourceFile(workspaceKey, taskId), { force: true }).catch(() => {});
   await removeTree(refsDir(workspaceKey, taskId)).catch(() => {});
 }

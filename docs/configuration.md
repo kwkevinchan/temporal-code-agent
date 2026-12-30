@@ -180,7 +180,7 @@ Setting `AGENT_PROMPT_RESEARCHER` / `AGENT_PROMPT_CODER` (or the corresponding H
 
 Automatic runtime suffixes remain appended: `.ai-chat/memory/*.md` / `.code-agent/memory.md` guidance for `coder` when `REPO_MEMORY_ENABLED=true`, and the read-only reference-repository notice when reference repositories are attached.
 
-**Security boundaries are not enforced by prompts.** Hard restrictions are enforced by OpenCode tool permissions (`TOOL_RULES` and `referencePermissions` in `packages/sandbox-sts/src/openCodeRunner.ts`), the sandbox `NetworkPolicy`, and the orchestrator proxy's per-run token quota (which returns HTTP `403` with `error.code: "token_limit_reached"`).
+**Security boundaries are not enforced by prompts.** The boundaries are the sandbox pod and its `NetworkPolicy`, and the orchestrator proxy, which holds the credentials and applies the per-run token quota (HTTP `403` with `error.code: "token_limit_reached"`). OpenCode tool permissions (`TOOL_RULES` and `referencePermissions` in `packages/sandbox-sts/src/openCodeRunner.ts`) limit what the agent does with its tools. They prevent accidents and do not isolate. See [Workspaces](./workspaces.md#sts-soft-guard-not-hard-isolation).
 
 ### Setting `Not set by chart` Variables with `extraEnv`
 

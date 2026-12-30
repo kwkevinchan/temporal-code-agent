@@ -35,6 +35,9 @@ export function openCodeEnv(): NodeJS.ProcessEnv {
     XDG_DATA_HOME: process.env.XDG_DATA_HOME ?? `${home}/.local/share`,
     XDG_CACHE_HOME: process.env.XDG_CACHE_HOME ?? `${home}/.cache`,
     OPENCODE_DISABLE_AUTOUPDATE: '1',
+    // The repository in the work directory must not configure OpenCode. This does not stop its
+    // plugins, so a read-only run also holds the configuration files aside (`projectConfig.ts`).
+    OPENCODE_DISABLE_PROJECT_CONFIG: '1',
   };
 }
 

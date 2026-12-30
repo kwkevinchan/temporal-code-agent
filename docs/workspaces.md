@@ -59,6 +59,16 @@ The StatefulSet sandbox provider (`@temporal-code-agent/sandbox-sts`) enables a 
 
 **Important security boundary**: This STS soft guard is **accident prevention only, not security isolation**. All runs scheduled onto a StatefulSet pod execute under the same container UID and share the same `/workspace` PVC; any process running in the pod can technically read other worktrees on the shared PVC. Hard per-user isolation requires a dedicated per-user sandbox provider (such as an `agent-sandbox` provider with one isolated sandbox per user).
 
+## Project configuration of OpenCode
+
+OpenCode does not take its configuration from the repository in the work directory:
+
+- Every `opencode` process has `OPENCODE_DISABLE_PROJECT_CONFIG=1`. This also keeps the `AGENTS.md` or `CLAUDE.md` of the repository out of the prompt.
+- During a `researcher` run, `.opencode/`, `opencode.json`, and `opencode.jsonc` at the root of the work directory are moved aside and put back afterwards, so the agent cannot read them either.
+- A `coder` run keeps these files in place, because it may have to change them. It runs code of the repository anyway.
+
+OpenCode tool permissions are not a security boundary. See the soft guard above and [Configuration reference](./configuration.md#custom-role-prompts).
+
 ## Settings
 
 | Setting | Default | Reference |
