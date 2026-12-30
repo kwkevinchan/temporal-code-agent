@@ -1,7 +1,14 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { RunKeyRecord, RunKeyStore } from '../../domain/ledger/ports';
+import { MAX_RUN_COUNT } from '../../domain/shared/constants';
 import { sendWithLlmAuth, type LlmAuthProvider } from '../llm-client/llmAuth';
-import { HttpError } from './router';
+import { HttpError, readBodyWithLimit } from './router';
+
+export const MAX_CHAT_REQUEST_BYTES = 8 * 1024 * 1024;
+/** Requests of one run key that an orchestrator replica forwards at the same time. */
+export const MAX_CONCURRENT_CHAT_REQUESTS = 4;
+
+const inFlight = new Map<string, number>();
 
 export type LlmUpstream = {
   baseUrl: string;
@@ -9,6 +16,27 @@ export type LlmUpstream = {
   auth: LlmAuthProvider;
   fetchImpl: typeof fetch;
 };
+
+function tokenLimitReached(maxTokens: number): HttpError {
+  return new HttpError(403, `token limit of ${maxTokens} reached for this run`, 'token_limit_reached');
+}
+
+/**
+ * Books up to `wanted` output tokens before the request is forwarded, so that concurrent requests see
+ * them. `addUsage` is atomic, also across replicas. Returns what was booked.
+ */
+async function reserveTokens(run: RunKeyRecord, runKeys: RunKeyStore, wanted: number): Promise<number> {
+  const after = await runKeys.addUsage(run.runId, wanted);
+  if (!after) return 0;
+  const usedBefore = after.used - wanted;
+  if (usedBefore >= run.maxTokens) {
+    await runKeys.addUsage(run.runId, -wanted);
+    throw tokenLimitReached(run.maxTokens);
+  }
+  const booked = Math.min(wanted, Math.max(256, run.maxTokens - usedBefore));
+  if (booked < wanted) await runKeys.addUsage(run.runId, booked - wanted);
+  return booked;
+}
 
 /** Forwards one chat completion for a live run and adds its token usage to the run. */
 export async function forwardChatCompletion(
@@ -18,37 +46,68 @@ export async function forwardChatCompletion(
   runKeys: RunKeyStore,
   upstream: LlmUpstream,
 ): Promise<void> {
-  if (run.used >= run.maxTokens) {
-    throw new HttpError(403, `token limit of ${run.maxTokens} reached for this run`, 'token_limit_reached');
+  if (run.used >= run.maxTokens) throw tokenLimitReached(run.maxTokens);
+  const running = inFlight.get(run.key) ?? 0;
+  if (running >= MAX_CONCURRENT_CHAT_REQUESTS) {
+    throw new HttpError(429, 'too many concurrent requests for this run', 'too_many_requests', { 'retry-after': '1' });
   }
-  let raw = '';
-  for await (const part of req) raw += part;
-  const body = JSON.parse(raw || '{}');
+  inFlight.set(run.key, running + 1);
+  try {
+    await forward(req, res, run, runKeys, upstream);
+  } finally {
+    const left = (inFlight.get(run.key) ?? 1) - 1;
+    if (left > 0) inFlight.set(run.key, left);
+    else inFlight.delete(run.key);
+  }
+}
+
+async function forward(
+  req: IncomingMessage,
+  res: ServerResponse,
+  run: RunKeyRecord,
+  runKeys: RunKeyStore,
+  upstream: LlmUpstream,
+): Promise<void> {
+  const tooLarge = new HttpError(413, `request is larger than ${MAX_CHAT_REQUEST_BYTES} bytes`, 'request_too_large', {
+    connection: 'close',
+  });
+  const raw = await readBodyWithLimit(req, MAX_CHAT_REQUEST_BYTES, tooLarge);
+  const body = JSON.parse(raw.toString('utf8') || '{}');
   body.model = upstream.model;
+  if (body.n !== undefined) body.n = 1;
   // Keep one answer from using the rest of the budget.
-  body.max_tokens = Math.min(Number(body.max_tokens) || 8192, Math.max(256, run.maxTokens - run.used));
+  const asked = Number(body.max_completion_tokens) || Number(body.max_tokens) || 8192;
+  let allowed = Math.min(asked, Math.max(256, run.maxTokens - run.used));
+  // A run without a limit has nothing to book.
+  const reserved = run.maxTokens < MAX_RUN_COUNT ? await reserveTokens(run, runKeys, allowed) : 0;
+  if (reserved > 0) allowed = reserved;
+  body.max_tokens = allowed;
+  if (body.max_completion_tokens !== undefined) body.max_completion_tokens = allowed;
   if (body.stream) body.stream_options = { ...body.stream_options, include_usage: true };
 
-  const response = await sendWithLlmAuth(upstream.auth, token =>
-    upstream.fetchImpl(`${upstream.baseUrl.replace(/\/$/, '')}/chat/completions`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
-      body: JSON.stringify(body),
-    }),
-  );
-
-  res.writeHead(response.status, { 'content-type': response.headers.get('content-type') ?? 'application/json' });
   let tail = '';
-  const decoder = new TextDecoder();
-  if (response.body) {
-    for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
-      res.write(chunk);
-      tail = (tail + decoder.decode(chunk, { stream: true })).slice(-4000);
+  try {
+    const response = await sendWithLlmAuth(upstream.auth, token =>
+      upstream.fetchImpl(`${upstream.baseUrl.replace(/\/$/, '')}/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+        body: JSON.stringify(body),
+      }),
+    );
+
+    res.writeHead(response.status, { 'content-type': response.headers.get('content-type') ?? 'application/json' });
+    const decoder = new TextDecoder();
+    if (response.body) {
+      for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
+        res.write(chunk);
+        tail = (tail + decoder.decode(chunk, { stream: true })).slice(-4000);
+      }
     }
+    res.end();
+  } finally {
+    const difference = usageOf(tail) - reserved;
+    if (difference !== 0) await runKeys.addUsage(run.runId, difference);
   }
-  res.end();
-  const tokens = usageOf(tail);
-  if (tokens > 0) await runKeys.addUsage(run.runId, tokens);
 }
 
 /** total_tokens from the last JSON body or the last SSE chunk that has usage. */
