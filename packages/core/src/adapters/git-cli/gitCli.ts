@@ -1,6 +1,6 @@
 import { ApplicationFailure } from '@temporalio/activity';
 import { execFile } from 'node:child_process';
-import { lstat, mkdir, rm, stat, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { findBlockedPaths, parseNameStatusZ } from '../../domain/security/blockedPaths';
@@ -77,7 +77,11 @@ async function execGit(
     ...(encoding ? { encoding } : {}),
   });
   try {
-    if (input !== undefined) pending.child.stdin!.end(input);
+    if (input !== undefined) {
+      // git can exit before it reads all of its input. The command's own failure reports that.
+      pending.child.stdin!.on('error', () => {});
+      pending.child.stdin!.end(input);
+    }
     return await pending;
   } catch (error) {
     const err = error as Error & { stderr?: string | Buffer };
@@ -125,8 +129,8 @@ class GitDir {
   }
 
   /** A --mirror clone sets remote.origin.mirror, which forbids refspecs: push to the URL itself. */
-  async pushHead(branch: string): Promise<void> {
-    await this.run(['push', '--quiet', this.cred.url, `HEAD:refs/heads/${branch}`]);
+  async pushCommit(sha: string, branch: string): Promise<void> {
+    await this.run(['push', '--quiet', this.cred.url, `${sha}:refs/heads/${branch}`]);
   }
 
   async commit(title: string): Promise<void> {
@@ -189,8 +193,24 @@ async function updateMirror(repo: string, options: GitOperationOptions): Promise
   return mirror;
 }
 
+const branchQueues = new Map<string, Promise<unknown>>();
+
+/** Runs one writer at a time for a branch of a repository, within this process. */
+async function withBranchLock<T>(repo: string, branch: string, fn: () => Promise<T>): Promise<T> {
+  const key = `${repo}\n${branch}`;
+  const result = (branchQueues.get(key) ?? Promise.resolve()).then(fn);
+  const settled = result.catch(() => {});
+  branchQueues.set(key, settled);
+  try {
+    return await result;
+  } finally {
+    if (branchQueues.get(key) === settled) branchQueues.delete(key);
+  }
+}
+
 /**
  * Runs `fn` on a temporary detached checkout of `branch`, which is always removed.
+ * Each call gets its own directory.
  * With `reportMissing`, a branch that does not exist fails as `BranchNotFound`.
  */
 async function withWorktree<T>(
@@ -199,8 +219,9 @@ async function withWorktree<T>(
   { name, branch, reportMissing }: { name: string; branch: string; reportMissing: boolean },
   fn: (work: GitDir) => Promise<T>,
 ): Promise<T> {
-  const work = new GitDir(join(options.dir ?? DEFAULT_DIR, 'work', name), mirror.cred);
-  await rm(work.path, { recursive: true, force: true });
+  const root = join(options.dir ?? DEFAULT_DIR, 'work');
+  await mkdir(root, { recursive: true });
+  const work = new GitDir(await mkdtemp(join(root, `${name.slice(0, 100)}-`)), mirror.cred);
   await mirror.run(['worktree', 'prune']);
   try {
     await mirror.run(['worktree', 'add', '--detach', work.path, `refs/heads/${branch}`]).catch((error: Error) => {
@@ -306,6 +327,8 @@ async function commitAndFastForwardPush(
   mirror: GitDir,
   { branch, title }: { branch: string; title: string },
   options: GitOperationOptions,
+  /** Checks the commit that is pushed, against the branch head it replaces. */
+  verify?: (from: string, sha: string) => Promise<void>,
 ): Promise<string> {
   await work.commit(title);
   if (options.beforePush) await options.beforePush();
@@ -315,8 +338,9 @@ async function commitAndFastForwardPush(
   if (!(await mirror.succeeds(['merge-base', '--is-ancestor', latestRemote, localSha]))) {
     throw nonFastForwardFailure(branch);
   }
+  await verify?.(latestRemote, localSha);
   try {
-    await work.pushHead(branch);
+    await work.pushCommit(localSha, branch);
   } catch (error) {
     const msg = (error as Error).message;
     if (/non-fast-forward|fetch first|\[rejected\]/i.test(msg)) {
@@ -327,8 +351,14 @@ async function commitAndFastForwardPush(
   return localSha;
 }
 
-async function assertNoBlockedPaths(work: GitDir, host: GitHost, options: GitOperationOptions): Promise<void> {
-  const touchedPaths = parseNameStatusZ(await work.text(['diff', '--cached', '--name-status', '-z', '-M']));
+/** Checks the staged change, or the change between two commits. */
+async function assertNoBlockedPaths(
+  work: GitDir,
+  host: GitHost,
+  options: GitOperationOptions,
+  range: readonly string[] = ['--cached'],
+): Promise<void> {
+  const touchedPaths = parseNameStatusZ(await work.text(['diff', ...range, '--name-status', '-z', '-M']));
   if (touchesGitDir(touchedPaths)) throw blockedPath('patch touches .git');
   const blocked = findBlockedPaths(touchedPaths, [
     ...host.defaultBlockedPaths,
@@ -347,19 +377,22 @@ async function publishStaged(
   options: GitOperationOptions,
 ): Promise<string> {
   const { branch, revise } = input;
+  const verify = (from: string, sha: string) => assertNoBlockedPaths(work, hostFor(options), options, [from, sha]);
   const localTree = (await work.text(['write-tree'])).trim();
   const existing = (await mirror.text(['ls-remote', '--heads', mirror.cred.url, branch])).trim();
   if (!existing) {
     if (revise) throw branchNotFound(branch);
     await work.commit(input.title);
-    await work.pushHead(branch);
-    return work.revParse('HEAD');
+    const sha = await work.revParse('HEAD');
+    await verify(`${sha}^`, sha);
+    await work.pushCommit(sha, branch);
+    return sha;
   }
   await mirror.fetchHead(branch);
   // Identical tree already pushed (e.g. Temporal activity retry after openChange failure):
   // skip commit/push and proceed directly to idempotent openChange.
   if ((await mirror.revParse('FETCH_HEAD^{tree}')) === localTree) return existing.split(/\s+/)[0];
-  if (revise) return commitAndFastForwardPush(work, mirror, input, options);
+  if (revise) return commitAndFastForwardPush(work, mirror, input, options, verify);
   throw ApplicationFailure.nonRetryable(`branch ${branch} already exists with different content`, 'BranchExists');
 }
 
@@ -390,41 +423,43 @@ export async function pushPatch(input: PushInput, options: GitOperationOptions =
   const host = hostFor(options);
   assertPushTarget(repo, branch);
 
-  const checkout = revise ? branch : baseBranch;
-  const mirror = await openMirror(repo, checkout, options);
-  const worktree = {
-    name: branch.replace(/[^A-Za-z0-9]/g, '_'),
-    branch: checkout,
-    reportMissing: revise === true,
-  };
-  return withWorktree(mirror, options, worktree, async work => {
-    const alreadyApplied = await applyPatch(work, input);
-    const urls = host.branchUrls(repo, baseBranch, branch);
-    const title = redactOutgoing(input.title, work.cred);
-    let body = '';
-    let sha: string;
-    let files: string[];
-    if (alreadyApplied) {
-      sha = await work.revParse('HEAD');
-      files = await work.lines(['diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD']);
-    } else {
-      await assertNoBlockedPaths(work, host, options);
-      files = await work.lines(['diff', '--cached', '--name-only']);
-      // Before publishing: the commit empties the index that the diff statistics come from.
-      if (!revise) body = await changeBody(work, input);
-      sha = await publishStaged(work, mirror, { ...input, title }, options);
-    }
-    const { changeUrl, changeNumber } = revise
-      ? await host.findChange(repo, branch)
-      : await host.openChange({ repo, baseBranch, headBranch: branch, title, ...(body ? { body } : {}) });
-    return {
-      branchUrl: urls.branchUrl,
-      compareUrl: urls.compareUrl,
-      sha,
-      files,
-      ...(changeUrl ? { changeUrl } : {}),
-      ...(changeNumber !== undefined ? { changeNumber } : {}),
+  return withBranchLock(repo, branch, async () => {
+    const checkout = revise ? branch : baseBranch;
+    const mirror = await openMirror(repo, checkout, options);
+    const worktree = {
+      name: branch.replace(/[^A-Za-z0-9]/g, '_'),
+      branch: checkout,
+      reportMissing: revise === true,
     };
+    return withWorktree(mirror, options, worktree, async work => {
+      const alreadyApplied = await applyPatch(work, input);
+      const urls = host.branchUrls(repo, baseBranch, branch);
+      const title = redactOutgoing(input.title, work.cred);
+      let body = '';
+      let sha: string;
+      let files: string[];
+      if (alreadyApplied) {
+        sha = await work.revParse('HEAD');
+        files = await work.lines(['diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD']);
+      } else {
+        await assertNoBlockedPaths(work, host, options);
+        files = await work.lines(['diff', '--cached', '--name-only']);
+        // Before publishing: the commit empties the index that the diff statistics come from.
+        if (!revise) body = await changeBody(work, input);
+        sha = await publishStaged(work, mirror, { ...input, title }, options);
+      }
+      const { changeUrl, changeNumber } = revise
+        ? await host.findChange(repo, branch)
+        : await host.openChange({ repo, baseBranch, headBranch: branch, title, ...(body ? { body } : {}) });
+      return {
+        branchUrl: urls.branchUrl,
+        compareUrl: urls.compareUrl,
+        sha,
+        files,
+        ...(changeUrl ? { changeUrl } : {}),
+        ...(changeNumber !== undefined ? { changeNumber } : {}),
+      };
+    });
   });
 }
 
@@ -565,19 +600,21 @@ export async function commitMemoryFiles(
     if (!MEMORY_FILE_NAME_RE.test(file.name)) throw new Error(`bad memory file name: ${file.name}`);
   }
 
-  const mirror = await openMirror(repo, branch, options);
-  const worktree = { name: `memory_${branch.replace(/[^A-Za-z0-9]/g, '_')}`, branch, reportMissing: true };
-  return withWorktree(mirror, options, worktree, async work => {
-    const written = await stageMemoryFiles(work, files);
-    const staged = await work.lines(['diff', '--cached', '--name-only']);
-    if (touchesGitDir(staged)) throw blockedPath('memory commit touches .git');
-    const isMemoryFile = (path: string) =>
-      path.startsWith(`${REPO_MEMORY_DIR}/`) && !path.slice(REPO_MEMORY_DIR.length + 1).includes('/');
-    if (!staged.every(isMemoryFile)) {
-      throw blockedPath(`memory commit would touch files outside ${REPO_MEMORY_DIR}/`);
-    }
-    if (staged.length === 0) return { sha: await work.revParse('HEAD'), files: [], skipped: true };
-    const sha = await commitAndFastForwardPush(work, mirror, input, options);
-    return { sha, files: written, skipped: false };
+  return withBranchLock(repo, branch, async () => {
+    const mirror = await openMirror(repo, branch, options);
+    const worktree = { name: `memory_${branch.replace(/[^A-Za-z0-9]/g, '_')}`, branch, reportMissing: true };
+    return withWorktree(mirror, options, worktree, async work => {
+      const written = await stageMemoryFiles(work, files);
+      const staged = await work.lines(['diff', '--cached', '--name-only']);
+      if (touchesGitDir(staged)) throw blockedPath('memory commit touches .git');
+      const isMemoryFile = (path: string) =>
+        path.startsWith(`${REPO_MEMORY_DIR}/`) && !path.slice(REPO_MEMORY_DIR.length + 1).includes('/');
+      if (!staged.every(isMemoryFile)) {
+        throw blockedPath(`memory commit would touch files outside ${REPO_MEMORY_DIR}/`);
+      }
+      if (staged.length === 0) return { sha: await work.revParse('HEAD'), files: [], skipped: true };
+      const sha = await commitAndFastForwardPush(work, mirror, input, options);
+      return { sha, files: written, skipped: false };
+    });
   });
 }

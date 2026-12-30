@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Give each push of `orchestrator` its own Git worktree, run pushes to the same branch one after the other within one replica, keep the process running when `git` exits before it reads its input, and check `GIT_BLOCKED_PATHS` again on the commit that is pushed.
+
 ## [0.3.0] - 2026-12-30
 
 ### Added

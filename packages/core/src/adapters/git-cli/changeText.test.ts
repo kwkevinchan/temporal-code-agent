@@ -155,3 +155,33 @@ test('the description reaches GitHub as `body` and GitLab as `description`', asy
   assert.equal(sent[0].body, 'the body');
   assert.equal(sent[1].description, 'the body');
 });
+
+test('pushPatch revisions of one branch that overlap run one after the other', async () => {
+  const saved = process.env.GIT_ALLOWED_REPOS;
+  process.env.GIT_ALLOWED_REPOS = 'octo/demo';
+  const { root, bare, patchFor, options } = setup();
+  const target = { repo: 'octo/demo', baseBranch: 'main', branch: 'code-agent/a' };
+  try {
+    await pushPatch({ ...target, patch: patchFor('two\n'), title: 'first' }, options);
+    const second = patchFor('three\n', 'code-agent/a');
+    const third = patchFor('four\n', 'code-agent/a');
+    let overlapping: Promise<unknown> | undefined;
+    const revised = await pushPatch(
+      { ...target, patch: second, title: 'second', revise: true },
+      {
+        ...options,
+        beforePush: async () => {
+          overlapping = pushPatch({ ...target, patch: third, title: 'third', revise: true }, options).catch(e => e);
+          await new Promise(resolve => setTimeout(resolve, 1_000));
+        },
+      },
+    );
+    await overlapping;
+    assert.match(git(bare, 'log', '--format=%H', 'code-agent/a'), new RegExp(revised.sha));
+    assert.equal(git(bare, 'show', 'code-agent/a:app.txt'), 'three\n');
+  } finally {
+    if (saved === undefined) delete process.env.GIT_ALLOWED_REPOS;
+    else process.env.GIT_ALLOWED_REPOS = saved;
+    await rm(root, { recursive: true, force: true });
+  }
+});
