@@ -253,6 +253,26 @@ test('WorkspaceService enforces ownership, busy leases, parent verifyLease, repo
   await stores.close();
 });
 
+test('the default repository check applies the readable list also when repository access is off', async () => {
+  const saved = { list: process.env.GIT_ALLOWED_REPOS, access: process.env.REPO_ACCESS_ENABLED };
+  delete process.env.REPO_ACCESS_ENABLED;
+  process.env.GIT_ALLOWED_REPOS = 'octo/kept';
+  try {
+    const stores = createMemoryOrchestratorStores();
+    const service = new WorkspaceService({ workspaces: stores.workspaces, patches: stores.patches });
+    const { workspace } = await service.create({ owner: 'user:default/alice', repo: 'octo/removed', baseBranch: 'main' });
+    await assert.rejects(
+      service.claimLease({ workspaceId: workspace.id, owner: 'user:default/alice', holder: 'wf/1' }),
+      (error: unknown) => isWorkspaceError(error, 'workspace_repo_denied'),
+    );
+  } finally {
+    for (const [key, value] of Object.entries({ GIT_ALLOWED_REPOS: saved.list, REPO_ACCESS_ENABLED: saved.access })) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
 test('LlmProxy serves workspace snapshot upload/download with auth, ownership, and 413 snapshot_too_large', async () => {
   const stores = createMemoryOrchestratorStores();
   const service = new WorkspaceService({

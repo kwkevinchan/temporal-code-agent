@@ -14,7 +14,7 @@ import {
 } from '../../usecases/workspace/workspaceService';
 import { parseSnapshotMaxBytes } from './configEntry';
 import { parsePositiveInt } from './parse';
-import { isReadable, repoAccessEnabled } from './repoAllowlistEnv';
+import { isReadable } from './repoAllowlistEnv';
 
 export * from '../../domain/workspace/types';
 export type * from '../../usecases/workspace/workspaceService';
@@ -60,9 +60,12 @@ export function parseWorkspaceConfig(env: NodeJS.ProcessEnv = process.env): Work
   };
 }
 
-/** Default check: the orchestrator itself must still be able to read the repository. */
+/**
+ * Default check: the repository must still be on the readable list of the orchestrator. The list is
+ * global. The permission of the owner is not checked.
+ */
 const checkOrchestratorReadable: RepoAccessChecker = ({ repo }) => {
-  if (repoAccessEnabled() && !isReadable(repo)) {
+  if (!isReadable(repo)) {
     throw new WorkspaceError(
       'workspace_repo_denied',
       `repository ${repo} is not readable by this orchestrator`,

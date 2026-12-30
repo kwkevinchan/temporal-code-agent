@@ -7,7 +7,7 @@ Workspaces are first-class orchestrator resources (`ws-<32 hex>`) that let multi
 - **Scratch workspaces**: A run may start with `workspace: { scratch: true }` and no `repo`/`baseBranch`. The sandbox provisions an empty directory under `sessions/<workspaceKey>/<taskId>`. Later steps can clone a repository into the workspace while preserving the same OpenCode session.
 - **Create / Resume**:
   - Starting without a `workspaceId` creates a new workspace and returns its opaque id (`ws-<32 hex>`).
-  - Resuming with an existing `workspaceId` verifies ownership (`owner` from verified caller identity), re-checks repository permissions, claims an exclusive lease, and restores the latest committed snapshot before running.
+  - Resuming with an existing `workspaceId` verifies ownership (`owner` from verified caller identity), checks that the repository is still on the readable list of the orchestrator (not the permission of the user), claims an exclusive lease, and restores the latest committed snapshot before running.
 - **Owner isolation**: Any lookup or mutation whose caller does not match the workspace's `owner` returns `workspace_not_found`, avoiding workspace id probing across users.
 - **Leases and parent delegation**:
   - Leases live in the orchestrator store (`orchestrator_workspaces` in Postgres). During long-running sandbox activities (`prepare`, `exec`, `verify`, `snapshot`), the sandbox renews the lease directly over HTTP (`POST /workspaces/:id/heartbeat` every `WORKSPACE_LEASE_HEARTBEAT_MS`, default 30 s; lease TTL `WORKSPACE_LEASE_TTL_MS`, default 2 min) without adding Temporal workflow history events. These renewals never shorten the lease, because its owner may have set a longer TTL.
@@ -44,7 +44,7 @@ Workspaces are first-class orchestrator resources (`ws-<32 hex>`) that let multi
 | `workspace_lost` | In-progress worktree disappeared on the sandbox pod; chain fails without auto-retry and keeps the previous snapshot. |
 | `workspace_base_commit_missing` | Snapshot's recorded `baseCommit` could not be found in the repository mirror or bundle during restore. |
 | `snapshot_too_large` | Gzipped snapshot exceeded `WORKSPACE_SNAPSHOT_MAX_BYTES`; previous snapshot is preserved. |
-| `workspace_repo_denied` | Repository permission re-check failed when resuming the workspace. |
+| `workspace_repo_denied` | The repository of the workspace is no longer on the readable list of the orchestrator (`GIT_READABLE_REPOS`, `GIT_WRITABLE_REPOS`, `GIT_ALLOWED_REPOS`). The list is global: the permission of the user is not checked. |
 
 ## Task-Level Sandbox Garbage Collection
 
