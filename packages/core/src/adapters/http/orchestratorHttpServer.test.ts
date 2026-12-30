@@ -274,3 +274,59 @@ test('LlmProxy strips query strings on /health, /patches, and /chat/completions 
     up.close();
   }
 });
+
+test('requests of one run that overlap are limited, and their tokens are booked before they are forwarded', async () => {
+  const held: (() => void)[] = [];
+  const seen: any[] = [];
+  const server = createServer(async (req, res) => {
+    let raw = '';
+    for await (const part of req) raw += part;
+    seen.push(JSON.parse(raw));
+    held.push(() => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ choices: [], usage: { total_tokens: 100 } }));
+    });
+  });
+  await new Promise<void>(r => server.listen(0, '127.0.0.1', () => r()));
+  const url = `http://127.0.0.1:${(server.address() as any).port}/v1`;
+  const proxy = new LlmProxy({ upstreamBaseUrl: url, upstreamKey: 'REAL', model: 'm' });
+  const port = await proxy.listen(0, '127.0.0.1');
+  const settle = () => new Promise(resolve => setTimeout(resolve, 300));
+  const release = () => held.splice(0).forEach(answer => answer());
+
+  const key = await proxy.issue('wf-many', 60_000, 100_000);
+  const calls = Array.from({ length: 10 }, () => call(port, key, { messages: [], n: 20, max_completion_tokens: 1_000 }));
+  await settle();
+  release();
+  const statuses = (await Promise.all(calls)).map(response => response.status);
+  assert.equal(statuses.filter(status => status === 200).length, 4);
+  assert.equal(statuses.filter(status => status === 429).length, 6);
+  assert.equal(seen[0].n, 1);
+
+  const small = await proxy.issue('wf-small', 60_000, 1_000);
+  const first = call(port, small, { messages: [], max_completion_tokens: 999_999 });
+  await settle();
+  assert.equal((await call(port, small)).status, 403, 'the first request holds the whole budget');
+  assert.equal(seen.at(-1).max_completion_tokens, 1_000);
+  release();
+  assert.equal((await first).status, 200);
+  const next = call(port, small);
+  await settle();
+  release();
+  assert.equal((await next).status, 200, 'the unused part of the booking is returned');
+
+  // A negative or fractional cap books nothing below 1 and no fraction.
+  const odd = await proxy.issue('wf-odd', 60_000, 100_000);
+  for (const [sent, forwarded] of [[-500_000, 8192], [1.5, 1], [0.5, 8192]]) {
+    const answered = call(port, odd, { messages: [], max_completion_tokens: sent });
+    await settle();
+    assert.equal(seen.at(-1).max_completion_tokens, forwarded);
+    assert.equal(seen.at(-1).max_tokens, forwarded);
+    release();
+    assert.equal((await answered).status, 200);
+  }
+
+  assert.equal((await call(port, key, { messages: ['x'.repeat(9 * 1024 * 1024)] })).status, 413);
+  await proxy.close();
+  server.close();
+});

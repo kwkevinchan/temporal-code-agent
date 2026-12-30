@@ -14,7 +14,7 @@ The orchestrator keeps run state. Sandbox pods keep git worktrees on a persisten
 
 `orchestrator.replicas` defaults to `1`.
 
-`sandbox.replicas` defaults to `1`. Replica `N` polls task queue `agent-sandbox-N` (the first pod is `agent-sandbox-0`). Each pod mounts a PersistentVolumeClaim at `/workspace`. `sandbox.persistence.size` defaults to `10Gi`. `sandbox.persistence.storageClass` defaults to empty, which selects the cluster default. Resource requests default to cpu `1` and memory `1Gi`.
+`sandbox.replicas` defaults to `1`. Replica `N` polls task queue `agent-sandbox-N` (the first pod is `agent-sandbox-0`). Each pod mounts a PersistentVolumeClaim at `/workspace`. `sandbox.persistence.size` defaults to `10Gi`. `sandbox.persistence.storageClass` defaults to empty, which selects the cluster default. Resource requests default to cpu `1` and memory `1Gi`, and limits to cpu `2` and memory `4Gi`.
 
 `SANDBOX_MAX_SHARDS` defaults to `32`. The orchestrator probes `agent-sandbox-<N>` task queues up to that bound when it looks for a live sandbox. Set it with `orchestrator.extraEnv` when you run more sandboxes than the default bound. The chart has no value for it.
 

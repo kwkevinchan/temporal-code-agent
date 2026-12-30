@@ -327,7 +327,7 @@ export class WorkspaceService {
     if (!(await this.checkRepoAccess({ owner: args.owner, repo, baseBranch }))) {
       throw new WorkspaceError(
         'workspace_repo_denied',
-        `owner ${args.owner} no longer has access to repository ${repo}`,
+        `repository ${repo} is not readable by this orchestrator`,
       );
     }
   }

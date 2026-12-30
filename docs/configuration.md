@@ -145,6 +145,9 @@ The table below maps [`charts/temporal-code-agent/values.yaml`](../charts/tempor
 | `sandbox.extraEnv` | `[]` | Extra Kubernetes `env` entries appended to the sandbox container. |
 | `sandbox.resources.requests.cpu` | `1` | CPU request on each sandbox pod. |
 | `sandbox.resources.requests.memory` | `1Gi` | Memory request on each sandbox pod. |
+| `sandbox.resources.limits.cpu` | `2` | CPU limit on each sandbox pod. |
+| `sandbox.resources.limits.memory` | `4Gi` | Memory limit on each sandbox pod. |
+| `sandbox.tmpSizeLimit` | `""` | Size limit of the `/tmp` `emptyDir` on each sandbox pod. Empty means no limit. |
 | `sandbox.nodeSelector`, `sandbox.affinity` | `{}` | Node selector and affinity for `sandbox`. |
 | `sandbox.tolerations` | `[]` | Pod tolerations for `sandbox`. |
 | `networkPolicy.enabled` | `true` | When `true`, restricts sandbox egress (DNS on port 53, Temporal, orchestrator port 8080, and HTTPS) and denies all ingress to sandbox pods. The chart sets no NetworkPolicy on the orchestrator. |

@@ -52,6 +52,9 @@ function checkApproval({ approvalDecision, waitingForApproval }: DelegationRun, 
   if (payload.decision !== 'approve' && payload.decision !== 'reject') {
     throw new WorkflowFailure('decision must be "approve" or "reject"', 'InvalidApproval');
   }
+  if (payload.inputHash !== undefined && payload.inputHash !== waitingForApproval.inputHash) {
+    throw new WorkflowFailure(`inputHash does not match pending approval "${stepId}"`, 'InputHashMismatch');
+  }
 }
 
 function approve(run: DelegationRun, payload: ApproveStepInput): ApproveStepResult {

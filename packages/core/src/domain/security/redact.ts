@@ -14,6 +14,13 @@ const PEM_MARKER_RE = /-----(BEGIN|END) [A-Z ]*PRIVATE KEY-----/g;
  */
 const PEM_PIECE_RE =
   /(?:(?:\\r)?\\n|\r?\n)[ \t]*[A-Za-z0-9+/=]+(?=(?:\\r)?\\n|\r?\n|$|")| [A-Za-z0-9+/=]{8,}/y;
+/** Line breaks (real, or escaped by JSON at any depth), the headers of an encrypted key, and spaces. */
+const PEM_LAYOUT_RE = /(?:Proc-Type|DEK-Info): ?[A-Za-z0-9,-]+|\\+[rnt]|\s+/g;
+const BASE64_CHUNK_RE = /^[A-Za-z0-9+/=]*$/;
+/** Shorter than a line of a key, longer than almost any word. */
+const MIN_KEY_CHUNK_CHARS = 16;
+/** An escape, kept as it is, or a run that is long enough to be key material. */
+const ESCAPE_OR_BASE64_RUN_RE = /(\\+[rnt])|[A-Za-z0-9+/=]{32,}/g;
 const BASIC_AUTH_RE = /https?:\/\/[^:@/\s]+:[^@/\s]+@/i;
 
 /** True when `text` looks like it contains a token, key, or embedded password. */
@@ -34,12 +41,26 @@ export function redactSecrets(text: string, secrets: readonly string[] = []): st
   return out.replace(/(https?:\/\/[^:@/\s]+:)[^@/\s]+(@)/gi, '$1[REDACTED]$2');
 }
 
+/** True when the text between two markers reads as a key body: base64 in long pieces. */
+function isKeyBody(text: string): boolean {
+  const chunks = text.split(PEM_LAYOUT_RE).filter(Boolean);
+  return chunks.every(
+    (chunk, i) => BASE64_CHUNK_RE.test(chunk) && (i === chunks.length - 1 || chunk.length >= MIN_KEY_CHUNK_CHARS),
+  );
+}
+
+/** The text that stands in for what was removed. `hidden` is the number of characters removed. */
+export type RedactionMark = (hidden: number) => string;
+
+const REDACTED: RedactionMark = () => '[redacted]';
+
 /**
  * Replaces each PEM private key: from its header to the END line that follows before any other
- * header, or else the header and the pieces right after it. Loops instead of one expression,
- * because a repeated group overflows the stack on a large text.
+ * header, or else the header and the pieces right after it. A block whose content is not a key body
+ * stays readable, and only long base64 runs in it are replaced. Loops instead of
+ * one expression, because a repeated group overflows the stack on a large text.
  */
-function redactPemKeys(text: string): string {
+function redactPemKeys(text: string, mark: RedactionMark): string {
   const markers = [...text.matchAll(PEM_MARKER_RE)];
   let out = '';
   let done = 0;
@@ -48,29 +69,37 @@ function redactPemKeys(text: string): string {
     let end = marker.index + marker[0].length;
     const next = markers[i + 1];
     if (next?.[1] === 'END') {
+      const inner = text.slice(end, next.index);
+      if (!isKeyBody(inner)) {
+        const kept = inner.replace(ESCAPE_OR_BASE64_RUN_RE, (run, escape) => escape ?? mark(run.length));
+        out += text.slice(done, end) + kept;
+        done = next.index;
+        return;
+      }
       end = next.index + next[0].length;
     } else {
       PEM_PIECE_RE.lastIndex = end;
       while (PEM_PIECE_RE.test(text)) end = PEM_PIECE_RE.lastIndex;
     }
-    out += `${text.slice(done, marker.index)}[redacted]`;
+    out += text.slice(done, marker.index) + mark(end - marker.index);
     done = end;
   });
   return out + text.slice(done);
 }
 
 /** Replace exact secrets, bearer tokens, JWTs, and obvious token prefixes. */
-export function redactText(input: string, secrets: readonly string[]): string {
+export function redactText(input: string, secrets: readonly string[], mark: RedactionMark = REDACTED): string {
   let out = input;
   for (const secret of new Set(secrets)) {
-    if (secret && secret.length >= 6) out = out.split(secret).join('[redacted]');
+    if (secret && secret.length >= 6) out = out.split(secret).join(mark(secret.length));
   }
-  out = redactPemKeys(out);
+  out = redactPemKeys(out, mark);
+  const whole = (match: string) => mark(match.length);
   return out
-    .replace(JWT_RE, '[redacted]')
-    .replace(BEARER_RE, 'Bearer [redacted]')
-    .replace(LONG_SECRET_RE, '[redacted]')
-    .replace(GLPAT_RE, '[redacted]');
+    .replace(JWT_RE, whole)
+    .replace(BEARER_RE, match => `Bearer ${mark(match.replace(/^Bearer\s+/i, '').length)}`)
+    .replace(LONG_SECRET_RE, whole)
+    .replace(GLPAT_RE, whole);
 }
 
 /**

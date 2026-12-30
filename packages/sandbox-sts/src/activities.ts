@@ -1,7 +1,7 @@
 import { ApplicationFailure, Context } from '@temporalio/activity';
 import { spawn } from 'node:child_process';
-import { chmod, readFile, rm, stat } from 'node:fs/promises';
-import { basename, join } from 'node:path';
+import { chmod, lstat, rm, stat } from 'node:fs/promises';
+import { basename, dirname, join } from 'node:path';
 import {
   MAX_MEMORY_CANDIDATE_CHARS,
   MAX_QUESTION_CHARS,
@@ -40,23 +40,8 @@ import { changedFiles, cleanupWorktree, prepare, touch, writePatchFile } from '.
 
 const DEFAULT_HEARTBEAT_MS = Number(process.env.HEARTBEAT_MS ?? 30_000);
 
-async function readAndDeleteSidecar(workdir: string, rel: string, maxChars: number): Promise<string | undefined> {
-  const file = join(workdir, rel);
-  let text: string;
-  try {
-    text = await readFile(file, 'utf8');
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
-    throw error;
-  }
-  await rm(file, { force: true }).catch(() => {});
-  const trimmed = text.trim();
-  if (!trimmed) return undefined;
-  return truncateHeadTail(trimmed, maxChars);
-}
-
-/** Like `readAndDeleteSidecar`, for files whose text leaves in a pull request: a symlink out of the worktree is ignored. */
-async function takeChangeSidecar(workdir: string, rel: string, maxChars: number): Promise<string | undefined> {
+/** Reads a file the coder left in the worktree, and deletes it. A symlink out of the worktree is ignored. */
+async function takeSidecar(workdir: string, rel: string, maxChars: number): Promise<string | undefined> {
   const file = await readContainedFile(workdir, rel);
   if (file.status !== 'ok') return undefined;
   await rm(join(workdir, rel), { force: true }).catch(() => {});
@@ -64,10 +49,18 @@ async function takeChangeSidecar(workdir: string, rel: string, maxChars: number)
   return trimmed ? truncateHeadTail(trimmed, maxChars) : undefined;
 }
 
+/** A question file that came with the checkout is not a question of this run. */
+async function removeCheckedOutQuestion(workdir: string): Promise<void> {
+  // Never delete through a linked directory.
+  const parent = await lstat(join(workdir, dirname(QUESTION_PATH))).catch(() => undefined);
+  // Recursive, because a checkout can hold a directory of that name.
+  if (parent?.isDirectory()) await rm(join(workdir, QUESTION_PATH), { recursive: true, force: true });
+}
+
 /** The pull request text the coder wrote, or the template that stands in for a missing description. */
 async function collectChangeText(workdir: string, template: string | undefined, skipPrBody?: boolean) {
-  const prTitle = shortTitle((await takeChangeSidecar(workdir, PR_TITLE_REL, MAX_PR_BODY_CHARS)) ?? '');
-  const prBody = await takeChangeSidecar(workdir, PR_BODY_REL, MAX_PR_BODY_CHARS);
+  const prTitle = shortTitle((await takeSidecar(workdir, PR_TITLE_REL, MAX_PR_BODY_CHARS)) ?? '');
+  const prBody = await takeSidecar(workdir, PR_BODY_REL, MAX_PR_BODY_CHARS);
   return {
     ...(prTitle ? { prTitle } : {}),
     ...(skipPrBody ? {} : prBody ? { prBody } : template ? { prTemplate: template } : {}),
@@ -138,9 +131,9 @@ function spawnQuiet(cmd: string, args: string[]) {
 
 /** Collects what a coder run leaves behind: shell log, sidecar files, and the uploaded patch. */
 async function collectCoderResult(input: RunAgentInput, run: AgentRunResult, gitRepo: boolean, template?: string) {
-  const question = await readAndDeleteSidecar(input.path, QUESTION_PATH, MAX_QUESTION_CHARS);
+  const question = await takeSidecar(input.path, QUESTION_PATH, MAX_QUESTION_CHARS);
   const memoryCandidates = repoMemoryEnabled()
-    ? await readAndDeleteSidecar(input.path, MEMORY_PATH, MAX_MEMORY_CANDIDATE_CHARS)
+    ? await takeSidecar(input.path, MEMORY_PATH, MAX_MEMORY_CANDIDATE_CHARS)
     : undefined;
   return {
     artifacts: run.bashLog.map(line => ({ name: 'bash', description: line })),
@@ -270,6 +263,7 @@ export function createSandboxActivities(deps: SandboxActivitiesDeps = {}) {
           const runner = getRunner();
           let template: string | undefined;
           const run = await locked(async () => {
+            if (writes) await removeCheckedOutQuestion(input.path);
             // Only a coder in a repository can end in a pull request. The template is read before
             // this agent round runs.
             let changeRequest: AgentRunInput['changeRequest'];

@@ -225,6 +225,12 @@ export type PendingApprovalState = {
   title: string;
   entityRef?: string;
   dod?: string;
+  /** Input of a `workflow` step, with secrets redacted. */
+  input?: unknown;
+  /** SHA-256 of the input of a `workflow` step before redaction. */
+  inputHash?: string;
+  /** True when the step was added after the plan was confirmed. */
+  selfAdded?: boolean;
   requestedAt: number;
   expiresAt: number;
 };
@@ -258,6 +264,8 @@ export type ApproveStepInput = {
   decision: 'approve' | 'reject';
   reason?: string;
   decidedBy?: string;
+  /** When given, must equal `inputHash` of the pending approval. */
+  inputHash?: string;
 };
 
 export type ApproveStepResult = {

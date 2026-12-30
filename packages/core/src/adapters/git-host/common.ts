@@ -52,6 +52,31 @@ export async function apiJson<T>(
   return (await res.json()) as T;
 }
 
+/**
+ * GitLab runs a `/command` line of a description with the rights of the token. Escapes those lines,
+ * so that they stay text. Lines of a closed ``` block are not commands and are left as they are.
+ */
+function escapeQuickActions(description: string): string {
+  const lines = description.split('\n');
+  let fence = 0;
+  return lines
+    .map((line, i) => {
+      const ticks = /^(`{3,})/.exec(line)?.[1].length ?? 0;
+      if (fence) {
+        if (ticks >= fence && line.trim().length === ticks) fence = 0;
+        return line;
+      }
+      const closes = (later: string) => later.startsWith('`'.repeat(ticks)) && /^`+\s*$/.test(later);
+      // A line with a backtick after the fence is inline code, not the start of a block.
+      if (ticks && !line.slice(ticks).includes('`') && lines.slice(i + 1).some(closes)) {
+        fence = ticks;
+        return line;
+      }
+      return line.replace(/^(\s*)\/([A-Za-z_])/, '$1\\/$2');
+    })
+    .join('\n');
+}
+
 type Platform = {
   listAction: string;
   createAction: string;
@@ -98,7 +123,7 @@ const PLATFORMS: Record<'github' | 'gitlab', Platform> = {
       source_branch: input.headBranch,
       target_branch: input.baseBranch,
       title,
-      description: input.body ?? '',
+      description: escapeQuickActions(input.body ?? ''),
     }),
   },
 };
