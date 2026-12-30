@@ -1,5 +1,6 @@
-import { chmod, lstat, mkdir, rename, rm, stat } from 'node:fs/promises';
+import { chmod, lstat, mkdir, rename, stat } from 'node:fs/promises';
 import { join } from 'node:path';
+import { removeTree } from './git';
 
 /** What `opencode run` still loads from a work directory with `OPENCODE_DISABLE_PROJECT_CONFIG=1`. */
 const PROJECT_CONFIG = ['.opencode', 'opencode.json', 'opencode.jsonc'];
@@ -42,7 +43,7 @@ export async function restoreProjectConfig(workdir: string): Promise<void> {
       }
     });
   }
-  await rm(held, { recursive: true, force: true });
+  await removeTree(held);
 }
 
 /** Moves the project configuration out of the work directory until the returned function runs. */
