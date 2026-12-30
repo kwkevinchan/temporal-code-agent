@@ -13,6 +13,8 @@ import { parseSandboxAuthSecret, sandboxToken } from '../env-config/sandboxAuth'
 const DEFAULT_MAX_SHARDS = 32;
 /** Temporal answers an empty poll shortly before this deadline. */
 const DEFAULT_POLL_MS = 30_000;
+/** For a heartbeat or a result. Shorter than the request timeout of the sandbox. */
+const RPC_DEADLINE_MS = 15_000;
 const TASK_QUEUE_KIND_NORMAL = 1;
 const GRPC_DEADLINE_EXCEEDED = 4;
 const GRPC_NOT_FOUND = 5;
@@ -62,7 +64,7 @@ const grpcCode = (error: unknown) => (error as { code?: unknown } | undefined)?.
 /**
  * Takes the activity tasks of the `agent-sandbox-<shard>` queues for the sandboxes, so that a
  * sandbox needs no connection to Temporal. It asks Temporal for a task only while the sandbox of
- * that shard waits for one. It keeps no state, so any orchestrator replica can serve any request.
+ * that shard waits for one. It keeps no task state, so any orchestrator replica can serve any request.
  */
 export class SandboxDispatcher {
   private readonly secret: string;
@@ -140,12 +142,14 @@ export class SandboxDispatcher {
   async heartbeat(shard: number, taskToken: Buffer, details: unknown): Promise<SandboxHeartbeatReply> {
     const { connection, namespace } = this.options;
     try {
-      const reply = await connection.workflowService.recordActivityTaskHeartbeat({
-        namespace,
-        taskToken,
-        identity: identityOf(shard),
-        ...(details === undefined ? {} : { details: { payloads: [defaultPayloadConverter.toPayload(details)] } }),
-      });
+      const reply = await this.withRpcDeadline(() =>
+        connection.workflowService.recordActivityTaskHeartbeat({
+          namespace,
+          taskToken,
+          identity: identityOf(shard),
+          ...(details === undefined ? {} : { details: { payloads: [defaultPayloadConverter.toPayload(details)] } }),
+        }),
+      );
       return {
         abort: Boolean(reply.cancelRequested || reply.activityPaused || reply.activityReset),
         cancelled: Boolean(reply.cancelRequested),
@@ -165,7 +169,7 @@ export class SandboxDispatcher {
     try {
       if ('completed' in outcome) {
         const result = { payloads: [defaultPayloadConverter.toPayload(outcome.completed.value)] };
-        await workflowService.respondActivityTaskCompleted({ ...base, result });
+        await this.withRpcDeadline(() => workflowService.respondActivityTaskCompleted({ ...base, result }));
       } else if ('failed' in outcome) {
         const { message, type, nonRetryable, stack } = outcome.failed;
         const failure = defaultFailureConverter.errorToFailure(
@@ -173,15 +177,19 @@ export class SandboxDispatcher {
           defaultPayloadConverter,
         );
         if (stack) failure.stackTrace = stack;
-        await workflowService.respondActivityTaskFailed({ ...base, failure });
+        await this.withRpcDeadline(() => workflowService.respondActivityTaskFailed({ ...base, failure }));
       } else {
-        await workflowService.respondActivityTaskCanceled(base);
+        await this.withRpcDeadline(() => workflowService.respondActivityTaskCanceled(base));
       }
       return true;
     } catch (error) {
       if (grpcCode(error) === GRPC_NOT_FOUND) return false;
       throw error;
     }
+  }
+
+  private withRpcDeadline<T>(call: () => Promise<T>): Promise<T> {
+    return this.options.connection.withDeadline(Date.now() + RPC_DEADLINE_MS, call);
   }
 
   private sign(shard: number, encodedToken: string): string {

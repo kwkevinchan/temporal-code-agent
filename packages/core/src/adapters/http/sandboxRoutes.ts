@@ -6,9 +6,12 @@ import { HttpError, readBodyWithLimit, sendJson, type Route, type RouteRequest }
 
 /** Above the Temporal payload limit, so Temporal is the one that refuses a large result. */
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
+/** Open polls of one shard on one replica. A sandbox runs 2 task slots. */
+const MAX_POLLS_PER_SHARD = 8;
 
 /** `POST /sandbox/<shard>/{poll,heartbeat,result}`, each with the token of that shard. */
 export function sandboxRoutes(dispatcher: SandboxDispatcher): Route[] {
+  const openPolls = new Map<number, number>();
   const route = (name: string, handle: (shard: number, request: RouteRequest) => Promise<void>): Route => ({
     method: 'POST',
     path: new RegExp(`^/sandbox/([^/]+)/${name}$`),
@@ -20,9 +23,17 @@ export function sandboxRoutes(dispatcher: SandboxDispatcher): Route[] {
       if (dispatcher.closed) {
         throw new HttpError(503, 'orchestrator is shutting down', undefined, { connection: 'close' });
       }
+      const open = openPolls.get(shard) ?? 0;
+      if (open >= MAX_POLLS_PER_SHARD) throw new HttpError(429, 'too many open polls for this shard');
+      openPolls.set(shard, open + 1);
       const left = new AbortController();
       res.once('close', () => left.abort());
-      const task = await dispatcher.poll(shard, left.signal);
+      let task;
+      try {
+        task = await dispatcher.poll(shard, left.signal);
+      } finally {
+        openPolls.set(shard, openPolls.get(shard)! - 1);
+      }
       if (!task) {
         res.writeHead(204).end();
       } else if (res.destroyed) {
