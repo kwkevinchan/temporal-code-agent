@@ -1,5 +1,26 @@
 # Upgrading
 
+## v0.3.0 to v0.3.1 (Breaking Changes)
+
+A sandbox no longer connects to Temporal directly. The orchestrator polls the `agent-sandbox-<shard>` queues and serves tasks to sandboxes over HTTP on port `8080`. Workflow and activity definitions do not change, so in-flight runs continue after upgrade.
+
+1. **Upgrade orchestrator, sandbox, and Helm chart together**:
+   - Update both container images and the chart to `0.3.1` in the same rollout so the orchestrator exposes `POST /sandbox/<shard>/{poll,heartbeat,result}` when `0.3.1` sandboxes start.
+2. **Set `SANDBOX_AUTH_SECRET` (required, 32 characters or more)**:
+   - **Helm**: set `sandbox.auth.existingSecret` (pointing to a Secret with key `SANDBOX_AUTH_SECRET`) or `sandbox.auth.secret`. The chart fails template rendering if neither is set.
+   - **Docker Compose / non-Helm**: run the sandbox image once as an init step with `WORKER_ROLE=sandbox-token`, `SANDBOX_AUTH_SECRET`, `SANDBOX_SHARD`, and `SANDBOX_AUTH_TOKEN_FILE`, then pass `SANDBOX_AUTH_TOKEN_FILE` and `ORCHESTRATOR_URL` to the sandbox container. See [`deploy/docker-compose.yaml`](../deploy/docker-compose.yaml).
+3. **Remove deleted Helm NetworkPolicy keys**:
+   - Remove `networkPolicy.temporalPeers` and `networkPolicy.temporalPort` from your `values.yaml` if present. Sandboxes ignore `TEMPORAL_ADDRESS` and `TEMPORAL_NAMESPACE`.
+4. **Check sandbox resource limits**:
+   - The chart now sets default limits on each sandbox pod (`cpu: "2"`, `memory: 4Gi`). If your `sandbox.resources.requests` are higher, raise `sandbox.resources.limits` as well so Kubernetes accepts the pod.
+5. **Check workspace repository access**:
+   - Resuming a workspace now checks the repository against the readable list even when `REPO_ACCESS_ENABLED=false`. Workspaces for repositories removed from that list fail with `workspace_repo_denied`.
+
+```sh
+helm upgrade code-agent oci://ghcr.io/kwkevinchan/temporal-code-agent/charts/temporal-code-agent \
+  --version 0.3.1 --namespace code-agent -f values.yaml
+```
+
 ## v0.1.x to v0.2.0 (Breaking Changes)
 
 > **Drain in-flight workflows before upgrading.** This release changes the `codeAgentWorkflow` input contract and replaces human-wait signals with validated Temporal Updates without backward replay patches. Existing `v0.1.x` runs cannot replay on the new worker code and must finish before deploying.
