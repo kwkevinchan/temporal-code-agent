@@ -61,6 +61,7 @@ const EXPECTED_PUBLIC_EXPORTS = {
     'shortTitle',
     'wrapUntrusted',
   ],
+  '@temporal-code-agent/core/sandboxAuth': ['MIN_SANDBOX_SECRET_CHARS', 'parseSandboxAuthSecret', 'sandboxToken'],
   '@temporal-code-agent/core/truncate': ['truncateHeadTail'],
   '@temporal-code-agent/core/provider': ['isSandboxUnavailableError'],
   '@temporal-code-agent/core/agentRunner': [],
@@ -238,15 +239,15 @@ test('package.json exports map counts and main entrypoints match contract', () =
   const grantPkg = readPkg('grant-backstage');
   const authPkg = readPkg('auth-keycloak');
 
-  assert.equal(Object.keys(corePkg.exports).length, 19);
+  assert.equal(Object.keys(corePkg.exports).length, 20);
   assert.equal(Object.keys(sandboxPkg.exports).length, 3);
   assert.equal(grantPkg.main, 'dist/index.js');
   assert.equal(authPkg.main, 'dist/index.js');
 });
 
-test('all 24 public entrypoints expose the exact expected runtime export keys', () => {
+test('all 25 public entrypoints expose the exact expected runtime export keys', () => {
   const entries = Object.entries(EXPECTED_PUBLIC_EXPORTS);
-  assert.equal(entries.length, 24);
+  assert.equal(entries.length, 25);
 
   for (const [specifier, expectedKeys] of entries) {
     const mod = require(specifier);

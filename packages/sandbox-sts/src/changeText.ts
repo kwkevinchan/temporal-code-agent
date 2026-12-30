@@ -1,4 +1,4 @@
-import { ApplicationFailure } from '@temporalio/activity';
+import { ApplicationFailure } from '@temporalio/common';
 import {
   GITHUB_TEMPLATE_PATHS,
   GITLAB_TEMPLATE_DIR,

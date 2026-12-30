@@ -15,6 +15,10 @@
       "types": "./dist/adapters/env-config/configEntry.d.ts",
       "default": "./dist/adapters/env-config/configEntry.js"
     },
+    "./sandboxAuth": {
+      "types": "./dist/adapters/env-config/sandboxAuth.d.ts",
+      "default": "./dist/adapters/env-config/sandboxAuth.js"
+    },
     "./truncate": {
       "types": "./dist/domain/shared/truncate.d.ts",
       "default": "./dist/domain/shared/truncate.js"
@@ -87,6 +91,7 @@
   "typesVersions": {
     "*": {
       "config": ["dist/adapters/env-config/configEntry.d.ts"],
+      "sandboxAuth": ["dist/adapters/env-config/sandboxAuth.d.ts"],
       "truncate": ["dist/domain/shared/truncate.d.ts"],
       "provider": ["dist/usecases/ports/sandboxProvider.d.ts"],
       "agentRunner": ["dist/usecases/ports/agentRunner.d.ts"],

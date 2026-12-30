@@ -1,4 +1,4 @@
-import { ApplicationFailure, Context } from '@temporalio/activity';
+import { ApplicationFailure } from '@temporalio/common';
 import { spawn } from 'node:child_process';
 import { chmod, lstat, rm, stat } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
@@ -39,6 +39,12 @@ import { runVerify } from './verify';
 import { changedFiles, cleanupWorktree, prepare, touch, writePatchFile } from './workspace';
 
 const DEFAULT_HEARTBEAT_MS = Number(process.env.HEARTBEAT_MS ?? 30_000);
+
+/** Without a task there is nothing to report to and nothing that cancels. */
+const NO_TASK_CONTEXT: ActivityContextLike = {
+  heartbeat: () => {},
+  cancellationSignal: new AbortController().signal,
+};
 
 /** Reads a file the coder left in the worktree, and deletes it. A symlink out of the worktree is ignored. */
 async function takeSidecar(workdir: string, rel: string, maxChars: number): Promise<string | undefined> {
@@ -93,7 +99,7 @@ export type SandboxActivitiesDeps = {
 };
 
 /**
- * Starts the periodic Temporal activity heartbeat, the immediate `queued` beat,
+ * Starts the periodic activity heartbeat, the immediate `queued` beat,
  * and (when a workspace lease is attached) a periodic HTTP lease heartbeat to
  * the orchestrator proxy so long activities never lose their workspace lease.
  * Caller clears it in `finally`.
@@ -160,14 +166,14 @@ async function assertUnchanged(workdir: string): Promise<void> {
 }
 
 /**
- * Factory for sandbox Temporal activities parameterized by `AgentRunner`,
+ * Factory for sandbox activities parameterized by `AgentRunner`,
  * keeping workspace locking, read-only permissions, heartbeats, patch
  * upload, and chain-end snapshots independent of the underlying coding agent.
  */
 export function createSandboxActivities(deps: SandboxActivitiesDeps = {}) {
   const getRunner = () => deps.runner ?? createAgentRunner();
   const heartbeatMs = deps.heartbeatMs ?? DEFAULT_HEARTBEAT_MS;
-  const getContext = deps.getContext ?? (() => Context.current());
+  const getContext = deps.getContext ?? (() => NO_TASK_CONTEXT);
   const resolveLockFile = deps.lockFilePath ?? lockFile;
 
   /**
@@ -193,13 +199,7 @@ export function createSandboxActivities(deps: SandboxActivitiesDeps = {}) {
 
   return {
     async prepareWorkspace(input: PrepareInput): Promise<Prepared> {
-      let context: ActivityContextLike | undefined;
-      try {
-        context = getContext();
-      } catch {
-        context = undefined;
-      }
-      const stopHeartbeat = startHeartbeat(context, 'preparing', heartbeatMs, input.workspaceLease);
+      const stopHeartbeat = startHeartbeat(getContext(), 'preparing', heartbeatMs, input.workspaceLease);
       try {
         return await withWorkspaceErrors(() => prepare(input));
       } finally {

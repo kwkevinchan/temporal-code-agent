@@ -1,4 +1,4 @@
-import { ApplicationFailure } from '@temporalio/activity';
+import { ApplicationFailure } from '@temporalio/common';
 import { spawn } from 'node:child_process';
 
 const RELEASE_TIMEOUT_MS = 2_000;
