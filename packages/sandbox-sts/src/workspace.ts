@@ -82,6 +82,7 @@ async function prepareScratch(input: PrepareInput): Promise<Prepared> {
   const path = sessionDir(input.workspaceKey, input.taskId);
   await mkdirp('locks');
   await removeTree(path);
+  await removeTree(heldConfigDir(path));
   await mkdir(path, { recursive: true });
   return { path, sha: '', ...(await finishPrepare(path, input, { kind: 'scratch' })) };
 }
@@ -138,6 +139,7 @@ export async function prepare(input: PrepareInput): Promise<Prepared> {
     await git(['worktree', 'prune'], { cwd: mirror });
     // Only a retry of this very task finds a leftover here; its files may be read-only.
     await removeTree(path);
+    await removeTree(heldConfigDir(path));
     await git(['worktree', 'add', '--detach', path, `refs/heads/${branch}`], { cwd: mirror });
   });
   const restored = await finishPrepare(path, input, { repo, branch });
