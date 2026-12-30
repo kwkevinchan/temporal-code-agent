@@ -16,6 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Enforce the token limit of a run across concurrent requests of the LLM proxy. The proxy books the `max_tokens` of a request before it forwards it, so a request can now be refused with `403 token_limit_reached` while another request of the same run still holds the rest of the limit.
 - Limit the LLM proxy to 4 concurrent requests per run key and orchestrator replica (`429 too_many_requests`) and to 8 MiB per request (`413 request_too_large`), send `n` as `1`, and apply the output token cap to `max_completion_tokens` too.
 - Redact the text between PEM private key markers as one block only when it is base64 in long pieces, like a key. Other text between the markers stays readable, and long base64 runs in it are still redacted. A recorded write approval now says how many characters each redaction hides.
+- Read `.code-agent/question.md` and `.code-agent/memory.md` of a coder run like the other files of the coder: a symlink that leaves the worktree is ignored. A `question.md` that came with the checkout is removed before the run.
 
 ## [0.3.0] - 2026-12-30
 

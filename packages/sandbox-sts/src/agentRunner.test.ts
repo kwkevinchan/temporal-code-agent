@@ -1,7 +1,7 @@
 import { strict as assert } from 'node:assert';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync } from 'node:fs';
-import { access, constants, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, constants, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -319,6 +319,44 @@ test('withLock aborts queued waiter on cancellationSignal and releases flock cle
     // A subsequent waiter acquires the lock cleanly (no leaked holder).
     const after = await withLock(lockPath, async () => 'acquired');
     assert.equal(after, 'acquired');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('runAgent ignores a question file of the checkout and a symlink that leaves the worktree', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agent-sidecar-'));
+  try {
+    const workdir = initTempGitRepo(root, 'ws-l', 't1');
+    await mkdir(join(root, 'locks'), { recursive: true });
+    await mkdir(join(workdir, '.code-agent'), { recursive: true });
+    await writeFile(join(workdir, '.code-agent', 'question.md'), 'from the checkout\n');
+    await writeFile(join(root, 'outside.md'), 'text of another file\n');
+    let linkOutside = false;
+    const acts = createSandboxActivities({
+      runner: {
+        name: 'fake',
+        async run(input) {
+          if (linkOutside) await symlink(join(root, 'outside.md'), join(input.workdir, '.code-agent', 'question.md'));
+          return { summary: 'done', bashLog: [] };
+        },
+      },
+      heartbeatMs: 500,
+      lockFilePath: key => join(root, 'locks', `${key}.lock`),
+      getContext: () => ({ heartbeat: () => {}, cancellationSignal: new AbortController().signal }),
+    });
+    const input = {
+      workspaceKey: 'ws-l',
+      role: 'coder' as const,
+      path: workdir,
+      spec: 'change',
+      llmBaseUrl: 'http://orchestrator:8080/v1',
+      runKey: 'rk-1',
+      maxSeconds: 60,
+    };
+    assert.equal((await acts.runAgent(input)).question, undefined);
+    linkOutside = true;
+    assert.equal((await acts.runAgent(input)).question, undefined);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
