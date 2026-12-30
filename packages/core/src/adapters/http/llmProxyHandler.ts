@@ -21,6 +21,12 @@ function tokenLimitReached(maxTokens: number): HttpError {
   return new HttpError(403, `token limit of ${maxTokens} reached for this run`, 'token_limit_reached');
 }
 
+/** A token count from a client, or undefined when it is not a number of at least 1. */
+function tokenCount(value: unknown): number | undefined {
+  const count = Math.floor(Number(value));
+  return Number.isFinite(count) && count >= 1 ? count : undefined;
+}
+
 /**
  * Books up to `wanted` output tokens before the request is forwarded, so that concurrent requests see
  * them. `addUsage` is atomic, also across replicas. Returns what was booked.
@@ -76,7 +82,7 @@ async function forward(
   body.model = upstream.model;
   if (body.n !== undefined) body.n = 1;
   // Keep one answer from using the rest of the budget.
-  const asked = Number(body.max_completion_tokens) || Number(body.max_tokens) || 8192;
+  const asked = tokenCount(body.max_completion_tokens) ?? tokenCount(body.max_tokens) ?? 8192;
   let allowed = Math.min(asked, Math.max(256, run.maxTokens - run.used));
   // A run without a limit has nothing to book.
   const reserved = run.maxTokens < MAX_RUN_COUNT ? await reserveTokens(run, runKeys, allowed) : 0;

@@ -1080,4 +1080,16 @@ test('GitLab merge request description keeps command lines as text, except in a 
     description,
     ['\\/label ~x', '  \\/assign @y', 'a /b', '```sh', '/usr/bin/env', '```', '```', '\\/close'].join('\n'),
   );
+
+  // Backticks after the opening fence make it inline code, so the next line is still a command.
+  for (const inline of ['```x```', '```foo`bar']) {
+    await gitlab.openChange({
+      repo: 'g/p',
+      baseBranch: 'main',
+      headBranch: 'code-agent/q',
+      title: 't',
+      body: [inline, '/label ~x', '```'].join('\n'),
+    });
+    assert.equal(description, [inline, '\\/label ~x', '```'].join('\n'));
+  }
 });

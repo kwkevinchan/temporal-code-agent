@@ -59,7 +59,8 @@ async function takeSidecar(workdir: string, rel: string, maxChars: number): Prom
 async function removeCheckedOutQuestion(workdir: string): Promise<void> {
   // Never delete through a linked directory.
   const parent = await lstat(join(workdir, dirname(QUESTION_PATH))).catch(() => undefined);
-  if (parent?.isDirectory()) await rm(join(workdir, QUESTION_PATH), { force: true });
+  // Recursive, because a checkout can hold a directory of that name.
+  if (parent?.isDirectory()) await rm(join(workdir, QUESTION_PATH), { recursive: true, force: true });
 }
 
 /** The pull request text the coder wrote, or the template that stands in for a missing description. */

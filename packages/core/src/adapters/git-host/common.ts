@@ -67,7 +67,8 @@ function escapeQuickActions(description: string): string {
         return line;
       }
       const closes = (later: string) => later.startsWith('`'.repeat(ticks)) && /^`+\s*$/.test(later);
-      if (ticks && lines.slice(i + 1).some(closes)) {
+      // A line with a backtick after the fence is inline code, not the start of a block.
+      if (ticks && !line.slice(ticks).includes('`') && lines.slice(i + 1).some(closes)) {
         fence = ticks;
         return line;
       }

@@ -315,6 +315,17 @@ test('requests of one run that overlap are limited, and their tokens are booked 
   release();
   assert.equal((await next).status, 200, 'the unused part of the booking is returned');
 
+  // A negative or fractional cap books nothing below 1 and no fraction.
+  const odd = await proxy.issue('wf-odd', 60_000, 100_000);
+  for (const [sent, forwarded] of [[-500_000, 8192], [1.5, 1], [0.5, 8192]]) {
+    const answered = call(port, odd, { messages: [], max_completion_tokens: sent });
+    await settle();
+    assert.equal(seen.at(-1).max_completion_tokens, forwarded);
+    assert.equal(seen.at(-1).max_tokens, forwarded);
+    release();
+    assert.equal((await answered).status, 200);
+  }
+
   assert.equal((await call(port, key, { messages: ['x'.repeat(9 * 1024 * 1024)] })).status, 413);
   await proxy.close();
   server.close();
