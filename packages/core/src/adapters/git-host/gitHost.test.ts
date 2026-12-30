@@ -1065,3 +1065,19 @@ test('only a bundle can skip the readable allowlist', async () => {
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('GitLab merge request description keeps command lines as text, except in a closed code block', async () => {
+  let description = '';
+  const fetchImpl = (async (_url: string, init?: RequestInit) => {
+    if (init?.method !== 'POST') return new Response('[]');
+    description = (JSON.parse(String(init.body)) as { description: string }).description;
+    return new Response(JSON.stringify({ web_url: 'https://gitlab.example.com/mr/1', iid: 1 }), { status: 201 });
+  }) as typeof fetch;
+  const gitlab = new GitLabHost({ baseUrl: 'https://gitlab.example.com', token: 'glpat-test', fetchImpl });
+  const body = ['/label ~x', '  /assign @y', 'a /b', '```sh', '/usr/bin/env', '```', '```', '/close'].join('\n');
+  await gitlab.openChange({ repo: 'g/p', baseBranch: 'main', headBranch: 'code-agent/q', title: 't', body });
+  assert.equal(
+    description,
+    ['\\/label ~x', '  \\/assign @y', 'a /b', '```sh', '/usr/bin/env', '```', '```', '\\/close'].join('\n'),
+  );
+});

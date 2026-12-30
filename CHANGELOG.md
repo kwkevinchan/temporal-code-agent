@@ -18,6 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Redact the text between PEM private key markers as one block only when it is base64 in long pieces, like a key. Other text between the markers stays readable, and long base64 runs in it are still redacted. A recorded write approval now says how many characters each redaction hides.
 - Read `.code-agent/question.md` and `.code-agent/memory.md` of a coder run like the other files of the coder: a symlink that leaves the worktree is ignored. A `question.md` that came with the checkout is removed before the run.
 - Check the repository of a workspace against the readable list on every resume, also when `REPO_ACCESS_ENABLED` is off. A workspace of a repository that you removed from the list now fails with `workspace_repo_denied`.
+- Keep a line of a GitLab merge request description that starts with `/` as text, so that GitLab does not run it as a quick action. Lines of a closed ``` block do not change.
 
 ## [0.3.0] - 2026-12-30
 
