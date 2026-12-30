@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Show the input of a `workflow` step that waits for approval. `waitingForApproval` of `delegationStatus` has `input` (secrets redacted), `inputHash`, and `selfAdded`. `approveStep` takes an optional `inputHash` and rejects a value that does not match — [Delegation](./docs/delegation.md#temporal-updates-and-queries).
+
 ### Fixed
 
 - Give each push of `orchestrator` its own Git worktree, run pushes to the same branch one after the other within one replica, keep the process running when `git` exits before it reads its input, and check `GIT_BLOCKED_PATHS` again on the commit that is pushed.

@@ -1,5 +1,16 @@
-import type { DelegationStep } from '../../domain/delegation/types';
+import type { DelegationStep, PendingApprovalState } from '../../domain/delegation/types';
+import { redactForLog } from '../../domain/security/redact';
+import { sha256Hex } from '../../domain/shared/repoPath';
 import { renewDuringWait, type DelegationRun } from './delegationRun';
+
+/** What the approver sees of the input of a `workflow` step. Not truncated, so nothing is out of sight. */
+function inputForApproval(step: DelegationStep): Pick<PendingApprovalState, 'input' | 'inputHash'> {
+  if (step.kind !== 'workflow') return {};
+  return {
+    input: redactForLog(step.input, [], Number.POSITIVE_INFINITY),
+    inputHash: sha256Hex(JSON.stringify(step.input)),
+  };
+}
 
 /**
  * Waits until a person decides on a step. The wait does not use up execution
@@ -7,8 +18,9 @@ import { renewDuringWait, type DelegationRun } from './delegationRun';
  */
 export async function waitForStepApproval(
   run: DelegationRun,
-  { id: stepId, title, entityRef, dod }: DelegationStep,
+  step: DelegationStep,
 ): Promise<'approve' | 'reject' | 'stopped' | 'timeout'> {
+  const { id: stepId, title, entityRef, dod, selfAdded } = step;
   const { runtime, workspace } = run;
   const { approvalTimeoutMs } = run.plan.limits;
   const { leaseTtlMs, renewMs } = workspace.waitLease(approvalTimeoutMs);
@@ -19,6 +31,8 @@ export async function waitForStepApproval(
     title,
     ...(entityRef ? { entityRef } : {}),
     ...(dod ? { dod } : {}),
+    ...inputForApproval(step),
+    ...(selfAdded ? { selfAdded } : {}),
     requestedAt,
     expiresAt,
   };

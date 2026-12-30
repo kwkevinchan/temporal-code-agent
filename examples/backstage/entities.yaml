@@ -507,6 +507,9 @@ spec:
               type: string
             decidedBy:
               type: string
+            inputHash:
+              type: string
+              description: Copy inputHash of waitingForApproval, so that the decision is bound to the input you saw.
         userField: decidedBy
       - name: addStep
         description: Append a self-added step with required Definition of Done and target entityRef.
