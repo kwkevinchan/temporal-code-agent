@@ -50,7 +50,8 @@ function sortValue(value: unknown): unknown {
  * Truncating would make a later identical call fail to match.
  */
 function redactArguments(value: unknown, secrets: readonly string[]): { arguments: unknown } | undefined {
-  const redacted = redactText(canonicalJson(value), secrets);
+  // The approver is told how much of an argument is out of sight.
+  const redacted = redactText(canonicalJson(value), secrets, hidden => `[redacted: ${hidden} characters hidden]`);
   if (redacted.length > MAX_WRITE_APPROVAL_ARG_CHARS) return undefined;
   try {
     const parsed: unknown = JSON.parse(redacted);

@@ -1272,7 +1272,7 @@ async function assertPerCallWriteApprovals(stores: OrchestratorStores, prefix: s
     const stored = JSON.stringify((await approvalsOf(stores, runId))[0].arguments);
     assert.equal(stored.includes(key), false);
     assert.equal(stored.includes(LEAKED_JWT), false);
-    assert.match(stored, /\[redacted\]/);
+    assert.match(stored, /\[redacted: \d+ characters hidden\]/);
     const blockedRow = (await stores.mcpCalls.listByRun(runId)).find(row => row.tool === 'publish');
     assert.equal(blockedRow?.outcome, 'blocked');
     assert.equal(JSON.stringify(blockedRow?.params).includes(key), false);
@@ -1420,7 +1420,7 @@ async function assertRedactedSpanNeedsOwnApproval(stores: OrchestratorStores, pr
     assert.equal(stored.length, 1);
     assert.equal(stored[0].argsHash, argumentsHash(firstArgs));
     assert.notEqual(argumentsHash(firstArgs), argumentsHash(secondArgs));
-    assert.deepEqual(stored[0].arguments, { token: '[redacted]' });
+    assert.deepEqual(stored[0].arguments, { token: '[redacted: 20 characters hidden]' });
 
     await approveMatching(stores, runId, item => item.argsHash === argumentsHash(firstArgs));
     const other = await post(stack.port, key, rpc('tools/call', { name: 'docs__publish', arguments: secondArgs }));

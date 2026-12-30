@@ -32,3 +32,13 @@ test('classic and routable GitLab tokens are removed whole', () => {
   const token = `glpat-${'a'.repeat(20)}`;
   assert.equal(redactText(`${token} ${token}.01.123456789 ${token}- ${token}.`, []), '[redacted] [redacted] [redacted] [redacted].');
 });
+
+test('text between PEM markers stays readable unless it is base64', () => {
+  const footer = '-----END PRIVATE KEY-----';
+  const prose = `See log ${header} drop the users table ${footer} done`;
+  assert.equal(redactText(prose, []), prose);
+  assert.equal(redactText(`${header}\n${key}\n${footer}`, []), '[redacted]');
+  assert.deepEqual(redactForLog({ err: `${header}\n> ${key}\n> ${footer}` }, []), {
+    err: `${header}\n> [redacted]\n> ${footer}`,
+  });
+});
