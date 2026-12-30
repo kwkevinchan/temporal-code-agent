@@ -1,4 +1,4 @@
-import { ApplicationFailure } from '@temporalio/activity';
+import { ApplicationFailure } from '@temporalio/common';
 import {
   MAX_PR_BODY_CHARS,
   PR_BODY_REL,

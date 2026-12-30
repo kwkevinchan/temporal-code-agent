@@ -1,5 +1,5 @@
 # Local deployment: Temporal dev server, orchestrator (holds keys), and sandbox (no keys).
-# Set LLM_BASE_URL, LLM_API_KEY, and LLM_MODEL before running `docker compose -f deploy/docker-compose.yaml up --build`.
+# Set LLM_BASE_URL, LLM_API_KEY, LLM_MODEL, and SANDBOX_AUTH_SECRET (32+ characters) before running `docker compose -f deploy/docker-compose.yaml up --build`.
 name: temporal-code-agent
 services:
   temporal:
@@ -14,6 +14,7 @@ services:
       - --search-attribute=ApprovalGroups=KeywordList
       - --search-attribute=ReauthPending=Bool
     ports: ['127.0.0.1:8233:8233']
+    networks: [default]
 
   orchestrator:
     build: { context: .., target: orchestrator }
@@ -36,20 +37,43 @@ services:
       # Optional shared HMAC secret when using @temporal-code-agent/grant-backstage.
       ASYNC_TASK_GRANT_SECRET: ${ASYNC_TASK_GRANT_SECRET:-}
       ALLOW_UNVERIFIED_RUNS: ${ALLOW_UNVERIFIED_RUNS:-false}
+      # Signs the token of each sandbox shard. The sandbox itself never gets it.
+      SANDBOX_AUTH_SECRET: ${SANDBOX_AUTH_SECRET:-}
     volumes: ['${GIT_SSH_KEY_FILE:-/dev/null}:/run/secrets/git_ssh:ro']
     depends_on: [temporal]
     restart: on-failure
+    networks: [default, sandbox]
 
-  # No keys. Its only way to a model is the orchestrator proxy with a per-run key.
+  # Writes the token of shard 0 for the sandbox, then exits.
+  sandbox-token:
+    build: { context: .., target: sandbox }
+    environment:
+      WORKER_ROLE: sandbox-token
+      SANDBOX_AUTH_SECRET: ${SANDBOX_AUTH_SECRET:-}
+      SANDBOX_AUTH_TOKEN_FILE: /run/sandbox-auth/token
+    volumes: ['sandbox-auth:/run/sandbox-auth']
+    network_mode: none
+
+  # No keys. It reaches only the orchestrator: for its tasks, and for a model with a per-run key.
   sandbox:
     build: { context: .., target: sandbox }
     environment:
       HEARTBEAT_MS: ${HEARTBEAT_MS:-30000}
-      TEMPORAL_ADDRESS: temporal:7233
+      ORCHESTRATOR_URL: http://orchestrator:8080
+      SANDBOX_AUTH_TOKEN_FILE: /run/sandbox-auth/token
       REPO_MEMORY_ENABLED: ${REPO_MEMORY_ENABLED:-}
-    volumes: ['workspace:/workspace']
-    depends_on: [temporal, orchestrator]
+    volumes: ['workspace:/workspace', 'sandbox-auth:/run/sandbox-auth:ro']
+    depends_on:
+      orchestrator: { condition: service_started }
+      sandbox-token: { condition: service_completed_successfully }
+    # Temporal is not on this network.
+    networks: [sandbox]
     restart: on-failure
+
+networks:
+  default:
+  sandbox:
 
 volumes:
   workspace:
+  sandbox-auth:

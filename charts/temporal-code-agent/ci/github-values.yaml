@@ -17,3 +17,6 @@ repoAccess:
   enabled: true
 grant:
   allowUnverifiedRuns: true
+sandbox:
+  auth:
+    existingSecret: sandbox-auth

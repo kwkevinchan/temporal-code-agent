@@ -9,11 +9,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 
 - Add the Helm value `sandbox.tmpSizeLimit` to limit the size of `/tmp` on a sandbox pod. It is empty by default.
+- Add the orchestrator routes `POST /sandbox/<shard>/{poll,heartbeat,result}` and the export `@temporal-code-agent/core/sandboxAuth`.
 
 - Show the input of a `workflow` step that waits for approval. `waitingForApproval` of `delegationStatus` has `input` (secrets redacted), `inputHash`, and `selfAdded`. `approveStep` takes an optional `inputHash` and rejects a value that does not match — [Delegation](./docs/delegation.md#temporal-updates-and-queries).
 
 ### Changed
 
+- **Breaking:** a sandbox no longer connects to Temporal. The orchestrator polls the `agent-sandbox-<shard>` queues and hands the tasks to the sandboxes on its port `8080`. Workflow and activity definitions do not change. To upgrade:
+  - Upgrade the `orchestrator` and `sandbox` images and the chart together.
+  - Set `SANDBOX_AUTH_SECRET` (32 characters or more) on the orchestrator. With Helm, set `sandbox.auth.existingSecret` or `sandbox.auth.secret`; the chart fails without one of them.
+  - Outside Helm, run the sandbox image once with `WORKER_ROLE=sandbox-token`, `SANDBOX_AUTH_SECRET`, `SANDBOX_SHARD`, and `SANDBOX_AUTH_TOKEN_FILE`, then give the sandbox `SANDBOX_AUTH_TOKEN_FILE` and `ORCHESTRATOR_URL`. See `deploy/docker-compose.yaml`.
+  - The sandbox ignores `TEMPORAL_ADDRESS` and `TEMPORAL_NAMESPACE`, and the sandbox image has no Temporal client or worker.
+  - The Helm values `networkPolicy.temporalPeers` and `networkPolicy.temporalPort` are removed.
 - The Helm chart sets resource limits on each sandbox pod by default: cpu `2` and memory `4Gi`. If your `sandbox.resources.requests` are higher, set higher limits too, or Kubernetes rejects the pod. A run that needs more memory than the limit is stopped by Kubernetes.
 
 ### Fixed

@@ -23,6 +23,18 @@ COPY --from=build /app/packages/grant-backstage/dist /app/packages/grant-backsta
 COPY --from=build /app/packages/auth-keycloak/package.json /app/packages/auth-keycloak/
 COPY --from=build /app/packages/auth-keycloak/dist /app/packages/auth-keycloak/dist
 
+# The sandbox connects only to the orchestrator, so it gets no Temporal client or worker.
+FROM build AS sandbox-build
+RUN cd node_modules/@temporalio && rm -rf activity client core-bridge nexus worker workflow
+
+FROM scratch AS sandbox-app
+COPY --from=sandbox-build /app/node_modules /app/node_modules
+COPY --from=sandbox-build /app/package.json /app/entrypoint.mjs /app/
+COPY --from=sandbox-build /app/packages/core/package.json /app/packages/core/
+COPY --from=sandbox-build /app/packages/core/dist /app/packages/core/dist
+COPY --from=sandbox-build /app/packages/sandbox-sts/package.json /app/packages/sandbox-sts/
+COPY --from=sandbox-build /app/packages/sandbox-sts/dist /app/packages/sandbox-sts/dist
+
 # Holds the LLM key and git credentials; pushes branches and opens PRs/MRs.
 FROM node:24-bookworm-slim AS orchestrator
 # The Temporal Rust core needs the system CA bundle.
@@ -38,9 +50,10 @@ CMD ["node", "entrypoint.mjs"]
 FROM node:24-bookworm-slim AS sandbox
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git \
   && rm -rf /var/lib/apt/lists/*
-RUN npm install -g --no-audit --no-fund opencode-ai@1.19.6 && mkdir -p /workspace && chown node:node /workspace
+RUN npm install -g --no-audit --no-fund opencode-ai@1.19.6 \
+  && mkdir -p /workspace /run/sandbox-auth && chown node:node /workspace /run/sandbox-auth
 ENV OPENCODE_DISABLE_AUTOUPDATE=1 WORKER_ROLE=sandbox
 WORKDIR /app
-COPY --from=app /app ./
+COPY --from=sandbox-app /app ./
 USER node
 CMD ["node", "entrypoint.mjs"]

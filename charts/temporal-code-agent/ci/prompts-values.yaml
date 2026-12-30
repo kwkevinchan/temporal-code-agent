@@ -15,6 +15,8 @@ repoMemory:
   enabled: true
   instructions: 'Focus on service ownership, migration pitfalls, and API conventions.'
 sandbox:
+  auth:
+    secret: ci-only-sandbox-secret-0123456789abcdef
   prompts:
     researcher: 'You are a read-only code researcher. Reply concisely in the language of the question.'
     coder: 'You are a focused coder. Keep diffs minimal and reply in the language of the task.'

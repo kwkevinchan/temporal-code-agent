@@ -18,9 +18,14 @@ spec:
     metadata:
       labels:
         {{- include "tca.selector" $sel | nindent 8 }}
-      {{- if not .Values.llm.existingSecret }}
+      {{- if or (not .Values.llm.existingSecret) (not .Values.sandbox.auth.existingSecret) }}
       annotations:
+        {{- if not .Values.llm.existingSecret }}
         checksum/llm: {{ include (print $.Template.BasePath "/llm-secret.yaml") . | sha256sum }}
+        {{- end }}
+        {{- if not .Values.sandbox.auth.existingSecret }}
+        checksum/sandbox-auth: {{ .Values.sandbox.auth.secret | sha256sum }}
+        {{- end }}
       {{- end }}
     spec:
       serviceAccountName: {{ include "tca.orchestrator" . }}
@@ -47,6 +52,8 @@ spec:
               value: {{ printf "http://%s:8080/v1" (include "tca.orchestrator" .) | quote }}
             - name: SANDBOX_DNS_HOST
               value: {{ include "tca.sandbox" . | quote }}
+            - name: SANDBOX_AUTH_SECRET
+              valueFrom: { secretKeyRef: { name: {{ include "tca.sandboxAuthSecret" . }}, key: SANDBOX_AUTH_SECRET } }
             {{- $oauth := .Values.llm.oauth | default dict }}
             {{- $hasOAuthSkew := and (hasKey $oauth "refreshSkewSeconds") (not (kindIs "invalid" $oauth.refreshSkewSeconds)) (ne (toString $oauth.refreshSkewSeconds) "") }}
             {{- if $oauth.enabled }}
