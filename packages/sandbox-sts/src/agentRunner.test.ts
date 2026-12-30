@@ -355,6 +355,8 @@ test('runAgent ignores a question file of the checkout and a symlink that leaves
       maxSeconds: 60,
     };
     assert.equal((await acts.runAgent(input)).question, undefined);
+    await mkdir(join(workdir, '.code-agent', 'question.md', 'inner'), { recursive: true });
+    assert.equal((await acts.runAgent(input)).question, undefined);
     linkOutside = true;
     assert.equal((await acts.runAgent(input)).question, undefined);
   } finally {
