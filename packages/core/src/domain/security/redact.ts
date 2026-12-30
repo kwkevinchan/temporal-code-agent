@@ -44,10 +44,8 @@ export function redactSecrets(text: string, secrets: readonly string[] = []): st
 /** True when the text between two markers reads as a key body: base64 in long pieces. */
 function isKeyBody(text: string): boolean {
   const chunks = text.split(PEM_LAYOUT_RE).filter(Boolean);
-  const length = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
-  return (
-    length % 4 === 0 &&
-    chunks.every((chunk, i) => BASE64_CHUNK_RE.test(chunk) && (i === chunks.length - 1 || chunk.length >= MIN_KEY_CHUNK_CHARS))
+  return chunks.every(
+    (chunk, i) => BASE64_CHUNK_RE.test(chunk) && (i === chunks.length - 1 || chunk.length >= MIN_KEY_CHUNK_CHARS),
   );
 }
 
