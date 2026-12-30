@@ -28,8 +28,8 @@ A `coder` run can pause for a human (verify failure, revision cap, `.code-agent/
 
 | Piece | Role |
 |---|---|
-| Orchestrator worker | Polls `code-agent`. Holds LLM, git, and grant secrets. Serves the HTTP proxy. |
-| Sandbox worker | Polls `agent-sandbox-<pod index>`. Runs OpenCode. Holds no secrets. |
+| Orchestrator worker | Polls `code-agent`, and the sandbox queues on behalf of the sandboxes. Holds LLM, git, and grant secrets. Serves the HTTP proxy. |
+| Sandbox worker | Takes the tasks of `agent-sandbox-<pod index>` from the orchestrator. Runs OpenCode. Holds only the token of its shard. |
 | Temporal | Records workflow history. Local Compose registers search attributes on the dev server. A cluster namespace needs a manual `search-attribute create` before install. |
 | LLM proxy | Orchestrator `:8080`. The sandbox calls `/v1/chat/completions` with the run key. |
 | Git host | `GIT_HOST=github`, `gitlab`, or unset (SSH to `git@github.com`). Compose leaves `GIT_HOST` unset. |
@@ -41,7 +41,7 @@ Install one Helm release per Temporal namespace. Sandbox queues are always named
 | Term | Meaning |
 |---|---|
 | **Orchestrator** | Process that holds secrets, verifies grants, clones git, issues run keys, and runs `codeAgentWorkflow` / `delegationWorkflow` / `userQuotaWorkflow` on queue `code-agent`. |
-| **Sandbox** | Isolated worker with no secrets. One StatefulSet pod serves `agent-sandbox-<N>`. OpenCode runs in a worktree under `/workspace`. |
+| **Sandbox** | Isolated worker with no keys and no connection to Temporal. One StatefulSet pod serves `agent-sandbox-<N>`. OpenCode runs in a worktree under `/workspace`. |
 | **Run key** | Short-lived bearer stored on the orchestrator. The sandbox uses it for the LLM proxy and MCP gateway. Cleanup revokes it. |
 | **LLM proxy** | Orchestrator HTTP server (`:8080`). Forwards `/v1/chat/completions` to `LLM_BASE_URL` with the real credential. Enforces the run's token budget. |
 | **Grant** | Signed token in `delegation.grant` (Backstage AI Chat HMAC when `ASYNC_TASK_GRANT_SECRET` is set). Replay-protected by `jti`. A local Compose run continues without a grant only when `ALLOW_UNVERIFIED_RUNS=true`. |

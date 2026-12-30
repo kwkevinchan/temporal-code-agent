@@ -9,6 +9,8 @@
 {{- define "tca.orchestrator" -}}{{ include "tca.fullname" . }}-orchestrator{{- end -}}
 {{- define "tca.sandbox" -}}{{ include "tca.fullname" . }}-sandbox{{- end -}}
 
+{{- define "tca.sandboxAuthSecret" -}}{{ .Values.sandbox.auth.existingSecret | default (printf "%s-sandbox-auth" (include "tca.fullname" .)) }}{{- end -}}
+
 {{- define "tca.labels" -}}
 app.kubernetes.io/name: {{ .Chart.Name }}
 app.kubernetes.io/instance: {{ .Release.Name }}
@@ -56,6 +58,13 @@ securityContext:
 {{- $v := .Values -}}
 {{- if not $v.temporal.address -}}
 {{- fail "temporal.address is required" -}}
+{{- end -}}
+{{- $sandboxAuth := $v.sandbox.auth -}}
+{{- if and $sandboxAuth.existingSecret $sandboxAuth.secret -}}
+{{- fail "set either sandbox.auth.existingSecret or sandbox.auth.secret, not both" -}}
+{{- end -}}
+{{- if and (not $sandboxAuth.existingSecret) (lt (len (toString $sandboxAuth.secret)) 32) -}}
+{{- fail "set sandbox.auth.existingSecret, or sandbox.auth.secret with at least 32 characters" -}}
 {{- end -}}
 {{- $oauth := $v.llm.oauth | default dict -}}
 {{- $oauthEnabled := $oauth.enabled | default false -}}

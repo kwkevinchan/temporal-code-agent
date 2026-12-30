@@ -21,6 +21,7 @@ Documentation on `main` covers **v0.2.0+** (`role` on workflow input). If you ru
 | `LLM_BASE_URL` | empty | Orchestrator startup fails without a valid `http(s)` upstream. |
 | `LLM_API_KEY` | empty | Required for static LLM auth (OAuth is a separate mode). |
 | `LLM_MODEL` | empty | Required. There is no built-in model name. |
+| `SANDBOX_AUTH_SECRET` | empty | Required, 32 characters or more. Signs the token that the sandbox uses to take its tasks. |
 | `ALLOW_UNVERIFIED_RUNS` | `false` | Grant verification denies a missing grant unless this is the string `true`. |
 | `GIT_ALLOWED_REPOS` | empty | An empty writable list rejects every repository (`repo not allowed`). Use `owner/name`, for example `kwkevinchan/temporal-code-agent`. |
 | `GIT_SSH_KEY_FILE` | `/dev/null` | Mounted at `/run/secrets/git_ssh` on the orchestrator. Use your GitHub SSH private key, for example `$HOME/.ssh/id_ed25519`. |
@@ -38,6 +39,7 @@ export LLM_BASE_URL=https://llm.example.com/v1
 export LLM_API_KEY=sk-example
 export LLM_MODEL=example/model
 export ALLOW_UNVERIFIED_RUNS=true
+export SANDBOX_AUTH_SECRET="$(openssl rand -hex 32)"
 export GIT_ALLOWED_REPOS=kwkevinchan/temporal-code-agent
 export GIT_SSH_KEY_FILE="$HOME/.ssh/id_ed25519"
 

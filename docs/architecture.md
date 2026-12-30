@@ -82,9 +82,10 @@ The Temporal workflow bundle runs inside a deterministic V8 isolate without Node
 | [`adapters/repo-access`](../packages/core/src/adapters/repo-access/README.md) | adapters (Node) | Cross-repository access requests (`request_repo_access`), bundle/`baseCommit` download auth, and audit recording (`repoAccess.ts`). Deps: `domain/*`, `usecases/ports`, `adapters/{env-config,git-host}`, `node:crypto`. |
 | [`adapters/repo-memory`](../packages/core/src/adapters/repo-memory/README.md) | adapters (Node) | Reads `.ai-chat/memory/*.md` entries and distils, filters, and commits new repository memories after coder pushes (`repoMemory.ts`). Deps: `domain/*`, `usecases/ports`, `adapters/{env-config,llm-client,git-cli,git-host}`. |
 | [`adapters/mcp`](../packages/core/src/adapters/mcp/README.md) | adapters (Node) | Stateless MCP Streamable HTTP JSON-RPC gateway, SHA-256 write-approval recording, and upstream MCP HTTP/SSE client (`gateway.ts`, `limits.ts`, `runContext.ts`, `writeApprovalStore.ts`, `upstreamClient.ts`, `upstreamAuth.ts`, `config.ts`). Deps: `domain/*`, `usecases/*`, `adapters/{env-config,grant,token-exchange,repo-access}`, `node:{crypto,fs,http}`. |
-| [`adapters/http`](../packages/core/src/adapters/http/README.md) | adapters (Node) | Serves all 10 orchestrator HTTP routes and streaming LLM `/chat/completions` quota proxy via declarative router and shared middleware (`router.ts`, `llmProxyHandler.ts`, `orchestratorHttpServer.ts`). Deps: `domain/*`, `usecases/*`, `adapters/{store-memory,llm-client,git-cli,repo-access,mcp}`, `node:http`. |
+| [`adapters/http`](../packages/core/src/adapters/http/README.md) | adapters (Node) | Serves all 13 orchestrator HTTP routes and streaming LLM `/chat/completions` quota proxy via declarative router and shared middleware (`router.ts`, `llmProxyHandler.ts`, `orchestratorHttpServer.ts`). Deps: `domain/*`, `usecases/*`, `adapters/{store-memory,llm-client,git-cli,repo-access,mcp}`, `node:http`. |
 | [`adapters/backstage-delivery`](../packages/core/src/adapters/backstage-delivery/README.md) | adapters (Node) | Fresh Backstage user token exchange, owner verification, and finalized delegation result delivery to Backstage Actions API (`deliverResult.ts`). Deps: `domain/*`, `usecases/ports`, `adapters/{token-exchange,env-config}`, `@temporalio/activity`. |
 | [`adapters/temporal-client`](../packages/core/src/adapters/temporal-client/README.md) | adapters (Node) | Live sandbox task queue discovery (with DNS fallback) and quota workflow signal/query client (`discovery.ts`, `quotaClient.ts`). Deps: `domain/*`, `usecases/ports`, `adapters/temporal-workflow/messages`, `@temporalio/client`, `node:dns`. |
+| [`adapters/sandbox-dispatch`](../packages/core/src/adapters/sandbox-dispatch/README.md) | adapters (Node) | Polls the `agent-sandbox-<N>` activity queues for the sandboxes and reports their heartbeats and results to Temporal (`sandboxDispatcher`). |
 | [`adapters/temporal-activities`](../packages/core/src/adapters/temporal-activities/README.md) | adapters (Node) | Wraps services and use cases into the 36 public Temporal activities and maps domain errors to `ApplicationFailure` codes (`grantAndKey.ts`, `workspace.ts`, `gitAndMemory.ts`, `humanAndApproval.ts`, `delegation.ts`, `index.ts`). Deps: `domain/*`, `usecases/*`, Node `adapters/*`, `node:crypto`, `@temporalio/activity`. |
 | [`adapters/temporal-workflow`](../packages/core/src/adapters/temporal-workflow/README.md) | adapters (Workflow) | Sole `@temporalio/workflow` adapter defining message tokens and binding Temporal primitives into `usecases/{code-agent,delegation,quota}` (`messages.ts`, `temporalRuntime.ts`, `codeAgentEntry.ts`, `delegationEntry.ts`, `delegationTypesEntry.ts`, `userQuotaEntry.ts`, `workflowBindings.ts`). Deps: `domain/*`, `usecases/*`, `@temporalio/workflow`. |
 | [`infra`](../packages/core/src/infra/README.md) | infra | Outermost process composition root initializing stores, HTTP gateway, periodic expiry sweeps, and Temporal orchestrator worker (`storeFactory.ts`, `startOrchestrator.ts`). Deps: `domain/*`, `usecases/*`, `adapters/*`, `@temporalio/{client,worker}`. |
@@ -97,7 +98,7 @@ The Temporal workflow bundle runs inside a deterministic V8 isolate without Node
 | [`packages/grant-backstage/src`](../packages/grant-backstage/src/README.md) | Backstage v1 HMAC-SHA256 async-task grant verifier (`index.ts`, `grantVerifier.ts`, `v1Grant.ts`). Deps: `@temporal-code-agent/core/grant`. |
 | [`packages/auth-keycloak/src`](../packages/auth-keycloak/src/README.md) | Keycloak OAuth 2.0 refresh, RFC 8693 token exchange, Backstage `keycloak-bearer` secondary exchange, and token revocation (`index.ts`, `keycloakAdapter.ts`). Deps: `@temporal-code-agent/core/{tokenExchange,ticket}`. |
 
-## Public `package.json` Entrypoints (24)
+## Public `package.json` Entrypoints (25)
 
 Public package export subpaths remain backward-compatible across the refactoring. Every subpath maps directly to its target module:
 
@@ -106,6 +107,7 @@ Public package export subpaths remain backward-compatible across the refactoring
 | `@temporal-code-agent/core` | `.` | `infra/startOrchestrator.ts` |
 | `@temporal-code-agent/core` | `./main` | `infra/startOrchestrator.ts` |
 | `@temporal-code-agent/core` | `./config` | `adapters/env-config/configEntry.ts` |
+| `@temporal-code-agent/core` | `./sandboxAuth` | `adapters/env-config/sandboxAuth.ts` |
 | `@temporal-code-agent/core` | `./truncate` | `domain/shared/truncate.ts` |
 | `@temporal-code-agent/core` | `./provider` | `usecases/ports/sandboxProvider.ts` |
 | `@temporal-code-agent/core` | `./agentRunner` | `usecases/ports/agentRunner.ts` |

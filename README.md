@@ -31,7 +31,7 @@ Trigger examples: [GitHub Actions](./examples/github-action/README.md), [GitLab 
 | Package | Description |
 |---|---|
 | [`@temporal-code-agent/core`](./packages/core) | Orchestrator worker, LLM proxy, GitHost integrations (GitHub App / GitLab Token / SSH), pluggable `GrantVerifier` and `SandboxProvider` interfaces, and external store adapters (memory / PostgreSQL). Zero Backstage dependencies. |
-| [`@temporal-code-agent/sandbox-sts`](./packages/sandbox-sts) | StatefulSet `SandboxProvider`, sandbox Temporal activities, workspace locking, verification runner, and `OpenCodeRunner`. |
+| [`@temporal-code-agent/sandbox-sts`](./packages/sandbox-sts) | StatefulSet `SandboxProvider`, sandbox activities, workspace locking, verification runner, and `OpenCodeRunner`. |
 | [`@temporal-code-agent/grant-backstage`](./packages/grant-backstage) | Optional `GrantVerifier` adapter for Backstage AI Chat v1 HMAC-SHA256 grants (standalone `node:crypto`, zero Backstage npm dependencies). |
 | [`@temporal-code-agent/auth-keycloak`](./packages/auth-keycloak) | Keycloak OAuth 2.0 token exchange, refresh, and Backstage `keycloak-bearer` secondary exchange adapter. |
 

@@ -43,3 +43,6 @@ mcp:
         tools: [read]
         auth:
           type: none
+sandbox:
+  auth:
+    existingSecret: sandbox-auth

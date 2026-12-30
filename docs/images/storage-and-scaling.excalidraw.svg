@@ -42,10 +42,10 @@
     <text x="170" y="448" font-size="12" fill="#475569" text-anchor="middle">UDP and TCP 53</text>
     <text x="170" y="466" font-size="12" fill="#475569" text-anchor="middle">any destination</text>
 
-    <rect x="300" y="390" width="220" height="88" rx="8" fill="#ffffff" stroke="#7c3aed" stroke-width="1.5"/>
+    <rect x="300" y="390" width="220" height="88" rx="8" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="6,4"/>
     <text x="410" y="424" font-size="13" font-weight="600" fill="#0f172a" text-anchor="middle">Temporal</text>
-    <text x="410" y="448" font-size="12" fill="#475569" text-anchor="middle">TCP 7233</text>
-    <text x="410" y="466" font-size="12" fill="#475569" text-anchor="middle">any namespace by default</text>
+    <text x="410" y="448" font-size="12" fill="#475569" text-anchor="middle">no egress rule</text>
+    <text x="410" y="466" font-size="12" fill="#475569" text-anchor="middle">the orchestrator polls for tasks</text>
 
     <rect x="550" y="390" width="250" height="88" rx="8" fill="#ffffff" stroke="#2563eb" stroke-width="1.5"/>
     <text x="675" y="424" font-size="13" font-weight="600" fill="#0f172a" text-anchor="middle">Orchestrator proxy</text>
@@ -58,7 +58,6 @@
     <text x="975" y="466" font-size="12" fill="#475569" text-anchor="middle">except private and link-local</text>
 
     <line x1="170" y1="478" x2="170" y2="530" stroke="#334155" stroke-width="1.6" marker-end="url(#arrow)"/>
-    <line x1="410" y1="478" x2="410" y2="530" stroke="#334155" stroke-width="1.6" marker-end="url(#arrow)"/>
     <line x1="675" y1="478" x2="675" y2="530" stroke="#334155" stroke-width="1.6" marker-end="url(#arrow)"/>
     <line x1="975" y1="478" x2="975" y2="530" stroke="#0f766e" stroke-width="1.6" marker-end="url(#arrow-teal)"/>
 

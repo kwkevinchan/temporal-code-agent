@@ -19,3 +19,6 @@ delegation:
   maxToolCalls: unlimited
   maxTokens: 2000000
   maxExecutionSeconds: unlimited
+sandbox:
+  auth:
+    secret: ci-only-sandbox-secret-0123456789abcdef

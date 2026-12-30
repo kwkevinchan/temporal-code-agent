@@ -3,6 +3,7 @@ import { NativeConnection, Worker } from '@temporalio/worker';
 import { parseLlmConfig } from '../adapters/env-config/configEntry';
 import { orchestratorBaseUrl } from '../adapters/env-config/parse';
 import { repoAccessEnabled } from '../adapters/env-config/repoAllowlistEnv';
+import { parseSandboxAuthSecret } from '../adapters/env-config/sandboxAuth';
 import { parseWorkspaceConfig, WorkspaceError, WorkspaceService } from '../adapters/env-config/workspaceEntry';
 import { bundle } from '../adapters/git-cli/gitCli';
 import { createGrantVerifierFromEnv, type GrantVerifierFromEnvOptions } from '../adapters/grant/grantEnv';
@@ -22,6 +23,7 @@ import {
   listGrantedBundleRepos,
   recordBundleDownload,
 } from '../adapters/repo-access/repoAccess';
+import { SandboxDispatcher } from '../adapters/sandbox-dispatch/sandboxDispatcher';
 import { orchestratorActivities } from '../adapters/temporal-activities';
 import {
   createDelegationAddStepHandler,
@@ -55,6 +57,7 @@ export async function startOrchestrator(options: StartOrchestratorOptions = {}):
   // Fail before opening connections when a required setting is missing or invalid.
   const llm = parseLlmConfig(env);
   const delegationConfig = parseDelegationConfig(env);
+  const sandboxSecret = parseSandboxAuthSecret(env.SANDBOX_AUTH_SECRET);
   const workflowsPath = options.workflowsPath ?? env.WORKFLOWS_PATH;
   if (!workflowsPath) {
     throw new Error('Missing workflowsPath: pass options.workflowsPath or set WORKFLOWS_PATH');
@@ -76,6 +79,13 @@ export async function startOrchestrator(options: StartOrchestratorOptions = {}):
   const delegationAddStep = createDelegationAddStepHandler({ runStore: stores.runs, quotaClient });
   const mcp = createMcp({ env, stores, exchange, delegationAddStep, llmPublicUrl, repoOn });
   const upstreamAuth = createLlmAuthProvider(llm);
+  // Sandboxes get their activity tasks through the proxy port, not from Temporal.
+  const sandboxDispatch = new SandboxDispatcher({
+    connection: clientConnection,
+    namespace,
+    secret: sandboxSecret,
+    maxShards: Number(env.SANDBOX_MAX_SHARDS) || undefined,
+  });
   const workspaceService = new WorkspaceService({
     workspaces: stores.workspaces,
     patches: stores.patches,
@@ -98,6 +108,7 @@ export async function startOrchestrator(options: StartOrchestratorOptions = {}):
     workspaceSnapshots: workspaceRoutes(workspaceService, stores.runs),
     mcp: mcp?.gateway,
     delegationAddStep,
+    sandboxDispatch,
     ...(repoOn ? { repoAccess: repoAccessRoutes(stores, orchestratorBaseUrl(llmPublicUrl)) } : {}),
   });
   const grantVerifier = await createGrantVerifierFromEnv(env, {
@@ -133,6 +144,7 @@ export async function startOrchestrator(options: StartOrchestratorOptions = {}):
   try {
     await worker.run();
   } finally {
+    sandboxDispatch.close();
     await proxy.close();
     await stores.close();
     await clientConnection.close();

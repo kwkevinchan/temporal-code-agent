@@ -20,6 +20,8 @@ grant:
 orchestrator:
   replicas: 2
 sandbox:
+  auth:
+    existingSecret: sandbox-auth
   replicas: 3
   persistence:
     size: 50Gi

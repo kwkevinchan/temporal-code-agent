@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
@@ -49,8 +50,17 @@ async function main() {
   } else if (role === 'sandbox') {
     const { startSandboxWorker } = require('@temporal-code-agent/sandbox-sts/main');
     await startSandboxWorker({ env: process.env });
+  } else if (role === 'sandbox-token') {
+    // Runs before a sandbox. Only this step holds the secret; the sandbox gets the token of its shard.
+    const { parseSandboxShard } = require('@temporal-code-agent/core/config');
+    const { sandboxToken } = require('@temporal-code-agent/core/sandboxAuth');
+    const file = process.env.SANDBOX_AUTH_TOKEN_FILE;
+    if (!file) throw new Error('SANDBOX_AUTH_TOKEN_FILE is required');
+    const token = sandboxToken(process.env.SANDBOX_AUTH_SECRET, parseSandboxShard(process.env.SANDBOX_SHARD));
+    await rm(file, { force: true });
+    await writeFile(file, token, { mode: 0o400 });
   } else {
-    throw new Error(`WORKER_ROLE must be "orchestrator" or "sandbox", got "${role ?? ''}"`);
+    throw new Error(`WORKER_ROLE must be "orchestrator", "sandbox" or "sandbox-token", got "${role ?? ''}"`);
   }
 }
 
