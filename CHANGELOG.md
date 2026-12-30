@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-30
+
 ### Added
 
 - Add `CODE_AGENT_MAX_TOKENS_PER_ATTEMPT` on `orchestrator` to set the token limit of one attempt of a `codeAgentWorkflow` run: a positive integer or `unlimited`, default `200000`. A `coder` run gets the limit multiplied by `maxVerifyAttempts` — [Configuration reference](./docs/configuration.md#environment-variables).
