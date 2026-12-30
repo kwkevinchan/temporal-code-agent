@@ -111,6 +111,11 @@ orchestrator:
 
 sandbox:
   replicas: 1
+  # Required. The orchestrator and an init container of each sandbox pod derive the token of a
+  # shard from this secret. The sandbox container never gets the secret.
+  auth:
+    existingSecret: '' # Secret with SANDBOX_AUTH_SECRET (32 characters or more)
+    secret: '' # used only when existingSecret is empty; the chart then creates the Secret
   resources:
     requests: { cpu: '1', memory: 1Gi }
     # Raise a limit together with a request that would pass it.
@@ -132,12 +137,8 @@ sandbox:
   affinity: {}
 
 networkPolicy:
-  # Sandbox may reach DNS, Temporal, the orchestrator proxy and HTTPS outside private ranges.
+  # Sandbox may reach DNS, the orchestrator proxy and HTTPS outside private ranges.
   enabled: true
-  # Peers that serve Temporal for the sandbox egress rule. The default allows the port in any namespace.
-  temporalPeers:
-    - namespaceSelector: {}
-  temporalPort: 7233
   httpsExcept: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16]
 
 # Cluster-wide policy that rejects LoadBalancer/NodePort Services and externalIPs.

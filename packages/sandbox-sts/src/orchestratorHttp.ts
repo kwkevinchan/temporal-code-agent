@@ -1,4 +1,4 @@
-import { ApplicationFailure } from '@temporalio/activity';
+import { ApplicationFailure } from '@temporalio/common';
 import { readFile } from 'node:fs/promises';
 import type {
   PatchRef,

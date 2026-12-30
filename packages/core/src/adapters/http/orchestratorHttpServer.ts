@@ -6,6 +6,7 @@ import { isWorkspaceId } from '../../domain/workspace/types';
 import { DelegationStepRequestError, type DelegationAddStepHandler } from '../../usecases/delegation/addStep';
 import { createStaticLlmAuthProvider, type LlmAuthProvider } from '../llm-client/llmAuth';
 import type { McpGateway } from '../mcp/gateway';
+import type { SandboxDispatcher } from '../sandbox-dispatch/sandboxDispatcher';
 import { MemoryRunKeyStore } from '../store-memory/memoryStores';
 import { forwardChatCompletion } from './llmProxyHandler';
 import {
@@ -18,6 +19,7 @@ import {
   type Route,
   type RouteRequest,
 } from './router';
+import { sandboxRoutes } from './sandboxRoutes';
 
 const MAX_DELEGATION_STEP_BYTES = 64 * 1024;
 
@@ -79,6 +81,8 @@ export type ProxyOptions = {
    * sandboxed agents to submit self-added steps to their parent `delegationWorkflow`.
    */
   delegationAddStep?: DelegationAddStepHandler;
+  /** Hands sandbox activity tasks to the sandboxes on `POST /sandbox/<shard>/...`. */
+  sandboxDispatch?: SandboxDispatcher;
   /**
    * Repository-access checks. Absent keeps today's bundle rule: any live run
    * key may download any repository the bundle function accepts.
@@ -146,11 +150,12 @@ export class LlmProxy {
 
   /** A route whose feature is not configured is left out, so its path answers 404. */
   private createRoutes(): Route[] {
-    const { bundle, delegationAddStep, repoAccess, savePatch, workspaceSnapshots } = this.options;
+    const { bundle, delegationAddStep, repoAccess, sandboxDispatch, savePatch, workspaceSnapshots } = this.options;
     const routes: Route[] = [
       { method: 'GET', path: /^\/health$/, handle: ({ res }) => void res.writeHead(200).end('ok') },
       { method: 'any', path: /^\/mcp\/?$/, handle: request => this.handleMcp(request) },
     ];
+    if (sandboxDispatch) routes.push(...sandboxRoutes(sandboxDispatch));
     if (delegationAddStep) {
       routes.push({
         method: 'POST',

@@ -29,16 +29,16 @@ Validate every workflow input and runtime configuration deterministically before
 
 2. **Environment Configuration, Queue Routing, and Text Truncation**
    - **Behavior**:
-     - Task queue names are deterministic: orchestrator polls `ORCHESTRATOR_QUEUE = 'code-agent'`; sandboxes poll `${SANDBOX_QUEUE_PREFIX}${shard}` (`'agent-sandbox-<shard>'`, default shard `0`).
+     - Task queue names are deterministic: orchestrator polls `ORCHESTRATOR_QUEUE = 'code-agent'`; the orchestrator polls `${SANDBOX_QUEUE_PREFIX}${shard}` (`'agent-sandbox-<shard>'`, default shard `0`) for the sandbox of that shard.
      - `sandboxQueue(workspaceKey, liveQueues)` routes deterministically via FNV-1a + MurmurHash3 `fmix32` rendezvous hashing.
      - `truncateHeadTail` preserves head and tail Unicode code points without splitting UTF-16 surrogate pairs.
-     - All 71 project environment variables (+ `<MCP_STATIC_TOKEN_ENV>`) and their defaults are documented in [docs/configuration.md](./configuration.md).
+     - All 74 project environment variables (+ `<MCP_STATIC_TOKEN_ENV>`) and their defaults are documented in [docs/configuration.md](./configuration.md).
    - **Frozen Contracts**:
      - Task queues `'code-agent'` and `'agent-sandbox-<N>'`.
-     - All 71 environment variable names and parser defaults (`MAX_PATCH_BYTES = 20971520`, `LLM_PUBLIC_URL = 'http://orchestrator:8080/v1'`, `UPSERT_SEARCH_ATTRIBUTES = true`, `REPO_MEMORY_ENABLED = false`, `SANDBOX_SHARD = 0`).
+     - All 74 environment variable names and parser defaults (`MAX_PATCH_BYTES = 20971520`, `LLM_PUBLIC_URL = 'http://orchestrator:8080/v1'`, `UPSERT_SEARCH_ATTRIBUTES = true`, `REPO_MEMORY_ENABLED = false`, `SANDBOX_SHARD = 0`).
      - Public entrypoints `@temporal-code-agent/core/config` and `@temporal-code-agent/core/truncate`.
    - **Guardrail Tests**:
-     - [scripts/check-docs.mjs](../scripts/check-docs.mjs) (bidirectional 71-variable check against [docs/configuration.md](./configuration.md)).
+     - [scripts/check-docs.mjs](../scripts/check-docs.mjs) (bidirectional 74-variable check against [docs/configuration.md](./configuration.md)).
      - [packages/core/test/env-and-snapshot.contract.test.mjs](../packages/core/test/env-and-snapshot.contract.test.mjs) (`environment variable parser defaults match hardcoded literal contract` and `startOrchestrator applies runtime default env vars including LLM_PUBLIC_URL and MCP_PUBLIC_URL`).
      - [packages/core/test/workflows-and-json-contracts.contract.test.mjs](../packages/core/test/workflows-and-json-contracts.contract.test.mjs) (`frozen queue names, quota id normalization, replay patches, and workflow message definitions`).
      - `packages/core/src/adapters/env-config/configEntry.test.ts` and `packages/core/src/domain/shared/truncate.test.ts`.
@@ -172,7 +172,7 @@ Provide a single orchestrator HTTP gateway (`PROXY_PORT`) authenticated by short
 ### Capabilities, Behaviors, and Contracts
 
 1. **Orchestrator HTTP Route Table and LLM Quota Proxy**
-   - **Frozen Contracts (10 HTTP Routes on `PROXY_PORT`, default `8080`)**:
+   - **Frozen Contracts (13 HTTP Routes on `PROXY_PORT`, default `8080`)**:
      1. `GET /health` (query ignored) — No auth → `200` (`ok`).
      2. `POST /mcp` and `POST /mcp/` (query ignored) — Bearer `runKey` → `404` when MCP gateway is disabled, `401` (`{ error: { message } }`) on invalid/expired/revoked key, `405` (`Allow: POST`, JSON-RPC `-32600`) on non-`POST`, `413` (>1 MiB, `-32600`), `400` (invalid JSON `-32700` or batch/missing-id `-32600`), `202` (`notifications/initialized`), `200` (`initialize` protocol `'2025-06-18'`, `ping`, `tools/list`, `tools/call`, or `-32601` unknown method), `500` (`-32603`).
      3. `POST /delegation/steps` (query ignored) — Bearer `runKey`, body ≤ 64 KiB → `200` JSON, `401`, `413`, `400`/`403`/`503`.
@@ -183,10 +183,13 @@ Provide a single orchestrator HTTP gateway (`PROXY_PORT`) authenticated by short
      8. `GET /workspaces/:id/snapshots/latest` (query ignored) — Bearer `runKey` → `200` `application/gzip`, `401`, `403` (`workspace_repo_denied`), `404`, `410`, `413` (`snapshot_too_large`), `500`, or `409` for all other `WorkspaceError` codes (unified across all `/workspaces/:id/*` routes).
      9. `POST /patches` (query ignored) — Bearer `runKey` → `201` `PatchRef`, `400`, `401`, `413`.
      10. `POST */chat/completions` (query ignored) — Bearer `runKey` → forces configured `model`, caps `max_tokens`, injects `stream_options.include_usage` on streaming requests, retries once on upstream `401` when OAuth refresh is supported, extracts trailing `total_tokens` into `RunKeyStore`, returns `403` (`token_limit_reached`) when exhausted, `401`, or `502`.
+     11. `POST /sandbox/:shard/poll` — Bearer shard token → `200` `{ handle, activity, input }`, `204` (no task), `401` (missing token), `403` (wrong token), `404` (invalid shard), `429` (more than 8 open polls of the shard on one replica), or `503` while shutting down.
+     12. `POST /sandbox/:shard/heartbeat` — Bearer shard token, `{ handle, details? }` → `200` `{ abort, cancelled }`, `400`, `401`, `403` (wrong token or unknown handle), `404`, or `413` (>4 MiB).
+     13. `POST /sandbox/:shard/result` — Bearer shard token, `{ handle }` plus `completed`, `failed`, or `cancelled` → `200`, `400`, `401`, `403`, `404`, `410` (task no longer open), or `413`.
      - Orchestrator Activities: `issueRunKey`, `revokeRunKey`.
    - **Guardrail Tests**:
-     - [packages/core/test/http-routes.contract.test.mjs](../packages/core/test/http-routes.contract.test.mjs) (all 8 route contract tests covering all 10 HTTP endpoints and baseline edge cases).
-     - `packages/core/src/adapters/http/orchestratorHttpServer.test.ts`, `packages/core/src/adapters/mcp/gateway.test.ts`.
+     - [packages/core/test/http-routes.contract.test.mjs](../packages/core/test/http-routes.contract.test.mjs) (all 8 route contract tests covering the 10 run-key HTTP endpoints and baseline edge cases).
+     - `packages/core/src/adapters/http/orchestratorHttpServer.test.ts`, `packages/core/src/adapters/http/sandboxRoutes.test.ts`, `packages/core/test/sandbox-dispatch.temporal.contract.test.mjs`, `packages/core/src/adapters/mcp/gateway.test.ts`.
 
 2. **MCP Gateway, Per-Call Write Approvals, JWE Tickets, and OAuth Token Exchange**
    - **Behavior**:
@@ -273,21 +276,21 @@ Execute multi-step plans mixing sandbox `agent` steps and child Temporal `workfl
 ## 8. Process Composition Roots and Public Package Entrypoints
 
 ### Design Intent
-Assemble stores, the HTTP proxy/MCP gateway, periodic background sweeps, and Temporal orchestrator/sandbox workers at process startup while exposing stable package subpaths across all four workspace packages.
+Assemble stores, the HTTP proxy/MCP gateway, periodic background sweeps, and the orchestrator worker and the sandbox task loop at process startup while exposing stable package subpaths across all four workspace packages.
 
 ### Capabilities, Behaviors, and Contracts
 
-1. **Worker Entrypoints and 24 Public Package Subpaths**
+1. **Worker Entrypoints and 25 Public Package Subpaths**
    - **Behavior**:
      - `startOrchestrator` initializes stores, runs 5-minute expiry sweeps (including orphaned workspace snapshot blobs), starts the HTTP server on `PROXY_PORT`, and runs the Temporal worker on `'code-agent'`.
-     - `startSandboxWorker` starts the hourly 24-hour workspace GC timer and runs the Temporal sandbox worker on `'agent-sandbox-<shard>'`.
+     - `startSandboxWorker` starts the hourly 24-hour workspace GC timer and takes the tasks of `'agent-sandbox-<shard>'` from the orchestrator (`POST /sandbox/<shard>/{poll,heartbeat,result}`), with the token in `SANDBOX_AUTH_TOKEN_FILE`; the sandbox opens no connection to Temporal.
    - **Frozen Contracts**:
-     - `@temporal-code-agent/core` (19 `exports` subpaths): `.`, `./main`, `./config`, `./truncate`, `./provider`, `./agentRunner`, `./codeAgent`, `./workflows`, `./grant`, `./activities`, `./tokenExchange`, `./ticket`, `./workspaceTypes`, `./workspace`, `./delegation`, `./delegationTypes`, `./userQuota`, `./contractValidator`, `./delegationActivities` — and all runtime symbol names exported by each subpath.
+     - `@temporal-code-agent/core` (20 `exports` subpaths): `.`, `./main`, `./config`, `./sandboxAuth`, `./truncate`, `./provider`, `./agentRunner`, `./codeAgent`, `./workflows`, `./grant`, `./activities`, `./tokenExchange`, `./ticket`, `./workspaceTypes`, `./workspace`, `./delegation`, `./delegationTypes`, `./userQuota`, `./contractValidator`, `./delegationActivities` — and all runtime symbol names exported by each subpath.
      - `@temporal-code-agent/sandbox-sts` (3 `exports` subpaths): `.`, `./main`, `./workflows` (`codeAgentWorkflow`, `delegationWorkflow`, `userQuotaWorkflow`).
      - `@temporal-code-agent/grant-backstage` (`main: "dist/index.js"`): `BackstageGrantVerifier`.
      - `@temporal-code-agent/auth-keycloak` (`main: "dist/index.js"`): `ACCESS_TOKEN_TYPE`, `TOKEN_EXCHANGE_GRANT`, `KeycloakTokenExchangeAdapter`, `loadKeycloakTokenExchangeConfig`, `createKeycloakTokenExchangeFromEnv`.
    - **Guardrail Tests**:
-     - [packages/core/test/exports.contract.test.mjs](../packages/core/test/exports.contract.test.mjs) (`package.json exports map counts and main entrypoints match contract` and `all 24 public entrypoints expose the exact expected runtime export keys`).
+     - [packages/core/test/exports.contract.test.mjs](../packages/core/test/exports.contract.test.mjs) (`package.json exports map counts and main entrypoints match contract` and `all 25 public entrypoints expose the exact expected runtime export keys`).
      - [.github/workflows/ci.yml](../.github/workflows/ci.yml) (`Bundle Temporal workflow code`, `Verify core and sandbox-sts work without Backstage package`, `Hardened read-only container smoke tests`, and `Check for lingering TODO(refactor) markers`).
 
 Back to the [documentation index](./README.md).

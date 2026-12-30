@@ -19,8 +19,8 @@ Scope and conventions:
 |---|---|---|---|---|---|---|
 | `WORKER_ROLE` | `orchestrator`, `sandbox` | Required (`orchestrator` or `sandbox` baked into images) | Set by chart (do not override) | Selects which worker role `entrypoint.mjs` starts (`orchestrator` or `sandbox`). | `v0.0.1` | — |
 | `WORKFLOWS_PATH` | `orchestrator` | Unset (`entrypoint.mjs` defaults to `@temporal-code-agent/sandbox-sts/workflows`) | Not set by chart | Filesystem path to the compiled Temporal workflows module bundled by the orchestrator worker. | `v0.0.1` | — |
-| `TEMPORAL_ADDRESS` | `orchestrator`, `sandbox` | `localhost:7233` | `temporal.address` | Temporal frontend gRPC `host:port` address (required by the Helm chart). | `v0.0.1` | — |
-| `TEMPORAL_NAMESPACE` | `orchestrator`, `sandbox` | `default` | `temporal.namespace` | Temporal namespace polled by the orchestrator and sandbox workers. | `v0.0.1` | — |
+| `TEMPORAL_ADDRESS` | `orchestrator` | `localhost:7233` | `temporal.address` | Temporal frontend gRPC `host:port` address (required by the Helm chart). | `v0.0.1` | — |
+| `TEMPORAL_NAMESPACE` | `orchestrator` | `default` | `temporal.namespace` | Temporal namespace of the orchestrator worker and of the sandbox task queues it polls. | `v0.0.1` | — |
 | `LLM_BASE_URL` | `orchestrator` | Required (none) | `llm.existingSecret`, `llm.baseUrl` | OpenAI-compatible upstream LLM API base URL (for example `https://llm.example.com/v1`). | `v0.0.1` | [Connect a model](./connect-a-model.md) |
 | `LLM_API_KEY` | `orchestrator` | Required when not using `LLM_OAUTH_*` | `llm.existingSecret`, `llm.apiKey` | Static upstream LLM API key (mutually exclusive with `LLM_OAUTH_*`), held only by the orchestrator and never exposed to sandboxes. | `v0.0.1` | [Connect a model](./connect-a-model.md) |
 | `LLM_MODEL` | `orchestrator` | Required (none) | `llm.existingSecret`, `llm.model` | Upstream model identifier enforced by the orchestrator LLM proxy on `/v1/chat/completions`. | `v0.0.1` | [Connect a model](./connect-a-model.md) |
@@ -76,6 +76,9 @@ Scope and conventions:
 | `TOKEN_EXCHANGE_REFRESH_INTERVAL` | `orchestrator` | `600` (`10m`) | `tokenExchange.refreshIntervalSeconds` | Interval between background token refreshes while a run with a user ticket waits (seconds, or number with `ms`, `s`, `m`, `h`; minimum `1s`). | `v0.1.0` | [Token exchange](./token-exchange.md) |
 | `SANDBOX_DNS_HOST` | `orchestrator` | `sandbox` | Set by chart (do not override) | Headless Service DNS hostname queried by the orchestrator as a fallback when discovering live sandbox shards. | `v0.0.1` | — |
 | `SANDBOX_MAX_SHARDS` | `orchestrator` | `32` | Not set by chart | Upper bound on `agent-sandbox-<N>` task queues probed via Temporal `DescribeTaskQueue` during sandbox discovery. | `v0.0.1` | [Storage and scaling](./storage-and-scaling.md) |
+| `SANDBOX_AUTH_SECRET` | `orchestrator` | Required (32 characters or more) | `sandbox.auth.existingSecret`, `sandbox.auth.secret` | Signs the token of each sandbox shard. The token init step of a sandbox pod reads it too; the sandbox container never gets it. | `v0.4.0` | — |
+| `SANDBOX_AUTH_TOKEN_FILE` | `sandbox` | Required | Set by chart (do not override) | File with the token of the shard. The `sandbox-token` step writes it and the sandbox reads it. Code that runs in the sandbox pod can read this file; the token opens the task routes of its own shard only. | `v0.4.0` | — |
+| `ORCHESTRATOR_URL` | `sandbox` | `http://orchestrator:8080` | Set by chart (do not override) | Base URL of the orchestrator port where the sandbox takes its tasks. | `v0.4.0` | — |
 | `SANDBOX_SHARD` | `sandbox` | `0` | Set by chart (do not override) | Non-negative integer shard index selecting the `agent-sandbox-<shard>` task queue polled by the sandbox pod (`apps.kubernetes.io/pod-index` in the chart). | `v0.0.1` | — |
 | `WORKSPACE_ROOT` | `sandbox` | `/workspace` | Not set by chart | Root directory for sandbox git mirrors, worktrees, locks, and read-only `refs/` checkouts; must match the sandbox `/workspace` volume mount. | `v0.0.1` | — |
 | `HEARTBEAT_MS` | `sandbox` | `30000` (30 s) | Not set by chart | Interval in milliseconds between Temporal activity heartbeats emitted during workspace preparation, agent execution, and verification. | `v0.0.1` | [Storage and scaling](./storage-and-scaling.md) |
@@ -110,8 +113,8 @@ The table below maps [`charts/temporal-code-agent/values.yaml`](../charts/tempor
 | `image.orchestrator.repository`, `image.orchestrator.tag` | `ghcr.io/kwkevinchan/temporal-code-agent/orchestrator`, `""` (`appVersion`) | Orchestrator container image. |
 | `image.sandbox.repository`, `image.sandbox.tag` | `ghcr.io/kwkevinchan/temporal-code-agent/sandbox`, `""` (`appVersion`) | Sandbox container image. |
 | `image.pullPolicy`, `imagePullSecrets` | `IfNotPresent`, `[]` | Image pull policy and registry pull Secrets on both pods. |
-| `temporal.address` | `""` (required) | Sets `TEMPORAL_ADDRESS` on `orchestrator` and `sandbox`. |
-| `temporal.namespace` | `default` | Sets `TEMPORAL_NAMESPACE` on `orchestrator` and `sandbox`. |
+| `temporal.address` | `""` (required) | Sets `TEMPORAL_ADDRESS` on `orchestrator`. |
+| `temporal.namespace` | `default` | Sets `TEMPORAL_NAMESPACE` on `orchestrator`. |
 | `llm.existingSecret` | `""` | Existing Secret supplying `LLM_BASE_URL`, `LLM_MODEL`, and either `LLM_API_KEY` (when `llm.oauth.enabled=false`) or `LLM_OAUTH_CLIENT_SECRET` (when `llm.oauth.enabled=true`; may also provide `LLM_OAUTH_TOKEN_URL`, `LLM_OAUTH_CLIENT_ID`, and optional `LLM_OAUTH_SCOPE`, `LLM_OAUTH_AUDIENCE`, `LLM_OAUTH_REFRESH_SKEW_SECONDS`) to `orchestrator`. |
 | `llm.baseUrl`, `llm.apiKey`, `llm.model` | `""` | Creates `<fullname>-llm` Secret with `LLM_BASE_URL`, `LLM_MODEL`, and `LLM_API_KEY` (static mode) when `llm.existingSecret` is empty. |
 | `llm.oauth.enabled` | `false` | Switches `orchestrator` LLM auth from static `LLM_API_KEY` to OAuth 2.0 `client_credentials` (`LLM_OAUTH_*`); never injected into `sandbox`. |
@@ -140,6 +143,8 @@ The table below maps [`charts/temporal-code-agent/values.yaml`](../charts/tempor
 | `orchestrator.resources`, `orchestrator.nodeSelector`, `orchestrator.affinity` | `{}` | Pod resources, node selector, and affinity for `orchestrator`. |
 | `orchestrator.tolerations` | `[]` | Pod tolerations for `orchestrator`. |
 | `sandbox.replicas` | `1` | Sandbox StatefulSet replica count (`agent-sandbox-0` .. `agent-sandbox-<N-1>`). |
+| `sandbox.auth.existingSecret` | `""` | Existing Secret with key `SANDBOX_AUTH_SECRET`. Set this or `sandbox.auth.secret`. |
+| `sandbox.auth.secret` | `""` | Sets `SANDBOX_AUTH_SECRET` through a Secret that the chart creates. Used only when `existingSecret` is empty. |
 | `sandbox.persistence.size`, `sandbox.persistence.storageClass` | `10Gi`, `""` | PersistentVolumeClaim template mounted at `/workspace` on each sandbox pod. |
 | `sandbox.prompts.researcher`, `sandbox.prompts.coder` | `""`, `""` | Renders `AGENT_PROMPT_RESEARCHER` and `AGENT_PROMPT_CODER` on `sandbox` when non-empty; **replaces the entire built-in role prompt**. See [Custom Role Prompts](#custom-role-prompts). |
 | `sandbox.extraEnv` | `[]` | Extra Kubernetes `env` entries appended to the sandbox container. |
@@ -150,9 +155,7 @@ The table below maps [`charts/temporal-code-agent/values.yaml`](../charts/tempor
 | `sandbox.tmpSizeLimit` | `""` | Size limit of the `/tmp` `emptyDir` on each sandbox pod. Empty means no limit. |
 | `sandbox.nodeSelector`, `sandbox.affinity` | `{}` | Node selector and affinity for `sandbox`. |
 | `sandbox.tolerations` | `[]` | Pod tolerations for `sandbox`. |
-| `networkPolicy.enabled` | `true` | When `true`, restricts sandbox egress (DNS on port 53, Temporal, orchestrator port 8080, and HTTPS) and denies all ingress to sandbox pods. The chart sets no NetworkPolicy on the orchestrator. |
-| `networkPolicy.temporalPeers` | `[{ namespaceSelector: {} }]` | Peers for the sandbox Temporal egress rule. The default allows that port in any namespace. |
-| `networkPolicy.temporalPort` | `7233` | TCP port of the sandbox Temporal egress rule. |
+| `networkPolicy.enabled` | `true` | When `true`, restricts sandbox egress (DNS on port 53, orchestrator port 8080, and HTTPS) and denies all ingress to sandbox pods. The chart sets no NetworkPolicy on the orchestrator. |
 | `networkPolicy.httpsExcept` | `[10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16]` | CIDRs excluded from sandbox HTTPS egress to `0.0.0.0/0` on port 443. |
 | `admissionPolicy.enabled` | `false` | Optional `ValidatingAdmissionPolicy` (Kubernetes 1.30+) blocking `LoadBalancer`, `NodePort`, and `externalIPs` Services. |
 | `repoAccess.enabled` | `false` | Renders `REPO_ACCESS_ENABLED="true"` on `orchestrator` when `true`. |

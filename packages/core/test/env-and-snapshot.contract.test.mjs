@@ -169,6 +169,7 @@ test('startOrchestrator applies runtime default env vars including LLM_PUBLIC_UR
         LLM_MODEL: 'gpt-test',
         PROXY_PORT: '0',
         REPO_ACCESS_ENABLED: 'true',
+        SANDBOX_AUTH_SECRET: 'sandbox-secret-for-tests-0123456789',
       },
       workflowsPath: '/tmp/unused.js',
     });

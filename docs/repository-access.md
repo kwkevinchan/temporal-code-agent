@@ -55,7 +55,7 @@ The tool never blocks inside the HTTP call and never returns a raw bundle URL. W
     - Any other reply rejects all pending requests with the trimmed reply as the reason.
     - Waiting past `humanAnswerTimeoutHours` rejects pending requests with `timed out waiting for approval` and continues the run.
     - `stopRun` ends the run without pushing and leaves pending rows undecided.
-  - `answeredBy` from the update payload is stored on the decision record (self-reported; Temporal access must be protected with mTLS or API keys because sandbox pods can reach Temporal).
+  - `answeredBy` from the update payload is stored on the decision record (self-reported; protect Temporal access, since anyone who can send updates can set it).
   - Wait ordering when multiple conditions coincide on one round: re-login (`ReauthPending`) runs first, then the combined write/repository approval wait, then an agent question (`.code-agent/question.md`).
 
 ## Read-only checkout directory and sandbox isolation

@@ -70,6 +70,9 @@ kubectl -n code-agent create secret generic llm \
   --from-literal=LLM_API_KEY=sk-example \
   --from-literal=LLM_MODEL=example/model
 
+kubectl -n code-agent create secret generic sandbox-auth \
+  --from-literal=SANDBOX_AUTH_SECRET="$(openssl rand -hex 32)"
+
 kubectl -n code-agent create secret generic gitlab-token --from-file=token=./gitlab-token
 
 kubectl -n code-agent create secret generic orchestrator-db \
@@ -88,7 +91,7 @@ Required secrets depend on `git.host`:
 
 ## 3. Write `values.yaml`
 
-Required values: `temporal.address`, LLM settings (`llm.existingSecret` **or** all of `llm.baseUrl`, `llm.apiKey`, `llm.model`), `git.allowedRepos` (at least one `owner/name`), and the secret for the chosen `git.host`. `orchestrator.replicas` greater than `1` requires `store.type: postgres`.
+Required values: `temporal.address`, LLM settings (`llm.existingSecret` **or** all of `llm.baseUrl`, `llm.apiKey`, `llm.model`), `git.allowedRepos` (at least one `owner/name`), the secret for the chosen `git.host`, and the sandbox secret (`sandbox.auth.existingSecret` **or** `sandbox.auth.secret`, 32 characters or more). `orchestrator.replicas` greater than `1` requires `store.type: postgres`.
 
 Complete example for self-managed GitLab with external Postgres (this document's copy passes `helm template` against `charts/temporal-code-agent`):
 
@@ -112,12 +115,10 @@ grant:
   allowUnverifiedRuns: true
 sandbox:
   replicas: 3
+  auth:
+    existingSecret: sandbox-auth
   persistence:
     size: 50Gi
-networkPolicy:
-  temporalPeers:
-    - namespaceSelector:
-        matchLabels: { kubernetes.io/metadata.name: temporal }
 ```
 
 `grant.allowUnverifiedRuns: true` lets CI and the CLI start runs without `ASYNC_TASK_GRANT_SECRET`. For AI Chat, set `grant.existingSecret` to a Secret that holds `ASYNC_TASK_GRANT_SECRET` (and optional `ASYNC_TASK_GRANT_AUDIENCE`) and leave `allowUnverifiedRuns` `false`.
@@ -164,7 +165,7 @@ See [Setting `Not set by chart` variables with `extraEnv`](./configuration.md#se
 
 ## 7. Network
 
-The sandbox `NetworkPolicy` is on by default (`networkPolicy.enabled: true`). It allows DNS, Temporal (`networkPolicy.temporalPeers`, default any namespace on port `7233`), the orchestrator proxy on `:8080`, and HTTPS outside private ranges. Narrow `temporalPeers` to the namespace that runs Temporal.
+The sandbox `NetworkPolicy` is on by default (`networkPolicy.enabled: true`). It allows DNS, the orchestrator on `:8080` (model proxy and sandbox tasks), and HTTPS outside private ranges. A sandbox has no connection to Temporal: the orchestrator polls the `agent-sandbox-<N>` queues for it.
 
 The chart sets no egress policy on the orchestrator. With `mcp.enabled`, the orchestrator can reach MCP upstreams. Sandboxes reach those upstreams only through `/mcp` on the orchestrator and never hold upstream credentials.
 

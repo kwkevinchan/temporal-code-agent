@@ -110,6 +110,7 @@ jobs:
             -e LLM_MODEL=example/model \
             -e ASYNC_TASK_GRANT_SECRET=0123456789abcdef0123456789abcdef \
             -e TEMPORAL_ADDRESS=127.0.0.1:1 \
+            -e SANDBOX_AUTH_SECRET=0123456789abcdef0123456789abcdef \
             temporal-code-agent-orchestrator:smoke 2>&1)
           ORCH_GRANT_STATUS=$?
           set -e
@@ -123,23 +124,36 @@ jobs:
             exit 1
           fi
           echo "$ORCH_GRANT_OUT" | grep -qiE "TransportError|connect|Connection|Temporal|Failed to connect|127\.0\.0\.1:1"
+          # The token step writes the token of its shard, and the sandbox starts with it and waits for
+          # the orchestrator. Temporal is not involved.
+          AUTH_DIR=$(mktemp -d) && chmod 777 "$AUTH_DIR"
+          hardened -v "$AUTH_DIR:/run/sandbox-auth" \
+            -e WORKER_ROLE=sandbox-token \
+            -e SANDBOX_AUTH_SECRET=0123456789abcdef0123456789abcdef \
+            -e SANDBOX_AUTH_TOKEN_FILE=/run/sandbox-auth/token \
+            temporal-code-agent-sandbox:smoke
           set +e
-          OUT=$(hardened \
+          OUT=$(timeout 30 docker run --name sandbox-smoke --read-only --tmpfs /tmp --cap-drop ALL \
+            --security-opt no-new-privileges --user 1000 -e HOME=/tmp \
+            -v "$AUTH_DIR:/run/sandbox-auth:ro" \
             -e WORKSPACE_ROOT=/tmp/workspace \
-            -e TEMPORAL_ADDRESS=127.0.0.1:1 \
+            -e ORCHESTRATOR_URL=http://127.0.0.1:1 \
+            -e SANDBOX_AUTH_TOKEN_FILE=/run/sandbox-auth/token \
             temporal-code-agent-sandbox:smoke 2>&1)
           STATUS=$?
           set -e
+          OUT="$OUT$(docker logs sandbox-smoke 2>&1)"
+          docker rm -f sandbox-smoke >/dev/null
           echo "$OUT"
-          if echo "$OUT" | grep -qiE "EROFS|EACCES|read-only file system"; then
-            echo "Container failed due to read-only filesystem or permissions!"
+          if echo "$OUT" | grep -qiE "EROFS|EACCES|read-only file system|MODULE_NOT_FOUND|Cannot find module"; then
+            echo "Sandbox smoke test failed unexpectedly!"
             exit 1
           fi
-          if [ "$STATUS" -eq 0 ]; then
-            echo "Expected non-zero exit when Temporal is unreachable"
+          if [ "$STATUS" -ne 124 ]; then
+            echo "Expected the sandbox to keep waiting for the orchestrator, got exit $STATUS"
             exit 1
           fi
-          echo "$OUT" | grep -qiE "TransportError|connect|Connection|Temporal|Failed to connect|127\.0\.0\.1:1"
+          echo "$OUT" | grep -q "task poll failed"
 
   postgres-store-test:
     runs-on: ubuntu-24.04

@@ -11,3 +11,6 @@ git:
     existingSecret: git-ssh
 grant:
   allowUnverifiedRuns: true
+sandbox:
+  auth:
+    existingSecret: sandbox-auth

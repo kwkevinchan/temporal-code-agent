@@ -45,6 +45,13 @@ export {
   type VerifyResult,
 } from '../../domain/shared/constants';
 export { sandboxQueue } from '../../domain/shared/rendezvous';
+export type {
+  SandboxActivityName,
+  SandboxFailure,
+  SandboxHeartbeatReply,
+  SandboxOutcome,
+  SandboxTask,
+} from '../../domain/shared/sandboxDispatch';
 export {
   MAX_PR_TEMPLATE_CHARS,
   MAX_PR_BODY_CHARS,

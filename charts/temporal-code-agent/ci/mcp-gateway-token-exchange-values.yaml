@@ -62,3 +62,6 @@ tokenExchange:
   keySecret: token-exchange-key
   keySecretKey: TOKEN_EXCHANGE_KEY
   refreshIntervalSeconds: 600
+sandbox:
+  auth:
+    existingSecret: sandbox-auth

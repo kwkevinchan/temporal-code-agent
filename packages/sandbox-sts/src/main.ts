@@ -1,20 +1,43 @@
-import { NativeConnection, Worker } from '@temporalio/worker';
-import { parseSandboxShard, SANDBOX_QUEUE_PREFIX } from '@temporal-code-agent/core/config';
-import * as sandboxActivities from './activities';
+import { readFile } from 'node:fs/promises';
+import { parseSandboxShard } from '@temporal-code-agent/core/config';
+import { createSandboxActivities } from './activities';
+import { createDispatchClient } from './dispatchClient';
 import { collectGarbage } from './gc';
 import { ensureOpenCodeDbInitialized, openCodeEnv } from './opencodeSession';
+import { runTaskLoop, type TaskLoopOptions } from './taskLoop';
 
 export type StartSandboxWorkerOptions = {
   env?: NodeJS.ProcessEnv;
+  /** Stops the worker. Without it, SIGTERM and SIGINT do. */
+  signal?: AbortSignal;
+  /** Replaces the activities, for tests. */
+  activitiesFor?: TaskLoopOptions['activitiesFor'];
 };
+
+/** One agent at a time per sandbox; same-key tasks also queue on the flock. */
+const TASK_SLOTS = 2;
+
+async function readToken(file: string | undefined): Promise<string> {
+  if (!file) throw new Error('SANDBOX_AUTH_TOKEN_FILE must name the file with the token of this shard');
+  const token = (await readFile(file, 'utf8')).trim();
+  if (!token) throw new Error(`SANDBOX_AUTH_TOKEN_FILE is empty: ${file}`);
+  return token;
+}
+
+function processStopSignal(): AbortSignal {
+  const stop = new AbortController();
+  for (const name of ['SIGTERM', 'SIGINT'] as const) process.once(name, () => stop.abort());
+  return stop.signal;
+}
 
 export async function startSandboxWorker(options: StartSandboxWorkerOptions = {}): Promise<void> {
   const env = options.env ?? process.env;
-  const connection = await NativeConnection.connect({
-    address: env.TEMPORAL_ADDRESS ?? 'localhost:7233',
-  });
-  const namespace = env.TEMPORAL_NAMESPACE ?? 'default';
   const shard = parseSandboxShard(env.SANDBOX_SHARD);
+  const client = createDispatchClient({
+    orchestratorUrl: env.ORCHESTRATOR_URL || 'http://orchestrator:8080',
+    shard,
+    token: await readToken(env.SANDBOX_AUTH_TOKEN_FILE),
+  });
 
   if ((env.AGENT_RUNNER ?? 'opencode') === 'opencode') {
     await ensureOpenCodeDbInitialized({ env: { ...openCodeEnv(), ...env } });
@@ -24,15 +47,15 @@ export async function startSandboxWorker(options: StartSandboxWorkerOptions = {}
   const gcTimer = setInterval(() => collectGarbage().catch(console.error), 3600_000);
   gcTimer.unref();
 
-  const worker = await Worker.create({
-    connection,
-    namespace,
-    taskQueue: `${SANDBOX_QUEUE_PREFIX}${shard}`,
-    activities: sandboxActivities,
-    // One agent at a time per sandbox; same-key tasks also queue on the flock.
-    maxConcurrentActivityTaskExecutions: 2,
+  console.log(`Sandbox shard ${shard} waits for tasks`);
+  await runTaskLoop({
+    client,
+    signal: options.signal ?? processStopSignal(),
+    slots: TASK_SLOTS,
+    activitiesFor:
+      options.activitiesFor ?? (context => createSandboxActivities({ getContext: () => context })),
   });
-  await worker.run();
+  clearInterval(gcTimer);
 }
 
 if (require.main === module) {
