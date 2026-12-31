@@ -126,7 +126,7 @@ async function withWorker<T>(
     grantVerifier?: (stores: ReturnType<typeof createMemoryOrchestratorStores>) => GrantVerifier;
     syncTimeWithTemporal?: boolean;
     /** Replaces or adds worker activities. */
-    activities?: Record<string, (...args: any[]) => Promise<unknown>>;
+    activities?: (base: Record<string, any>) => Record<string, (...args: any[]) => Promise<unknown>>;
   },
   fn: (ctx: {
     env: TestWorkflowEnvironment;
@@ -412,7 +412,7 @@ async function withWorker<T>(
     connection: env.nativeConnection,
     taskQueue,
     workflowBundle,
-    activities: { ...activities, ...options.activities },
+    activities: { ...activities, ...options.activities?.(activities) },
   });
 
   try {
@@ -2209,14 +2209,14 @@ test('codeAgentWorkflow child in the shared sandbox: sees the earlier step, wait
     let heartbeats = 0;
     await withWorker(
       {
-        activities: {
+        activities: base => ({
           ...git.activities,
           revokeRunKey: async () => ({ usedTokens: 100, inputTokens: 60, outputTokens: 40, cachedInputTokens: 30, cacheWriteTokens: 5 }),
-          heartbeatWorkspaceLease: async (args: { leaseId: string }) => {
+          heartbeatWorkspaceLease: async (args: unknown) => {
             heartbeats += 1;
-            return { leaseId: args.leaseId };
+            return base.heartbeatWorkspaceLease(args);
           },
-        },
+        }),
         onExec: (_handle, input) => {
           if (!input.spec.includes('publish publish')) return { summary: 'agent ok', artifacts: [], sessionId: 'ses_parent' };
           childRounds += 1;
@@ -2272,7 +2272,7 @@ test('codeAgentWorkflow child as the first step gets a sandbox of its repository
     const git = recordingGit();
     await withWorker(
       {
-        activities: git.activities,
+        activities: () => git.activities,
         onExec: () => ({ summary: 'child edited', artifacts: [], patchRef: { id: 'p', bytes: 1, sha256: 'b'.repeat(64) } }),
       },
       async ctx => {
@@ -2302,7 +2302,7 @@ test('codeAgentWorkflow child: a write approval pauses it, and a verify that kee
     let decided: { decision?: string } | undefined;
     await withWorker(
       {
-        activities: {
+        activities: () => ({
           ...git.activities,
           pendingWriteApprovals: async () => {
             listed += 1;
@@ -2313,7 +2313,7 @@ test('codeAgentWorkflow child: a write approval pauses it, and a verify that kee
             return { updated: 1 };
           },
           testSandboxVerify: async () => ({ passed: false, steps: [], errorOutput: 'tests failed' }),
-        },
+        }),
         onExec: () => ({ summary: 'child edited', artifacts: [], patchRef: { id: 'p', bytes: 1, sha256: 'c'.repeat(64) } }),
       },
       async ctx => {
