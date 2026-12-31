@@ -68,6 +68,11 @@ function invalidInput(message: string): WorkflowFailure {
  * every change in it.
  */
 export function sandboxConflictOf(steps: readonly DelegationStep[]): string | undefined {
+  return repoConflictOf(steps) ?? baseBranchConflictOf(steps);
+}
+
+/** The part of `sandboxConflictOf` about repositories and `publishPr`. */
+export function repoConflictOf(steps: readonly DelegationStep[]): string | undefined {
   const agentSteps = steps.filter(step => step.kind === 'agent');
   if (new Set(agentSteps.flatMap(step => step.repo ?? [])).size > 1) {
     return 'agent steps of one delegation share one sandbox and cannot use more than one repo';
@@ -77,6 +82,20 @@ export function sandboxConflictOf(steps: readonly DelegationStep[]): string | un
   if (publishing.length === 1 && agentSteps.slice(0, agentSteps.indexOf(publishing[0])).some(step => !step.repo)) {
     return `agent step "${publishing[0].id}" with publishPr requires repo on every agent step before it`;
   }
+  return undefined;
+}
+
+/**
+ * The part of `sandboxConflictOf` about base branches. The sandbox is cloned from one base branch,
+ * so a step with `repo` needs a `baseBranch` unless an earlier step already gave one.
+ */
+export function baseBranchConflictOf(steps: readonly DelegationStep[]): string | undefined {
+  const repoSteps = steps.filter(step => step.kind === 'agent').filter(step => step.repo);
+  if (new Set(repoSteps.flatMap(step => step.baseBranch ?? [])).size > 1) {
+    return 'agent steps of one delegation share one sandbox and cannot use more than one baseBranch';
+  }
+  const [first] = repoSteps;
+  if (first && !first.baseBranch) return `agent step "${first.id}" with repo requires baseBranch`;
   return undefined;
 }
 

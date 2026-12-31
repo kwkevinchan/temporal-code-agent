@@ -1,4 +1,10 @@
-import { PLAN_TOO_LONG, applyCeilings, readDelegationPlan, sandboxConflictOf } from '../../domain/delegation/plan';
+import {
+  PLAN_TOO_LONG,
+  applyCeilings,
+  baseBranchConflictOf,
+  readDelegationPlan,
+  repoConflictOf,
+} from '../../domain/delegation/plan';
 import {
   DEFAULT_PLAN_TTL_MS,
   type DelegationFinalResult,
@@ -23,6 +29,9 @@ export const FINISHED_CHAIN_COMPLETES_PATCH = 'delegation-finished-chain-complet
 
 /** Replay marker, read only for a plan whose agent steps conflict. A history without it ran the plan. */
 export const SANDBOX_CONFLICT_PATCH = 'delegation-sandbox-conflict';
+
+/** Replay marker, read only for a plan whose base branches conflict. A history without it ran the plan. */
+export const SANDBOX_BASE_BRANCH_PATCH = 'delegation-sandbox-base-branch';
 
 const DEFAULT_MAX_ERROR_CHARS = 4_000;
 
@@ -50,9 +59,13 @@ export async function runDelegation(
   info: { workflowId: string; runId: string; taskQueue: string },
 ): Promise<DelegationFinalResult> {
   const plan = readDelegationPlan(input, runtime.now());
-  const conflict = sandboxConflictOf(plan.steps);
+  const conflict = repoConflictOf(plan.steps);
   if (conflict && runtime.patched(SANDBOX_CONFLICT_PATCH)) {
     throw new WorkflowFailure(conflict, 'InvalidDelegationPlan');
+  }
+  const branchConflict = baseBranchConflictOf(plan.steps);
+  if (branchConflict && runtime.patched(SANDBOX_BASE_BRANCH_PATCH)) {
+    throw new WorkflowFailure(branchConflict, 'InvalidDelegationPlan');
   }
   const run = new DelegationRun(input, plan, deps, runtime, info);
   registerDelegationHandlers(run);
