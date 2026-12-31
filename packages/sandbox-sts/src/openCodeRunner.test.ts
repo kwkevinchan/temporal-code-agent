@@ -126,6 +126,11 @@ test('coder prompt tells the agent to write .code-agent/question.md only when st
   assert.match(PROMPTS.coder, /stop exploring immediately/);
 });
 
+test('coder prompt forbids Git remote work in the sandbox', () => {
+  assert.match(PROMPTS.coder, /no Git remote credentials/);
+  assert.match(PROMPTS.coder, /never run `git commit`, `git push`, `gh`, `glab` or `curl`/);
+});
+
 test('researcher prompt guides targeted search and early stop', () => {
   assert.match(PROMPTS.researcher, /targeted grep\/glob/);
   assert.match(PROMPTS.researcher, /stop exploring once you have verified/);
