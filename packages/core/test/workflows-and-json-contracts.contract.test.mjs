@@ -47,6 +47,9 @@ function loadContract(filename) {
   return JSON.parse(readFileSync(join(contractsDir, filename), 'utf8'));
 }
 
+// The optional counts that a result carries when the model server reports them.
+const TOKEN_DETAIL = { inputTokens: 300, outputTokens: 120, cachedInputTokens: 200, cacheWriteTokens: 0 };
+
 test('code-agent.contract.json v1.0.0 validates execute inputs and outputs', () => {
   const contract = loadContract('code-agent.contract.json');
   assert.equal(contract.version, '1.0.0');
@@ -87,6 +90,7 @@ test('code-agent.contract.json v1.0.0 validates execute inputs and outputs', () 
     sessionId: 'sess-1',
   };
   assert.deepEqual(validateJsonSchema(op.outputSchema, validOutput), { valid: true });
+  assert.deepEqual(validateJsonSchema(op.outputSchema, { ...validOutput, ...TOKEN_DETAIL }), { valid: true });
 
   const invalidOutputResult = validateJsonSchema(op.outputSchema, {
     summary: 'Missing required fields',
@@ -154,6 +158,7 @@ test('delegation.contract.json v1.0.0 validates execute inputs and outputs', () 
     circuitBreakerTripped: false,
   };
   assert.deepEqual(validateJsonSchema(op.outputSchema, validOutput), { valid: true });
+  assert.deepEqual(validateJsonSchema(op.outputSchema, { ...validOutput, ...TOKEN_DETAIL }), { valid: true });
 
   const invalidOutputResult = validateJsonSchema(op.outputSchema, {
     delegationId: 'del-1',
