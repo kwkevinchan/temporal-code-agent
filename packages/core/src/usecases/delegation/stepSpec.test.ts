@@ -23,4 +23,6 @@ test('a step with a repository says what the sandbox cannot do, and who publishe
   assert.doesNotMatch(of({ publishPr: true, repo: 'acme/app' }), /does not push/);
   assert.match(of({ repo: 'acme/app' }, false), /no Git remote credentials/);
   assert.doesNotMatch(of({}, false), /Sandbox boundary/);
+  assert.match(of({ role: 'researcher' }), /no Git remote credentials.*read-only/);
+  assert.doesNotMatch(of({ role: 'researcher' }), /edits and checks files/);
 });

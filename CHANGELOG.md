@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- Add `publishPr` and `prTitle` to the `agent` step of `delegationWorkflow`. After the step and its `verifyCommands` passed, the orchestrator pushes the changes and opens a pull or merge request, and the step reports the links. Upgrade `orchestrator` and `sandbox` together — [Delegation](./docs/delegation.md#plan-execution-and-invoketarget).
+- Add `publishPr` and `prTitle` to the `agent` step of `delegationWorkflow`. After the step and its `verifyCommands` passed, the orchestrator pushes the changes and opens a pull or merge request, and the step reports the links. A step with `publishPr` that is added to a running delegation waits for `approveStep`. Upgrade `orchestrator` and `sandbox` together — [Delegation](./docs/delegation.md#plan-execution-and-invoketarget).
 
 ### Fixed
 

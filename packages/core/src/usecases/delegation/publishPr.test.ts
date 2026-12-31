@@ -19,9 +19,21 @@ const step = {
 
 const patchRef = { id: 'patch-1', bytes: 12, sha256: 'a'.repeat(64) };
 
-type Scenario = { publishPr?: boolean; changed?: boolean; passed?: boolean; patched?: boolean };
+type Scenario = {
+  id?: string;
+  publishPr?: boolean;
+  changed?: boolean;
+  passed?: boolean;
+  patched?: boolean;
+  /** A step that the running agent adds. It is rejected when the delegation asks for approval. */
+  adds?: Record<string, unknown>;
+};
 
-async function runOneStep({ publishPr = true, changed = true, passed = true, patched = true }: Scenario = {}) {
+async function runOneStep(scenario: Scenario = {}) {
+  const { id = step.id, publishPr = true, changed = true, passed = true, patched = true } = scenario;
+  let { adds } = scenario;
+  const handlers = new Map<string, (input?: unknown) => any>();
+  const askedFor: string[] = [];
   const pushes: Record<string, unknown>[] = [];
   const patches: string[] = [];
   // Cancelling a scope ends the step timer, the only thing that waits here.
@@ -57,12 +69,11 @@ async function runOneStep({ publishPr = true, changed = true, passed = true, pat
     },
     sandboxProvider: {
       create: async () => ({ id: 'sandbox', path: '/workspace' }),
-      exec: async () => ({
-        summary: 'edited',
-        artifacts: [],
-        prTitle: 'fix: config',
-        ...(changed ? { patchRef } : {}),
-      }),
+      exec: async () => {
+        if (adds) handlers.get('addStep')!({ step: adds });
+        adds = undefined;
+        return { summary: 'edited', artifacts: [], prTitle: 'fix: config', ...(changed ? { patchRef } : {}) };
+      },
       verify: async () => ({ passed, steps: [{ command: 'npm test', ok: passed }] }),
       kill: async () => {},
     },
@@ -71,7 +82,12 @@ async function runOneStep({ publishPr = true, changed = true, passed = true, pat
   const runtime: DelegationRuntime = {
     now: () => 0,
     sleep: () => new Promise<void>((_resolve, reject) => timers.push(() => reject(new Error('cancelled')))),
-    condition: async () => true,
+    condition: async () => {
+      const { stepId } = handlers.get('delegationStatus')!().waitingForApproval;
+      askedFor.push(stepId);
+      handlers.get('approveStep')!({ stepId, decision: 'reject' });
+      return true;
+    },
     createScope: scope,
     nonCancellable: fn => fn(),
     isCancellation: () => false,
@@ -79,7 +95,7 @@ async function runOneStep({ publishPr = true, changed = true, passed = true, pat
       patches.push(id);
       return id === PUBLISH_PR_PATCH ? patched : true;
     },
-    setHandler: () => {},
+    setHandler: (def, handler) => void handlers.set(def.name, handler as never),
     log: { info: () => {}, warn: () => {} },
   };
   const result = await runDelegation(
@@ -88,13 +104,13 @@ async function runOneStep({ publishPr = true, changed = true, passed = true, pat
       workspaceKey: 'alice',
       brief: { instructions: 'work' },
       quota: { exempt: true },
-      steps: [{ ...step, publishPr }],
+      steps: [{ ...step, id, publishPr }],
     },
     deps,
     runtime,
     { workflowId: 'wf', runId: '0f3c2a91-aaaa', taskQueue: 'queue' },
   );
-  return { pushes, patches, outcome: result.steps[0] };
+  return { pushes, patches, askedFor, outcome: result.steps[0], steps: result.steps };
 }
 
 test('publishPr pushes the patch after the checks passed and reports the links', async () => {
@@ -135,6 +151,30 @@ test('nothing is pushed when the checks fail, publishPr is off, or the history h
   const old = await runOneStep({ patched: false });
   assert.equal(old.pushes.length, 0);
   assert.equal(old.outcome.summary, 'edited');
+});
+
+test('an added step with publishPr waits for approval, and an added step without it does not', async () => {
+  const added = { ...step, id: 'more', dod: 'Done', entityRef: 'component:default/app' };
+
+  const published = await runOneStep({ publishPr: false, adds: added });
+  assert.deepEqual(published.askedFor, ['more']);
+  assert.equal(published.steps[1].status, 'rejected');
+  assert.equal(published.pushes.length, 0);
+
+  const plain = await runOneStep({ publishPr: false, adds: { ...added, publishPr: false } });
+  assert.deepEqual(plain.askedFor, []);
+  assert.equal(plain.steps[1].status, 'completed');
+});
+
+test('a step id cannot make a ref name that Git refuses', async () => {
+  for (const [id, branch] of [
+    ['foo//bar', 'code-agent/alice-foo-bar-0f3c2a91'],
+    ['foo/.bar', 'code-agent/alice-foo-.bar-0f3c2a91'],
+    ['foo.lock/bar', 'code-agent/alice-foo.lock-bar-0f3c2a91'],
+  ]) {
+    const { pushes } = await runOneStep({ id });
+    assert.equal(pushes[0].branch, branch);
+  }
 });
 
 test('publishPr is only accepted for a coder step with a repository and a base branch', () => {

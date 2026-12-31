@@ -162,7 +162,9 @@ async function publishChanges(
   if (!deps.git) throw new Error('publishPr needs the pushAndOpenPR activity');
   // The Temporal run id keeps a later run of the same plan off the branch of an earlier one.
   const runSuffix = runId.slice(runId.lastIndexOf('/') + 1).slice(0, 8);
-  const branch = `code-agent/${plan.workspaceKey}-${step.id}-${runSuffix}`.replace(/[^A-Za-z0-9._/-]+|\.{2,}/g, '-');
+  // One path component, so that no step id can make a ref name that Git refuses.
+  const slug = `${plan.workspaceKey}-${step.id}-${runSuffix}`.replace(/[^A-Za-z0-9._-]+|\.{2,}/g, '-').replace(/^\.+/, '');
+  const branch = `code-agent/${slug}`;
   const body = prBody ?? prTemplate;
   const pushed = await deps.git.pushAndOpenPR({
     repo: step.repo!,

@@ -15,6 +15,7 @@ const NO_GIT_REMOTE =
 const PUBLISHED_BY_ORCHESTRATOR =
   'Edit the files and check them. When the checks pass, the orchestrator commits, pushes and opens the pull or merge request.';
 const NOT_PUBLISHED = 'This step only edits and checks files. It does not push and does not open a pull or merge request.';
+const READ_ONLY = 'This step is read-only: do not change any file.';
 
 /** The instructions for one agent step. Only the first step repeats the brief, because all steps share a session. */
 export function agentStepSpec(
@@ -39,8 +40,10 @@ export function agentStepSpec(
   return truncateHeadTail(sections.join('\n\n'), MAX_SPEC_CHARS);
 }
 
-function sandboxBoundary({ publishPr }: DelegationAgentStep): string {
-  return `## Sandbox boundary\n${NO_GIT_REMOTE} ${publishPr ? PUBLISHED_BY_ORCHESTRATOR : NOT_PUBLISHED}`;
+function sandboxBoundary({ role, publishPr }: DelegationAgentStep): string {
+  let work = publishPr ? PUBLISHED_BY_ORCHESTRATOR : NOT_PUBLISHED;
+  if (role === 'researcher') work = READ_ONLY;
+  return `## Sandbox boundary\n${NO_GIT_REMOTE} ${work}`;
 }
 
 function briefSections({ instructions, userMessage, memorySnippets, skills, attachments }: DelegationBrief): string[] {
