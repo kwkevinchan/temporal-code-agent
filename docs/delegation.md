@@ -10,15 +10,27 @@ The orchestrator runs two Temporal workflows alongside `codeAgentWorkflow`:
 Each step in a delegation plan is either:
 
 1. **Agent step (`kind: "agent"`)**: runs in the chain's single shared workspace (`SandboxProvider.create` / `exec` / `verify`), carrying the same OpenCode `sessionId` across steps and capturing a chain-end snapshot on exit. The sandbox has no Git remote credentials, so the agent only edits and checks files.
-   - With `publishPr: true`, the orchestrator commits and pushes the changes after `exec` and `verify` passed, and opens a pull or merge request (`pushAndOpenPR`). It needs `role: "coder"`, `repo` and `baseBranch`; `prTitle` is optional. The links are in the `summary` and `output` (`changeUrl`, `branchUrl`, `compareUrl`, `artifacts`) of the step. The branch is `code-agent/<workspaceKey>-<stepId>-<short run id>`. A step without changes completes and opens nothing.
+   - With `publishPr: true`, the changes are committed and pushed by the orchestrator, and a pull or merge request is opened (`pushAndOpenPR`). It needs `role: "coder"`, `repo` and `baseBranch`; `prTitle` is optional. The links are in the `summary` and `output` (`changeUrl`, `branchUrl`, `compareUrl`, `artifacts`) of the step. A step without changes completes and opens nothing. See [Publishing steps](#publishing-steps).
    - All agent steps share one sandbox, so a confirmed plan is refused (`InvalidDelegationPlan`) when its agent steps name more than one `repo`, when an agent step without `repo` comes before the step with `publishPr: true`, when more than one step has `publishPr: true`, when agent steps with `repo` name different `baseBranch` values, or when the first of them has no `baseBranch`. `addStep` refuses a step that would cause one of these conflicts.
 2. **Child workflow step (`kind: "workflow"`)**: invoked strictly through `invokeTarget(target, input)`. The current implementation executes a Temporal child workflow in the same namespace with child workflow ID `<delegationWorkflowId>/step-<1-based-index>-<stepId>` and `WAIT_CANCELLATION_COMPLETED`, validating inputs and outputs at runtime against the target entity's versioned JSON Schema contract (`contracts/delegation.contract.json`, `contracts/code-agent.contract.json`). Moving to Temporal Nexus later only requires replacing `invokeTarget`.
 
 When a child workflow step sets `target.passWorkspaceLease: true`, `delegationWorkflow` passes the chain's `workspaceId`, `leaseId`, `existingHandle`, and `sessionId` into the child input so the child validates the parent's lease via `verifyWorkspaceLease` instead of colliding on `workspace_busy`. The handle is the sandbox of the chain. When no agent step ran before the child, the orchestrator creates that sandbox first: with the repository when the child input has `repo` and `baseBranch` (checked out at `targetBranch` when the input sets one and `role` is not `researcher`), else empty. For child identity handoff, the orchestrator's `prepareChildDelegation` activity mints a fresh single-use child-bound internal grant and (when the parent run holds an encrypted ticket) re-encrypts a child-bound JWE ticket rather than replaying the parent's grant or ticket.
 
+### Publishing steps
+
+In a verified delegation, an agent step with `publishPr: true` runs as a `codeAgentWorkflow` child in the sandbox of the chain, under the lease of the chain. The plan and the public fields stay the same. The child ID is `<delegationWorkflowId>/step-<1-based-index>-<stepId>`, and it runs on the task queue of the delegation, so the worker there must register `codeAgentWorkflow`.
+
+- **Checks**: a failed check starts another round, up to 3. Without `verifyCommands`, the child uses `.code-agent.json` or detects the commands, for example from the `package.json` of a Node.js repository. When the last round fails, the child asks a person.
+- **Waits**: a question of the agent, a write call that needs approval, and a repository access request pause the child. Answer them with the `humanAnswer` Update of the child workflow. Without an answer in time, or after `stopRun`, the step fails.
+- **Limits**: the step counts as a `workflow` step. It has 23 hours, its tokens and tool calls do not count toward the limits of the chain, and the token limit of `codeAgentWorkflow` applies.
+- **Branch**: `code-agent/<workspaceKey>-<taskId>`, where `taskId` comes from the run of the child. The workflow link in the description is the child.
+- **Differences to other agent steps**: the child cannot add steps with `delegation_add_step`, and it does not move to another sandbox when the sandbox of the chain is lost.
+
+An unverified delegation (`ALLOW_UNVERIFIED_RUNS`) cannot hand its workspace to a child. There the delegation runs the step itself: one run of the agent and of `verifyCommands` (no check without them), no waits, and the branch `code-agent/<workspaceKey>-<stepId>-<short run id>`.
+
 ## Governance Rules and Timers
 
-All limits and `denyEntities` are frozen into the plan at confirmation time and re-checked on dynamically added steps. The tool call, token and execution time limits cover `agent` steps only. A `workflow` step has the limits of its own workflow (for `codeAgentWorkflow`, see its token limits and `humanAnswerTimeoutHours`), so a delegation has no total token limit. The default values below are also the **ceilings** that `normalizeDelegationLimits` enforces (clamps). An operator can change the four budgets (steps, tool calls, tokens, execution time), see [Budgets](#budgets). The ceilings for the approval wait and the consecutive failures are fixed:
+All limits and `denyEntities` are frozen into the plan at confirmation time and re-checked on dynamically added steps. The tool call, token and execution time limits cover `agent` steps only. A `workflow` step has the limits of its own workflow (for `codeAgentWorkflow`, see its token limits and `humanAnswerTimeoutHours`), so a delegation has no total token limit. An agent step that runs as a child (see [Publishing steps](#publishing-steps)) is a `workflow` step here. The default values below are also the **ceilings** that `normalizeDelegationLimits` enforces (clamps). An operator can change the four budgets (steps, tool calls, tokens, execution time), see [Budgets](#budgets). The ceilings for the approval wait and the consecutive failures are fixed:
 
 | Rule | Default / Ceiling | Behavior |
 |---|---|---|
@@ -123,7 +135,7 @@ mcp:
 | Run record between two steps | 24 hours of execution | The record holds the encrypted ticket of the user. The workflow renews it before each step. |
 | Offline session of the user | Set in the identity provider | When the session ends, the delegation can no longer call tools as the user. |
 | Workflow history | About 50,000 events | Temporal ends a workflow with a longer history. A delegation does not continue as new. |
-| `codeAgentWorkflow` as a workflow step | 200,000 tokens for each attempt (`CODE_AGENT_MAX_TOKENS_PER_ATTEMPT`) | It is a separate workflow with its own limits. |
+| `codeAgentWorkflow` as a `workflow` step or a [publishing step](#publishing-steps) | 200,000 tokens for each attempt (`CODE_AGENT_MAX_TOKENS_PER_ATTEMPT`) | It is a separate workflow with its own limits. |
 
 With `unlimited`, nothing in this service stops the cost of a delegation. Set a spending limit at your model provider.
 
