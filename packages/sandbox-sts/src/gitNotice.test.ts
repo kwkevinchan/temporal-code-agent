@@ -1,5 +1,5 @@
 import { strict as assert } from 'node:assert';
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -82,8 +82,9 @@ test('the plugin SDK is recorded as installed, and an existing setup is left alo
   const env = { XDG_CONFIG_HOME: home };
   const manifest = join(home, 'opencode', 'package.json');
   try {
-    await skipPluginSdkInstall(env);
+    await Promise.all([skipPluginSdkInstall(env), skipPluginSdkInstall(env)]);
     assert.ok((await stat(join(home, 'opencode', 'node_modules'))).isDirectory());
+    assert.deepEqual((await readdir(join(home, 'opencode'))).sort(), ['node_modules', 'package-lock.json', 'package.json']);
     const lock = JSON.parse(await readFile(join(home, 'opencode', 'package-lock.json'), 'utf8'));
     assert.deepEqual(lock.packages[''].dependencies, JSON.parse(await readFile(manifest, 'utf8')).dependencies);
     await writeFile(manifest, '{}');
