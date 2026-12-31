@@ -332,7 +332,6 @@ export class TokenExchangeService {
     for (const key of [...this.cache.keys()]) {
       if (key.startsWith(prefix)) this.cache.delete(key);
     }
-    this.runSecrets.delete(runId);
     const { adapter, runs } = this.options;
     const refreshToken = await runs.lockRun<string | undefined>(runId, async record => {
       if (!record || record.extra.ticket === undefined) return { result: undefined };
@@ -347,6 +346,8 @@ export class TokenExchangeService {
         );
       });
     }
+    // Last: opening the stored ticket above tracks its tokens again.
+    this.runSecrets.delete(runId);
   }
 
   /** Test helper: number of cached upstream tokens and tracked run secrets. */

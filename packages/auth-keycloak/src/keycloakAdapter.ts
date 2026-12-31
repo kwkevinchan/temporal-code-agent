@@ -93,6 +93,21 @@ export function loadKeycloakTokenExchangeConfig(
   };
 }
 
+/**
+ * The `typ` claim of a JWT payload, read without verifying the signature;
+ * `undefined` for anything but a 3-part JWT with a string `typ`.
+ */
+function readJwtTyp(token: string): string | undefined {
+  const parts = token.split('.');
+  if (parts.length !== 3) return undefined;
+  try {
+    const payload = JSON.parse(Buffer.from(parts[1]!, 'base64url').toString('utf8')) as { typ?: unknown } | null;
+    return typeof payload?.typ === 'string' && payload.typ ? payload.typ : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 type TokenResponse = { accessToken: string; refreshToken?: string; expiresIn?: number };
 
 async function postToken(url: string, body: URLSearchParams, fetchImpl: typeof fetch): Promise<TokenResponse> {
@@ -229,9 +244,21 @@ export class KeycloakTokenExchangeAdapter implements TokenExchangeAdapter {
     return { token, expiresAt };
   }
 
+  /**
+   * Revokes an offline token only. Revoking an online refresh token ends the
+   * browser SSO session of the same client, so anything that is not clearly
+   * `typ: "Offline"` is left alone.
+   */
   async revokeToken(refreshToken: string): Promise<void> {
     if (!this.options.revokeUrl) {
       console.warn('keycloak token revocation skipped: revokeUrl is not configured (set TOKEN_EXCHANGE_REVOKE_URL)');
+      return;
+    }
+    const typ = readJwtTyp(refreshToken);
+    if (typ !== 'Offline') {
+      console.warn(
+        `keycloak token revocation skipped: refresh token typ is '${typ ?? 'unknown'}', not 'Offline'`,
+      );
       return;
     }
     const body = new URLSearchParams({
