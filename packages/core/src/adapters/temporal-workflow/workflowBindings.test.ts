@@ -456,9 +456,9 @@ test('coder workflow passes patchRef to pushAndOpenPR and keeps conclusion/links
   assert.deepEqual(calls.pushed[0].patchRef, samplePatchRef);
   assert.ok(Array.from(result.summary).length <= 2000, `got ${Array.from(result.summary).length} chars`);
   assert.ok(result.summary.includes('FINAL_CONCLUSION'), 'agent conclusion must survive 100 files + long bash');
-  assert.ok(result.summary.includes('Branch: https://github.com/owner/repo/tree/code-agent/billing-abcdef123456'));
-  assert.ok(result.summary.includes('Open a PR: https://github.com/owner/repo/compare/main...code-agent/billing-abcdef123456'));
-  assert.ok(result.summary.includes('Changed files: packages/service-0/src/index.ts'));
+  assert.ok(result.summary.includes('- **Branch**: https://github.com/owner/repo/tree/code-agent/billing-abcdef123456'));
+  assert.ok(result.summary.includes('- **Open a PR**: https://github.com/owner/repo/compare/main...code-agent/billing-abcdef123456'));
+  assert.ok(result.summary.includes('- **Changed files**: packages/service-0/src/index.ts'));
   assert.ok(result.summary.includes('packages/service-99/src/index.ts'));
   assert.equal(result.usedTokens, 4321);
   assert.equal(sandbox.killed.length, 1);
@@ -801,7 +801,7 @@ test('coder workflow displays PR/MR changeUrl and adds change artifact when GitH
   const { deps } = makeDeps(sandbox, { changeUrl: prUrl, changeNumber: 99 });
 
   const result = await runCodeAgentWorkflow([baseCoderInput], deps);
-  assert.ok(result.summary.includes(`PR/MR: ${prUrl}`));
+  assert.ok(result.summary.includes(`- **PR/MR**: ${prUrl}`));
   assert.ok(!result.summary.includes('no PR opened'));
   assert.ok(result.artifacts.some(a => a.name === 'change' && a.description === prUrl));
 });
@@ -888,8 +888,8 @@ test('coder workflow with targetBranch checks out that branch and pushes a fast-
   assert.equal(calls.pushed.length, 1);
   assert.equal(calls.pushed[0].branch, targetBranch);
   assert.equal(calls.pushed[0].revise, true);
-  assert.ok(result.summary.includes(`PR/MR: ${prUrl}`));
-  assert.ok(result.summary.includes(`Branch: https://github.com/owner/repo/tree/${targetBranch}`));
+  assert.ok(result.summary.includes(`- **PR/MR**: ${prUrl}`));
+  assert.ok(result.summary.includes(`- **Branch**: https://github.com/owner/repo/tree/${targetBranch}`));
   assert.ok(events.includes('countAgentRevisions'));
   assert.ok(events.includes('pushAndOpenPR'));
 });
@@ -2255,7 +2255,7 @@ test('a committed memory proposal adds a summary line and artifact with the PR l
   });
   const result = await runCodeAgentWorkflow([baseCoderInput], deps);
   assert.equal(calls.proposeMemory.length, 1);
-  assert.match(result.summary, /Memory: https:\/\/github.com\/owner\/repo\/pull\/9/);
+  assert.match(result.summary, /- \*\*Memory\*\*: https:\/\/github.com\/owner\/repo\/pull\/9/);
   assert.ok(result.artifacts.some(a => a.name === 'repo-memory' && a.description === prUrl));
 });
 

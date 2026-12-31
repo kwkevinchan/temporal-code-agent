@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Show the summary of a pushed `coder` run as a Markdown list, with the sandbox commands in a code block. A Markdown renderer put the links and the commands into one paragraph before.
 - Revoke a delegation token at the IdP only when it is an offline token (JWT `typ: "Offline"`). When the delegation login and the Backstage sign-in share one Keycloak client, revoking an online refresh token signed the user out of the browser. Any other token is now left alone with a warning, and the stored ticket and in-memory tokens are still removed — [Delegation](./docs/delegation.md#offline-token-handling-and-security).
 
 ## [0.3.1] - 2026-12-31
