@@ -12,6 +12,20 @@ function inputForApproval(step: DelegationStep): Pick<PendingApprovalState, 'inp
   };
 }
 
+/** Where an `agent` step works and whether it publishes, for the approver. */
+function targetForApproval(
+  step: DelegationStep,
+): Pick<PendingApprovalState, 'repo' | 'baseBranch' | 'publishPr' | 'prTitle'> {
+  if (step.kind !== 'agent') return {};
+  const { repo, baseBranch, publishPr, prTitle } = step;
+  return {
+    ...(repo ? { repo } : {}),
+    ...(baseBranch ? { baseBranch } : {}),
+    ...(publishPr ? { publishPr } : {}),
+    ...(prTitle ? { prTitle } : {}),
+  };
+}
+
 /**
  * Waits until a person decides on a step. The wait does not use up execution
  * time. It keeps the workspace lease and the run row alive.
@@ -32,6 +46,7 @@ export async function waitForStepApproval(
     ...(entityRef ? { entityRef } : {}),
     ...(dod ? { dod } : {}),
     ...inputForApproval(step),
+    ...targetForApproval(step),
     ...(selfAdded ? { selfAdded } : {}),
     requestedAt,
     expiresAt,

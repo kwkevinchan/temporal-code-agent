@@ -1,5 +1,5 @@
 import { messageOf } from '../../domain/shared/errorMessage';
-import type { OrchestratorActivities } from '../ports/orchestratorActivities';
+import type { IssueRunKeyArgs, OrchestratorActivities } from '../ports/orchestratorActivities';
 import type { SandboxHandle, SandboxProvider } from '../ports/sandboxProvider';
 import type { DelegationRuntime } from '../ports/workflowRuntime';
 import { activityLeaseFor, waitLeaseRenewMs, waitLeaseTtlMs } from '../workspace/leaseMath';
@@ -108,14 +108,17 @@ export class ChainWorkspace {
 
   /**
    * Creates the sandbox to hand to a child workflow when no agent step ran before it: with the
-   * repository of the child, else empty.
+   * repository of the child, else empty. The repository needs the key of an agent step, because
+   * that records the run and its repository list, which the download checks.
    */
-  async prepareSandboxForChild(source?: Source): Promise<void> {
+  async prepareSandboxForChild(repository?: { source: Source; key: IssueRunKeyArgs }): Promise<void> {
     if (this.handle) return;
-    const needsKey = source || this.access?.snapshotUrl || this.access?.heartbeatUrl;
-    const runKey = needsKey ? await this.issueKeyWithoutTokens(source) : undefined;
+    const needsKey = repository || this.access?.snapshotUrl || this.access?.heartbeatUrl;
+    let runKey: string | undefined;
+    if (repository) runKey = (await this.deps.orchestrator.issueRunKey(repository.key)).key;
+    else if (needsKey) runKey = await this.issueKeyWithoutTokens();
     try {
-      if (source) await this.sandboxForAgent(runKey!, source);
+      if (repository) await this.sandboxForAgent(runKey!, repository.source);
       else await this.createSandbox(runKey, { scratch: true });
     } finally {
       if (runKey) await this.runtime.nonCancellable(() => this.revokeKey());
@@ -202,15 +205,12 @@ export class ChainWorkspace {
   }
 
   /** A short key that only gives access to workspace uploads and downloads. */
-  private async issueKeyWithoutTokens({ repo, baseBranch, checkoutBranch }: Source = {}): Promise<string> {
+  private async issueKeyWithoutTokens(): Promise<string> {
     const { runId } = this.settings;
-    const branch = checkoutBranch ?? baseBranch;
     const { key } = await this.deps.orchestrator.issueRunKey({
       runId,
       ttlSeconds: SNAPSHOT_KEY_TTL_SECONDS,
       maxTokens: 0,
-      ...(repo ? { repo } : {}),
-      ...(branch ? { branch } : {}),
     });
     return key;
   }
