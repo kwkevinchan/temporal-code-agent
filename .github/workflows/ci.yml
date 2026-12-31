@@ -24,12 +24,6 @@ jobs:
           cache: npm
       - run: npm ci --no-audit --no-fund
       - run: npm run typecheck
-      - name: Record one replay history (temporary, removed before review)
-        run: |
-          npm run build
-          node packages/sandbox-sts/scripts/record-replay-histories.mjs delegation-publish-pr-child.json
-          gzip -9c packages/sandbox-sts/src/__fixtures__/replay/delegation-publish-pr-child.json | base64 -w0 | split -b 4000 - "$RUNNER_TEMP/part-"
-          i=0; for part in "$RUNNER_TEMP"/part-*; do echo "::notice title=history-$i::$(cat "$part")"; i=$((i+1)); done
       - run: npm test
       - name: Bundle Temporal workflow code
         run: >-
