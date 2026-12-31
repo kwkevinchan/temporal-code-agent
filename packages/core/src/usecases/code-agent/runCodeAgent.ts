@@ -98,6 +98,7 @@ export async function runCodeAgent(args: unknown[], deps: CodeAgentWorkflowDeps)
   const { keys, workspace } = run;
   return {
     ...(ended ? { ...ended, usedTokens: keys.usedTokens } : await deliverResult(run, repoMemoryOn)),
+    ...keys.tokenDetail,
     ...(workspace.id ? { workspaceId: workspace.id } : {}),
     ...(workspace.sessionId ? { sessionId: workspace.sessionId } : {}),
     ...(keys.toolCalls > 0 ? { toolCalls: keys.toolCalls } : {}),

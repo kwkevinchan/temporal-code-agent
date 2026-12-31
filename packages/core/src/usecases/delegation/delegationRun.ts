@@ -1,4 +1,5 @@
 import type { DelegationPlan } from '../../domain/delegation/plan';
+import { addTokenDetail, tokenDetailSince, type TokenDetail } from '../../domain/shared/tokenDetail';
 import {
   quotaWorkflowIdFor,
   type AppendedUserMessage,
@@ -82,6 +83,9 @@ class ChainUsage {
   /** Agent steps share one run, so its counters keep growing from step to step. */
   private agentRunTokens = 0;
   private agentRunToolCalls = 0;
+  /** The counts beside the total: of the agent run, which keep growing, and of the child workflows. */
+  private agentRunDetail: TokenDetail = {};
+  private childDetail: TokenDetail = {};
 
   constructor(
     private readonly limits: DelegationPlan['limits'],
@@ -111,6 +115,20 @@ class ChainUsage {
     this.agentRunToolCalls = total;
     this.add('agent', { toolCalls: used });
     return used;
+  }
+
+  addAgentRunDetail(total: TokenDetail): TokenDetail {
+    const used = tokenDetailSince(total, this.agentRunDetail);
+    this.agentRunDetail = { ...this.agentRunDetail, ...total };
+    return used;
+  }
+
+  addChildDetail(detail: TokenDetail): void {
+    this.childDetail = addTokenDetail(this.childDetail, detail);
+  }
+
+  get tokenDetail(): TokenDetail {
+    return addTokenDetail(this.agentRunDetail, this.childDetail);
   }
 
   /** Counters to assume when the real ones cannot be read: nothing was used. */
@@ -259,6 +277,7 @@ export class DelegationRun {
       circuitBreakerTripped: circuitBreakerTrippedAt !== undefined,
       ...(circuitBreakerTrippedAt !== undefined ? { circuitBreakerTrippedAt } : {}),
       usedTokens: usage.total.tokens,
+      ...usage.tokenDetail,
       toolCalls: usage.total.toolCalls,
       executionMs: usage.total.executionMs,
       planExpiresAt: this.plan.expiresAt,

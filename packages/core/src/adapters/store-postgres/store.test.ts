@@ -581,6 +581,66 @@ async function checkSweptKeyRevoke(stores: OrchestratorStores, runId: string) {
   }
 }
 
+async function checkTokenDetail(stores: OrchestratorStores, runId: string) {
+  await stores.runs.register({
+    runId,
+    trigger: 'automatic',
+    initiator: null,
+    verified: false,
+    upstreams: [],
+    maxTokens: 10_000,
+    ttlMs: 60_000,
+  });
+  await stores.runKeys.issue(runId, 60_000, 10_000);
+  await stores.runKeys.addUsage(runId, 100);
+  assert.deepEqual(Object.keys((await stores.runKeys.revoke(runId))!).sort(), ['key', 'used']);
+  await stores.runKeys.addUsage(runId, 100, { inputTokens: 90, cachedInputTokens: 0 });
+  await stores.runKeys.addUsage(runId, 100, { inputTokens: 90, outputTokens: 10, cachedInputTokens: 50 });
+  const revoked = await stores.runKeys.revoke(runId);
+  const detail = { inputTokens: 180, outputTokens: 10, cachedInputTokens: 50 };
+  assert.deepEqual(revoked, { used: 300, key: revoked!.key, ...detail });
+
+  // The same key counts once, a new one adds to the run.
+  const total = { usedTokens: 300, ...detail };
+  assert.deepEqual(await stores.runs.accumulateUsage(runId, 'rk-1', 300, detail), total);
+  assert.deepEqual(await stores.runs.accumulateUsage(runId, 'rk-1', 300, detail), total);
+  assert.deepEqual(await stores.runs.accumulateUsage(runId, 'rk-2', 5, { inputTokens: 1, cacheWriteTokens: 2 }), {
+    usedTokens: 305,
+    inputTokens: 181,
+    outputTokens: 10,
+    cachedInputTokens: 50,
+    cacheWriteTokens: 2,
+  });
+  assert.equal((await stores.runs.find(runId))?.inputTokens, 181);
+
+  // A reissued key starts without counts.
+  await stores.runKeys.issue(runId, 60_000, 10_000);
+  assert.deepEqual(Object.keys((await stores.runKeys.revoke(runId))!).sort(), ['key', 'used']);
+}
+
+test('the token counts beside the total add up per key and per run (memory)', async () => {
+  const stores = createMemoryOrchestratorStores();
+  try {
+    await checkTokenDetail(stores, 'wf/detail-memory');
+  } finally {
+    await stores.close();
+  }
+});
+
+test(
+  'the token counts beside the total add up per key and per run (Postgres)',
+  { skip: !DATABASE_URL && !REQUIRE_PG },
+  async () => {
+    assert.ok(DATABASE_URL, 'DATABASE_URL must be set when REQUIRE_POSTGRES_TESTS=true');
+    const stores = await createPostgresOrchestratorStores({ databaseUrl: DATABASE_URL, sweepIntervalMs: 0 });
+    try {
+      await checkTokenDetail(stores, `wf/detail-pg-${Date.now()}`);
+    } finally {
+      await stores.close();
+    }
+  },
+);
+
 test('revoke after the key row is swept returns the accumulated run usage (memory)', async () => {
   const stores = createMemoryOrchestratorStores();
   try {

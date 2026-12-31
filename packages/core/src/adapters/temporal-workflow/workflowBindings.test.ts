@@ -465,6 +465,20 @@ test('coder workflow passes patchRef to pushAndOpenPR and keeps conclusion/links
   assert.equal(calls.revoked.length, 1);
 });
 
+test('the workflow result carries the token counts of the run key', async () => {
+  const sandbox = new FakeSandboxProvider({ execResult: { summary: 'answer', artifacts: [] } });
+  const { deps } = makeDeps(sandbox);
+  deps.orchestrator.revokeRunKey = async () => ({ usedTokens: 120, inputTokens: 100, cachedInputTokens: 80 });
+  const result = await runCodeAgentWorkflow(
+    [{ role: 'researcher', workspaceKey: 'billing', repo: 'owner/repo', baseBranch: 'main', spec: 'q' }],
+    deps,
+  );
+
+  assert.equal(result.inputTokens, 100);
+  assert.equal(result.cachedInputTokens, 80);
+  assert.equal('cacheWriteTokens' in result, false);
+});
+
 test('coder workflow passes on first verify, scales runKey limits, and kills once after verify', async () => {
   const sandbox = new FakeSandboxProvider({
     execResult: {

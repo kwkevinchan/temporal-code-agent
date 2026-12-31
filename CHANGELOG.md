@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Count the input, output, cached input, and cache write tokens that the model server reports for a run. `codeAgentWorkflow` results and delegation step outcomes, status, and results carry them as optional `inputTokens`, `outputTokens`, `cachedInputTokens`, and `cacheWriteTokens`, and the LLM proxy logs them for each call. A count that the server never reports is left out. The token budget still counts `total_tokens`.
+
 ### Fixed
 
 - Revoke a delegation token at the IdP only when it is an offline token (JWT `typ: "Offline"`). When the delegation login and the Backstage sign-in share one Keycloak client, revoking an online refresh token signed the user out of the browser. Any other token is now left alone with a warning, and the stored ticket and in-memory tokens are still removed — [Delegation](./docs/delegation.md#offline-token-handling-and-security).

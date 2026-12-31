@@ -408,6 +408,93 @@ test('a workflow step hitting its own token limit does not fail the delegation a
   assert.equal(result.steps[1].status, 'completed');
 });
 
+test('the token counts of agent steps and child workflows are reported per step and as totals', async () => {
+  const lease = {
+    workspace: { id: 'ws-1' },
+    lease: { leaseId: 'lease-1' },
+    leaseHeartbeatMs: 30_000,
+    leaseTtlMs: 120_000,
+    maxSnapshotBytes: 1,
+  };
+  // The agent steps share one run, so each revoke returns the totals so far.
+  const revokes = [
+    { usedTokens: 100, inputTokens: 80, cachedInputTokens: 50 },
+    { usedTokens: 250, inputTokens: 200, cachedInputTokens: 120 },
+  ];
+  const deps = {
+    orchestrator: {
+      verifyGrant: async () => ({ verified: false }),
+      createWorkspace: async () => lease,
+      heartbeatWorkspaceLease: async () => ({}),
+      issueRunKey: async () => ({ key: 'key', baseUrl: 'http://orchestrator.test/v1' }),
+      revokeRunKey: async () => revokes.shift(),
+      runToolCallCount: async () => ({ calls: 0 }),
+      commitWorkspaceSnapshot: async () => ({}),
+      releaseWorkspaceLease: async () => {},
+      sourceFor: async () => ({}),
+    },
+    sandboxProvider: {
+      create: async () => ({ id: 'sandbox', path: '/workspace' }),
+      exec: async () => ({ summary: 'done', artifacts: [] }),
+      kill: async () => undefined,
+    },
+    invokeTarget: async () => ({ usedTokens: 10, inputTokens: 7, cacheWriteTokens: 3 }),
+  } as unknown as DelegationDeps;
+  const runtime: DelegationRuntime = {
+    now: () => 0,
+    sleep: () => cancellable(new Promise(() => {})),
+    condition: async () => true,
+    createScope: () => new FakeScope(),
+    nonCancellable: fn => fn(),
+    isCancellation: error => error instanceof Cancelled,
+    patched: () => true,
+    setHandler: () => {},
+    log: { info: () => {}, warn: () => {} },
+  };
+
+  const result = await runDelegation(
+    {
+      owner: 'user:default/alice',
+      workspaceKey: 'ws-detail',
+      brief: { instructions: 'work' },
+      quota: { exempt: true },
+      steps: [
+        { id: 's1', title: 'Agent', kind: 'agent', instructions: 'run' },
+        { id: 's2', title: 'Agent again', kind: 'agent', instructions: 'run' },
+        {
+          id: 's3',
+          title: 'Child workflow',
+          kind: 'workflow',
+          entityRef: 'temporalworkflow:default/child',
+          target: { entityRef: 'temporalworkflow:default/child', workflowType: 'childWf', taskQueue: 'child-q' },
+          input: {},
+        },
+      ],
+    },
+    deps,
+    runtime,
+    { workflowId: 'wf-detail', runId: 'run-detail', taskQueue: 'q' },
+  );
+
+  assert.deepEqual(
+    result.steps.map(({ inputTokens, cachedInputTokens, cacheWriteTokens, outputTokens }) => ({
+      inputTokens,
+      cachedInputTokens,
+      cacheWriteTokens,
+      outputTokens,
+    })),
+    [
+      { inputTokens: 80, cachedInputTokens: 50, cacheWriteTokens: undefined, outputTokens: undefined },
+      { inputTokens: 120, cachedInputTokens: 70, cacheWriteTokens: undefined, outputTokens: undefined },
+      { inputTokens: 7, cachedInputTokens: undefined, cacheWriteTokens: 3, outputTokens: undefined },
+    ],
+  );
+  assert.equal(result.inputTokens, 207);
+  assert.equal(result.cachedInputTokens, 120);
+  assert.equal(result.cacheWriteTokens, 3);
+  assert.equal('outputTokens' in result, false);
+});
+
 test('step.error preserves the underlying cause message of a wrapped ActivityFailure', async () => {
   const lease = {
     workspace: { id: 'ws-1' },

@@ -35,6 +35,7 @@ function finalResult(run: DelegationRun): DelegationFinalResult {
     ...(sessionId ? { sessionId } : {}),
     steps: [...run.outcomes],
     usedTokens: usage.total.tokens,
+    ...usage.tokenDetail,
     toolCalls: usage.total.toolCalls,
     executionMs: usage.total.executionMs,
     circuitBreakerTripped: circuitBreakerTrippedAt !== undefined,

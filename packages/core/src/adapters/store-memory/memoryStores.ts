@@ -43,6 +43,7 @@ import {
   limitRejection,
   nextExtendedExpiry,
 } from '../../domain/ledger/rules';
+import { addTokenDetail, readTokenDetail, type TokenDetail } from '../../domain/shared/tokenDetail';
 import { sweepStores } from '../../domain/ledger/sweep';
 import { BaseWorkspaceStore, type LockedWorkspace } from './baseWorkspaceStore';
 import { PatchStore, type PatchStoreOptions } from './filePatchStore';
@@ -98,18 +99,23 @@ export class MemoryRunKeyStore implements RunKeyStore {
     return undefined;
   }
 
-  async addUsage(runId: string, tokens: number): Promise<{ used: number; maxTokens: number } | undefined> {
+  async addUsage(
+    runId: string,
+    tokens: number,
+    detail: TokenDetail = {},
+  ): Promise<{ used: number; maxTokens: number } | undefined> {
     const run = this.runs.get(runId);
     if (!run) return undefined;
     run.used += tokens;
+    Object.assign(run, addTokenDetail(run, detail));
     return { used: run.used, maxTokens: run.maxTokens };
   }
 
-  async revoke(runId: string): Promise<{ used: number; key: string } | undefined> {
+  async revoke(runId: string): Promise<({ used: number; key: string } & TokenDetail) | undefined> {
     const run = this.runs.get(runId);
     if (!run) return undefined;
     run.revoked = true;
-    return { used: run.used, key: run.key };
+    return { used: run.used, key: run.key, ...readTokenDetail(run) };
   }
 
   async sweepExpired(nowMs = this.now()): Promise<number> {
@@ -211,11 +217,16 @@ export class MemoryRunStore implements RunStore {
     for (const listener of this.extended) listener(runId, record.expiresAt);
   }
 
-  async accumulateUsage(runId: string, key: string, used: number): Promise<{ usedTokens: number } | undefined> {
+  async accumulateUsage(
+    runId: string,
+    key: string,
+    used: number,
+    detail?: TokenDetail,
+  ): Promise<({ usedTokens: number } & TokenDetail) | undefined> {
     const record = this.runs.get(runId);
     if (!record) return undefined;
-    Object.assign(record, addUsageOnce(record, key, used));
-    return { usedTokens: record.usedTokens };
+    Object.assign(record, addUsageOnce(record, key, used, detail));
+    return { usedTokens: record.usedTokens, ...readTokenDetail(record) };
   }
 
   async setWaiting(runId: string, waiting: RunWaitState | null): Promise<void> {
