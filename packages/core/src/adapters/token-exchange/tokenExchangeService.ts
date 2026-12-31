@@ -333,21 +333,24 @@ export class TokenExchangeService {
       if (key.startsWith(prefix)) this.cache.delete(key);
     }
     const { adapter, runs } = this.options;
-    const refreshToken = await runs.lockRun<string | undefined>(runId, async record => {
-      if (!record || record.extra.ticket === undefined) return { result: undefined };
-      const opened = opts?.revoke && adapter.revokeToken ? this.openStored(record) : undefined;
-      const { ticket: _ticket, ...extra } = record.extra;
-      return { result: opened?.payload.refreshToken, update: { extra } };
-    });
-    if (refreshToken && adapter.revokeToken) {
-      await adapter.revokeToken(refreshToken).catch(error => {
-        console.warn(
-          `token revocation failed for run ${runId}: ${error instanceof Error ? error.message : String(error)}`,
-        );
+    try {
+      const refreshToken = await runs.lockRun<string | undefined>(runId, async record => {
+        if (!record || record.extra.ticket === undefined) return { result: undefined };
+        const opened = opts?.revoke && adapter.revokeToken ? this.openStored(record) : undefined;
+        const { ticket: _ticket, ...extra } = record.extra;
+        return { result: opened?.payload.refreshToken, update: { extra } };
       });
+      if (refreshToken && adapter.revokeToken) {
+        await adapter.revokeToken(refreshToken).catch(error => {
+          console.warn(
+            `token revocation failed for run ${runId}: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        });
+      }
+    } finally {
+      // Last: opening the stored ticket above tracks its tokens again.
+      this.runSecrets.delete(runId);
     }
-    // Last: opening the stored ticket above tracks its tokens again.
-    this.runSecrets.delete(runId);
   }
 
   /** Test helper: number of cached upstream tokens and tracked run secrets. */
