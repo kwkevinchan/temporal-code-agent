@@ -73,25 +73,28 @@ export async function runStep(run: DelegationRun, step: DelegationStep, index: n
 
 type StepOutput = Pick<DelegationStepOutcome, 'output' | 'summary' | 'usedTokens' | 'toolCalls'> & TokenDetail;
 
+/** The key of a sandbox that may work on a repository, with the budget that the run has left. */
+function sandboxKeyArgs({ plan, runId, usage, workflowId, verified }: DelegationRun, repo?: string, branch?: string) {
+  return {
+    runId,
+    ttlSeconds: RUN_KEY_TTL_SECONDS,
+    maxTokens: usage.remainingTokens,
+    maxToolCalls: usage.agentRunToolCallLimit,
+    delegationWorkflowId: workflowId,
+    delegationAllowedTargets: plan.confirmedTargets,
+    mcp: { verified, requestedBy: plan.owner },
+    ...(repo ? { repo } : {}),
+    ...(branch ? { branch } : {}),
+  };
+}
+
 async function runAgentStep(
   run: DelegationRun,
   step: DelegationAgentStep,
   index: number,
   stepScope: CancelScope,
 ): Promise<StepOutput> {
-  const { plan, runId, usage } = run;
-  const { repo, baseBranch } = step;
-  const runKey = await run.deps.orchestrator.issueRunKey({
-    runId,
-    ttlSeconds: RUN_KEY_TTL_SECONDS,
-    maxTokens: usage.remainingTokens,
-    maxToolCalls: usage.agentRunToolCallLimit,
-    delegationWorkflowId: run.workflowId,
-    delegationAllowedTargets: plan.confirmedTargets,
-    mcp: { verified: run.verified, requestedBy: plan.owner },
-    ...(repo ? { repo } : {}),
-    ...(baseBranch ? { branch: baseBranch } : {}),
-  });
+  const runKey = await run.deps.orchestrator.issueRunKey(sandboxKeyArgs(run, step.repo, step.baseBranch));
   let result: AgentStepResult;
   try {
     const { agentResult, verified } = await runAgentAndVerify(run, step, index, runKey);
@@ -265,7 +268,10 @@ async function runWorkflowStep(run: DelegationRun, step: DelegationWorkflowStep,
   const workflowId = `${run.workflowId}/step-${index + 1}-${step.id}`;
   const input = { ...step.input };
   if (target.passWorkspaceLease && run.workspace.held) {
-    await run.workspace.prepareSandboxForChild(childRepository(run, input));
+    const source = childRepository(run, input);
+    await run.workspace.prepareSandboxForChild(
+      source && { source, key: sandboxKeyArgs(run, source.repo, source.checkoutBranch ?? source.baseBranch) },
+    );
     input.workspace = sharedWorkspaceInput(run, input);
   }
   if ((run.input.delegation || run.verified) && input.delegation === undefined) {
