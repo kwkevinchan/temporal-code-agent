@@ -1613,3 +1613,101 @@ test('pushPatch falls back to git apply --3way when base branch moved without co
 });
 
 
+
+test('a reused workspace keeps its repository and base branch', async () => {
+  const stores = createMemoryOrchestratorStores();
+  const service = new WorkspaceService({
+    workspaces: stores.workspaces,
+    patches: stores.patches,
+    config: parseWorkspaceConfig({}),
+    checkRepoAccess: async () => true,
+  });
+  const owner = 'user:default/alice';
+  const claim = async (workspaceId: string, source: { repo?: string; baseBranch?: string }) => {
+    const { lease } = await service.claimLease({ workspaceId, owner, holder: 'next', ...source });
+    await service.releaseLease({ workspaceId, owner, leaseId: lease.leaseId });
+  };
+
+  const { workspace } = await service.create({ owner, repo: 'org/app', baseBranch: 'main' });
+  for (const source of [{ repo: 'org/other', baseBranch: 'main' }, { repo: 'org/app', baseBranch: 'release-1' }]) {
+    await assert.rejects(claim(workspace.id, source), err => isWorkspaceError(err, 'workspace_source_mismatch'));
+  }
+  // The same source, as a revision of the branch passes it, and a claim that names none.
+  await claim(workspace.id, { repo: 'org/app', baseBranch: 'main' });
+  await claim(workspace.id, {});
+
+  const scratch = await service.create({ owner });
+  await claim(scratch.workspace.id, { repo: 'org/app', baseBranch: 'main' });
+  await stores.close();
+});
+
+test('a coder run pushes before the chain-end snapshot, which learns the pushed patch', async () => {
+  const sha256 = 'a'.repeat(64);
+  const events: string[] = [];
+  const stores = createMemoryOrchestratorStores();
+  const service = new WorkspaceService({
+    workspaces: stores.workspaces,
+    patches: stores.patches,
+    config: parseWorkspaceConfig({}),
+    checkRepoAccess: async () => true,
+  });
+  for (const patched of [true, false]) {
+    events.length = 0;
+    const sandbox = new FakeSandboxProvider({
+      execResult: { summary: 'edited', artifacts: [], patchRef: { id: 'patch-1', bytes: 12, sha256 } },
+      snapshotResult: () => {
+        events.push('snapshot');
+        throw new Error('the snapshot itself is not under test');
+      },
+    });
+    const result = await runCodeAgentWorkflow(
+      [
+        {
+          role: 'coder',
+          repo: 'org/app',
+          baseBranch: 'main',
+          workspaceKey: 'alice',
+          spec: 'fix',
+          verifyCommands: ['t'],
+          delegation: { requestedBy: 'user:default/alice' },
+          workspace: { scratch: false },
+        },
+      ],
+      {
+        orchestrator: {
+          verifyGrant: async () => ({ verified: true, requestedBy: 'user:default/alice' }),
+          issueRunKey: async () => ({ key: 'key', baseUrl: 'http://orchestrator.test/v1' }),
+          revokeRunKey: async () => ({ usedTokens: 7 }),
+          sourceFor: async () => ({}),
+          createWorkspace: async (args: Parameters<WorkspaceService['create']>[0]) => ({
+            ...(await service.create(args)),
+            snapshotUploadUrl: 'http://orchestrator.test/snapshots',
+            leaseHeartbeatMs: 30_000,
+            leaseTtlMs: 120_000,
+          }),
+          commitWorkspaceSnapshot: async () => assert.fail('the snapshot fails'),
+          releaseWorkspaceLease: async (args: Parameters<WorkspaceService['releaseLease']>[0]) => service.releaseLease(args),
+          proposeRepoMemory: async () => ({}),
+          pendingWriteApprovals: async () => ({ pending: [] }),
+          clearAddedRepos: async () => {},
+        },
+        git: {
+          pushAndOpenPR: async () => {
+            events.push('push');
+            return { branchUrl: 'b', compareUrl: 'c', changeUrl: 'p', sha: 'abc', files: ['a'] };
+          },
+          countAgentRevisions: async () => 0,
+        },
+        sandboxProvider: sandbox,
+        workflowInfo: () => ({ workflowId: 'wf', runId: 'run' }),
+        nonCancellable: (fn: () => Promise<unknown>) => fn(),
+        runtime: { patched: () => patched, setHandler: () => {}, log: { info: () => {}, warn: () => {} } },
+      } as unknown as CodeAgentWorkflowDeps,
+    );
+
+    assert.equal(result.usedTokens, 7);
+    assert.deepEqual(events, patched ? ['push', 'snapshot'] : ['snapshot', 'push']);
+    assert.equal(sandbox.snapshotted[0].input.pushedPatchSha256, patched ? sha256 : undefined);
+  }
+  await stores.close();
+});

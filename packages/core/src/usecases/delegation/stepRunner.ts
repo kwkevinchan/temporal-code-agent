@@ -178,7 +178,7 @@ async function runAgentAndVerify(
  * merge request, so that the sandbox never needs a Git credential.
  */
 async function publishChanges(
-  { deps, plan, runId, workflowId }: DelegationRun,
+  { deps, plan, runId, workflowId, workspace }: DelegationRun,
   step: DelegationAgentStep,
   result: AgentResult,
   verified: VerifyResult | undefined,
@@ -205,6 +205,7 @@ async function publishChanges(
     verification: verificationText(verified),
     workflowId,
   });
+  workspace.pushedPatchSha256 = patchRef.sha256;
   const { changeUrl, branchUrl, compareUrl } = pushed;
   const links = [
     `Branch: ${branchUrl}`,

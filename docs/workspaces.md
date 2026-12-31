@@ -19,6 +19,7 @@ Workspaces are first-class orchestrator resources (`ws-<32 hex>`) that let multi
   - Format: gzipped JSON envelope (`application/gzip`) stored in the orchestrator patch/blob store (`orchestrator_patches` in Postgres), governed by `WORKSPACE_SNAPSHOT_MAX_BYTES` (defaults to `MAX_PATCH_BYTES` / 20 MiB when unset, and overrides `MAX_PATCH_BYTES` independently even when configured larger).
   - Contents:
     - Git workspaces: `baseCommit` + binary `git diff` (staged, unstaged, and untracked files; excludes `.gitignore` entries and `.code-agent/question.md` / `.code-agent/memory.md`).
+    - After a push (`codeAgentWorkflow`, or an `agent` step with `publishPr: true`), a worktree whose diff is exactly the pushed patch keeps neither the diff nor `baseCommit`: only the OpenCode session remains, and the next run starts from the branch as it is then. Changes that were made after the push, including files that `verifyCommands` created, keep the whole diff. A push of a child workflow in a shared workspace is not tracked.
     - Scratch workspaces: relative file entries and modes (excludes `.git`, `node_modules`, `.gitignore` patterns, sidecars, and symlinks).
     - OpenCode session: `opencode export <sessionId>` JSON.
   - If snapshot capture or upload fails (including `snapshot_too_large`), the previous committed snapshot is preserved untouched and the lease is still released.
@@ -45,6 +46,7 @@ Workspaces are first-class orchestrator resources (`ws-<32 hex>`) that let multi
 | `workspace_base_commit_missing` | Snapshot's recorded `baseCommit` could not be found in the repository mirror or bundle during restore. |
 | `snapshot_too_large` | Gzipped snapshot exceeded `WORKSPACE_SNAPSHOT_MAX_BYTES`; previous snapshot is preserved. |
 | `workspace_repo_denied` | The repository of the workspace is no longer on the readable list of the orchestrator (`GIT_READABLE_REPOS`, `GIT_WRITABLE_REPOS`, `GIT_ALLOWED_REPOS`). The list is global: the permission of the user is not checked. |
+| `workspace_source_mismatch` | A claim names another `repo` or `baseBranch` than the workspace has. A reused workspace holds the history of one of each. |
 
 ## Task-Level Sandbox Garbage Collection
 

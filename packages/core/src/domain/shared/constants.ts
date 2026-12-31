@@ -147,6 +147,8 @@ export type SnapshotWorkspaceInput = {
   repo?: string;
   baseBranch?: string;
   maxBytes?: number;
+  /** SHA-256 of a patch that was pushed. A worktree with exactly that diff keeps no changes. */
+  pushedPatchSha256?: string;
   /** Optional lease heartbeat config renewed while packing/uploading snapshot. */
   workspaceLease?: WorkspaceActivityLease;
 };

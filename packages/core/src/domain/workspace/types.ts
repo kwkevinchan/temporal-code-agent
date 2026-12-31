@@ -34,6 +34,7 @@ export type WorkspaceErrorCode =
   | 'workspace_lost'
   | 'snapshot_too_large'
   | 'workspace_repo_denied'
+  | 'workspace_source_mismatch'
   | 'workspace_base_commit_missing';
 
 export const WORKSPACE_ERROR_CODES: readonly WorkspaceErrorCode[] = [
@@ -45,6 +46,7 @@ export const WORKSPACE_ERROR_CODES: readonly WorkspaceErrorCode[] = [
   'workspace_lost',
   'snapshot_too_large',
   'workspace_repo_denied',
+  'workspace_source_mismatch',
   'workspace_base_commit_missing',
 ] as const;
 

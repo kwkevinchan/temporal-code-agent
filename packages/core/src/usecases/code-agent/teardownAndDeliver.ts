@@ -56,6 +56,7 @@ async function pushChanges(
     // A revision keeps the description of the existing PR/MR, which a person may have edited.
     ...(input.targetBranch ? { revise: true } : description(run, result)),
   });
+  run.workspace.pushedPatchSha256 = patchRef.sha256;
   const memory = repoMemoryOn ? await proposeMemory(run, result.summary, branch, pushed) : undefined;
   return {
     summary: pushedSummary(result.summary, pushed, artifacts, memory?.note ?? ''),
