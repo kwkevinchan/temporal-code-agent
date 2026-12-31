@@ -20,6 +20,8 @@ export type AgentRunInput = {
     /** Untrusted text. */
     template?: string;
   };
+  /** The step does not push or open a pull or merge request. */
+  noPullRequest?: boolean;
   /** Absolute directory of read-only reference repositories, outside the worktree. */
   refsDir?: string;
   /** OpenCode session id to resume via `-s <sessionId>` (never `--continue`). */

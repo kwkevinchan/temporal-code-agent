@@ -134,6 +134,7 @@ async function runAgentAndVerify(
     ...(mcpUrl ? { mcpUrl } : {}),
     ...(sessionId ? { sessionId } : {}),
     expectExistingWorktree: true,
+    ...(step.publishPr ? {} : { noPullRequest: true }),
     ...workspace.leaseInput(runKey),
     maxSeconds: Math.max(1, Math.min(AGENT_STEP_MAX_SECONDS, Math.ceil(run.usage.remainingExecutionMs / 1000))),
   });
