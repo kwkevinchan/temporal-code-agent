@@ -2145,13 +2145,32 @@ async function withSharedRepo(fn: () => Promise<void>): Promise<void> {
   process.env.GIT_ALLOWED_REPOS = SHARED_REPO.repo;
   process.env.UPSERT_SEARCH_ATTRIBUTES = 'false';
   try {
-    await fn();
+    await fn().catch(error => {
+      console.error('SPIKE', error);
+      throw error;
+    });
   } finally {
     keys.forEach((key, i) => {
       if (previous[i] === undefined) delete process.env[key];
       else process.env[key] = previous[i];
     });
   }
+}
+
+/** Waits for the question of a child, and fails with its state instead of hanging. */
+async function questionOf(env: TestWorkflowEnvironment, workflowId: string): Promise<{ question?: string; reason?: string }> {
+  const child = env.client.workflow.getHandle(workflowId);
+  let last: unknown;
+  for (let i = 0; i < 200; i++) {
+    await new Promise(r => setTimeout(r, 50));
+    const question = await child.query<{ question?: string; reason?: string } | undefined>('pendingQuestion').catch(error => {
+      last = error;
+      return undefined;
+    });
+    if (question) return question;
+  }
+  const status = await child.describe().then(d => d.status.name, String);
+  throw new Error(`no question from ${workflowId}: ${status}; ${String(last)}`);
 }
 
 /** Activities that record what the parent and the child ask of the repository. */
@@ -2216,11 +2235,10 @@ test('codeAgentWorkflow child in the shared sandbox: sees the earlier step, wait
           args: [planOf(workflowId, [coderStep('look'), codeAgentStep('publish', ctx.taskQueue), coderStep('after')])],
         });
         const child = ctx.env.client.workflow.getHandle(`${workflowId}/step-2-publish`);
-        let question: { question?: string } | undefined;
-        while (!question) {
-          await new Promise(r => setTimeout(r, 50));
-          question = await child.query<{ question?: string } | undefined>('pendingQuestion').catch(() => undefined);
-        }
+        const question = await questionOf(ctx.env, `${workflowId}/step-2-publish`).catch(async error => {
+          console.error('SPIKE', error, await handle.query(delegationStatus));
+          throw error;
+        });
         assert.match(question.question ?? '', /which config/);
         const beforeWait = heartbeats;
         await ctx.env.sleep('45 minutes');
@@ -2309,11 +2327,10 @@ test('codeAgentWorkflow child: a write approval pauses it, and a failed verify s
           args: [planOf(workflowId, [codeAgentStep('publish', ctx.taskQueue)])],
         });
         const child = ctx.env.client.workflow.getHandle(`${workflowId}/step-1-publish`);
-        let question: { reason?: string } | undefined;
-        while (!question) {
-          await new Promise(r => setTimeout(r, 50));
-          question = await child.query<{ reason?: string } | undefined>('pendingQuestion').catch(() => undefined);
-        }
+        const question = await questionOf(ctx.env, `${workflowId}/step-1-publish`).catch(async error => {
+          console.error('SPIKE', error, await handle.query(delegationStatus));
+          throw error;
+        });
         assert.equal(question.reason, 'write_approval');
         await child.executeUpdate('humanAnswer', { args: [{ answer: 'approve' }] });
         const result = (await handle.result()) as DelegationFinalResult;
