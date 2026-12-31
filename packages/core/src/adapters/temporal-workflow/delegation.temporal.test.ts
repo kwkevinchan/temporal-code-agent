@@ -125,6 +125,8 @@ async function withWorker<T>(
     useRealProxy?: boolean;
     grantVerifier?: (stores: ReturnType<typeof createMemoryOrchestratorStores>) => GrantVerifier;
     syncTimeWithTemporal?: boolean;
+    /** Replaces or adds worker activities. */
+    activities?: Record<string, (...args: any[]) => Promise<unknown>>;
   },
   fn: (ctx: {
     env: TestWorkflowEnvironment;
@@ -410,7 +412,7 @@ async function withWorker<T>(
     connection: env.nativeConnection,
     taskQueue,
     workflowBundle,
-    activities,
+    activities: { ...activities, ...options.activities },
   });
 
   try {
@@ -2106,5 +2108,221 @@ test('delegationWorkflow: a limit of 500k tokens reaches the run key of the agen
     await handle.result();
     const row = await stores.runs.find(`wf-500k-tokens/${handle.firstExecutionRunId}`);
     assert.equal(row?.maxTokens, 500_000);
+  });
+});
+
+// A `workflow` step that runs `codeAgentWorkflow` in the shared sandbox of the chain.
+const SHARED_REPO = { repo: 'acme/app', baseBranch: 'main' };
+
+function codeAgentStep(id: string, taskQueue: string) {
+  return {
+    id,
+    title: id,
+    kind: 'workflow' as const,
+    entityRef: 'temporalworkflow:default/code-agent',
+    target: {
+      entityRef: 'temporalworkflow:default/code-agent',
+      workflowType: 'codeAgentWorkflow',
+      taskQueue,
+      passWorkspaceLease: true,
+    },
+    input: { role: 'coder', ...SHARED_REPO, workspaceKey: 'alice', spec: `publish ${id}`, verifyCommands: ['npm test'] },
+  };
+}
+
+const coderStep = (id: string) => ({
+  id,
+  title: id,
+  kind: 'agent' as const,
+  instructions: `edit ${id}`,
+  ...SHARED_REPO,
+});
+
+/** Runs `fn` with the repository readable and search attributes off, as the test server registers none. */
+async function withSharedRepo(fn: () => Promise<void>): Promise<void> {
+  const keys = ['GIT_ALLOWED_REPOS', 'UPSERT_SEARCH_ATTRIBUTES'] as const;
+  const previous = keys.map(key => process.env[key]);
+  process.env.GIT_ALLOWED_REPOS = SHARED_REPO.repo;
+  process.env.UPSERT_SEARCH_ATTRIBUTES = 'false';
+  try {
+    await fn();
+  } finally {
+    keys.forEach((key, i) => {
+      if (previous[i] === undefined) delete process.env[key];
+      else process.env[key] = previous[i];
+    });
+  }
+}
+
+/** Activities that record what the parent and the child ask of the repository. */
+function recordingGit() {
+  const sources: unknown[] = [];
+  const pushes: unknown[] = [];
+  return {
+    sources,
+    pushes,
+    activities: {
+      sourceFor: async (args: unknown) => {
+        sources.push(args);
+        return {};
+      },
+      pushAndOpenPR: async (args: unknown) => {
+        pushes.push(args);
+        return { branchUrl: 'https://git.test/b', compareUrl: 'https://git.test/c', changeUrl: 'https://git.test/pr/1', sha: 'abc', files: ['a'] };
+      },
+    },
+  };
+}
+
+type SandboxCall = { handle?: SandboxHandle; input?: RunAgentInput; taskId?: string; repo?: string; scratch?: boolean };
+
+const planOf = (workflowId: string, steps: DelegationWorkflowInput['steps']): DelegationWorkflowInput => ({
+  delegationId: workflowId,
+  owner: 'user:default/alice',
+  workspaceKey: 'alice',
+  brief: { instructions: 'shared sandbox' },
+  quota: { exempt: true },
+  steps,
+});
+
+test('codeAgentWorkflow child in the shared sandbox: sees the earlier step, waits for a person, and hands back its result', async () => {
+  await withSharedRepo(async () => {
+    const git = recordingGit();
+    const patchRef = { id: 'patch-child', bytes: 12, sha256: 'a'.repeat(64) };
+    let childRounds = 0;
+    let heartbeats = 0;
+    await withWorker(
+      {
+        activities: {
+          ...git.activities,
+          revokeRunKey: async () => ({ usedTokens: 100, inputTokens: 60, outputTokens: 40, cachedInputTokens: 30, cacheWriteTokens: 5 }),
+          heartbeatWorkspaceLease: async (args: { leaseId: string }) => {
+            heartbeats += 1;
+            return { leaseId: args.leaseId };
+          },
+        },
+        onExec: (_handle, input) => {
+          if (!input.spec.includes('publish publish')) return { summary: 'agent ok', artifacts: [], sessionId: 'ses_parent' };
+          childRounds += 1;
+          if (childRounds === 1) return { summary: 'blocked', artifacts: [], question: 'which config?', sessionId: 'ses_child' };
+          return { summary: 'child edited', artifacts: [{ name: 'note', description: 'n' }], sessionId: 'ses_child', patchRef };
+        },
+      },
+      async ctx => {
+        const workflowId = 'wf-shared-after-agent';
+        const handle = await ctx.env.client.workflow.start('delegationWorkflow', {
+          taskQueue: ctx.taskQueue,
+          workflowId,
+          args: [planOf(workflowId, [coderStep('look'), codeAgentStep('publish', ctx.taskQueue), coderStep('after')])],
+        });
+        const child = ctx.env.client.workflow.getHandle(`${workflowId}/step-2-publish`);
+        let question: { question?: string } | undefined;
+        while (!question) {
+          await new Promise(r => setTimeout(r, 50));
+          question = await child.query<{ question?: string } | undefined>('pendingQuestion').catch(() => undefined);
+        }
+        assert.match(question.question ?? '', /which config/);
+        const beforeWait = heartbeats;
+        await ctx.env.sleep('45 minutes');
+        assert.ok(heartbeats > beforeWait, 'the lease is renewed while the child waits');
+        await child.executeUpdate('humanAnswer', { args: [{ answer: 'the default one' }] });
+        const result = (await handle.result()) as DelegationFinalResult;
+
+        assert.equal(result.status, 'completed', JSON.stringify(result.steps));
+        const calls = ctx.sandboxPayloads as SandboxCall[];
+        const creates = calls.filter(call => call.taskId !== undefined && !call.handle && 'scratch' in call);
+        assert.equal(creates.length, 1, 'the child creates no sandbox of its own');
+        assert.equal(creates[0].repo, SHARED_REPO.repo);
+        const execs = calls.filter(call => call.handle);
+        assert.equal(execs[1].handle!.path, execs[0].handle!.path);
+        assert.equal(execs[1].input!.sessionId, 'ses_parent', 'the child continues the session of the chain');
+        assert.equal(git.pushes.length, 1);
+        assert.equal(git.sources.length, 2, 'the child asks for a source that it does not use');
+        assert.equal(calls.filter(call => 'snapshotUploadUrl' in call).length, 1, 'only the parent takes a snapshot');
+
+        const published = result.steps[1] as DelegationFinalResult['steps'][number] & { output?: any };
+        assert.equal(published.output.sessionId, 'ses_child');
+        assert.ok(published.output.artifacts.some((a: { name: string }) => a.name === 'change'));
+        assert.match(published.summary ?? '', /child edited/);
+        assert.ok((published as { cacheWriteTokens?: number }).cacheWriteTokens! > 0);
+        // The chain does not adopt the session of the child.
+        assert.equal(execs.at(-1)!.input!.sessionId, 'ses_parent');
+      },
+    );
+  });
+});
+
+test('codeAgentWorkflow child as the first step gets a sandbox of its repository', async () => {
+  await withSharedRepo(async () => {
+    const git = recordingGit();
+    await withWorker(
+      {
+        activities: git.activities,
+        onExec: () => ({ summary: 'child edited', artifacts: [], patchRef: { id: 'p', bytes: 1, sha256: 'b'.repeat(64) } }),
+      },
+      async ctx => {
+        const workflowId = 'wf-shared-first';
+        const result = (await ctx.env.client.workflow.execute('delegationWorkflow', {
+          taskQueue: ctx.taskQueue,
+          workflowId,
+          args: [planOf(workflowId, [codeAgentStep('publish', ctx.taskQueue)])],
+        })) as DelegationFinalResult;
+
+        assert.equal(result.status, 'completed', JSON.stringify(result.steps));
+        const calls = ctx.sandboxPayloads as SandboxCall[];
+        const creates = calls.filter(call => call.taskId !== undefined && !call.handle && 'scratch' in call);
+        assert.equal(creates.length, 1);
+        assert.equal(creates[0].scratch, false);
+        assert.equal(creates[0].repo, SHARED_REPO.repo);
+        assert.equal(git.pushes.length, 1);
+      },
+    );
+  });
+});
+
+test('codeAgentWorkflow child: a write approval pauses it, and a failed verify still completes the step', async () => {
+  await withSharedRepo(async () => {
+    const git = recordingGit();
+    let listed = 0;
+    let decided: { decision?: string } | undefined;
+    await withWorker(
+      {
+        activities: {
+          ...git.activities,
+          pendingWriteApprovals: async () => {
+            listed += 1;
+            return { pending: listed === 1 ? [{ id: 'w1', upstream: 'stub', tool: 'write', params: {} }] : [] };
+          },
+          decideWriteApprovals: async (args: { decision: string }) => {
+            decided = args;
+            return { updated: 1 };
+          },
+          testSandboxVerify: async () => ({ passed: false, steps: [], errorOutput: 'tests failed' }),
+        },
+        onExec: () => ({ summary: 'child edited', artifacts: [], patchRef: { id: 'p', bytes: 1, sha256: 'c'.repeat(64) } }),
+      },
+      async ctx => {
+        const workflowId = 'wf-shared-approval';
+        const handle = await ctx.env.client.workflow.start('delegationWorkflow', {
+          taskQueue: ctx.taskQueue,
+          workflowId,
+          args: [planOf(workflowId, [codeAgentStep('publish', ctx.taskQueue)])],
+        });
+        const child = ctx.env.client.workflow.getHandle(`${workflowId}/step-1-publish`);
+        let question: { reason?: string } | undefined;
+        while (!question) {
+          await new Promise(r => setTimeout(r, 50));
+          question = await child.query<{ reason?: string } | undefined>('pendingQuestion').catch(() => undefined);
+        }
+        assert.equal(question.reason, 'write_approval');
+        await child.executeUpdate('humanAnswer', { args: [{ answer: 'approve' }] });
+        const result = (await handle.result()) as DelegationFinalResult;
+
+        assert.equal(decided?.decision, 'approve');
+        assert.equal(git.pushes.length, 0);
+        // The child returns normally without a `reason`, so the chain counts the step as done.
+        assert.equal(result.steps[0].status, 'completed', JSON.stringify(result.steps));
+      },
+    );
   });
 });
