@@ -162,13 +162,23 @@ export function pushedSummary(
   memoryNote: string,
 ): string {
   const filesPart = truncateHeadTail(pushed.files.join(', '), MAX_FILES_LIST_CHARS);
-  const changeLine = pushed.changeUrl ? `PR/MR: ${pushed.changeUrl}` : `Open a PR: ${pushed.compareUrl}`;
-  const reviewNote = pushed.changeUrl ? '' : ' (no PR opened; waiting for review)';
-  const meta = `\n\nBranch: ${pushed.branchUrl}\n${changeLine}\nChanged files: ${filesPart}${reviewNote}${memoryNote}`;
+  const changeLine = pushed.changeUrl
+    ? `- **PR/MR**: ${pushed.changeUrl}`
+    : `- **Open a PR**: ${pushed.compareUrl} (no PR opened; waiting for review)`;
+  const meta = `- **Branch**: ${pushed.branchUrl}\n${changeLine}\n- **Changed files**: ${filesPart}${memoryNote}`;
   const commands = artifacts.flatMap(({ name, description }) => (name === 'bash' && description ? [description] : []));
   const bashSection = commands.length
-    ? `\nCommands run in the sandbox:\n${truncateHeadTail(commands.join('\n'), MAX_BASH_LIST_CHARS)}`
+    ? commandsSection(truncateHeadTail(commands.join('\n'), MAX_BASH_LIST_CHARS))
     : '';
-  const budget = Math.max(0, MAX_FINAL_SUMMARY_CHARS - textLength(meta) - textLength(bashSection));
-  return `${truncateHeadTail(agentSummary, budget)}${meta}${bashSection}`;
+  const tail = [meta, bashSection].filter(Boolean).join('\n\n');
+  // 2 for the blank line between the agent's summary and the rest.
+  const budget = Math.max(0, MAX_FINAL_SUMMARY_CHARS - textLength(tail) - 2);
+  return [truncateHeadTail(agentSummary, budget), tail].filter(Boolean).join('\n\n');
+}
+
+/** A code block whose fence is longer than every run of backticks in it, so that no command closes it. */
+function commandsSection(commands: string): string {
+  const longest = Math.max(2, ...Array.from(commands.matchAll(/`+/g), match => match[0].length));
+  const fence = '`'.repeat(longest + 1);
+  return `**Commands run in the sandbox:**\n${fence}text\n${commands}\n${fence}`;
 }
