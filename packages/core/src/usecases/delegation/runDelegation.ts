@@ -60,7 +60,8 @@ export async function runDelegation(
     await verifyOwner(run);
     run.ending = await waitForQuota(run);
     if (!run.ending) {
-      await run.workspace.acquire(input.workspace?.workspaceId);
+      const repoStep = plan.steps.filter(step => step.kind === 'agent').find(step => step.repo);
+      await run.workspace.acquire(input.workspace?.workspaceId, repoStep);
       run.ending = await runSteps(run);
     }
   } catch (error) {

@@ -35,6 +35,9 @@ export const REPO_ACCESS_PATCH = 'repo-access';
  */
 export const REPO_MEMORY_PATCH = 'repo-memory';
 
+/** Replay marker. A history without it took the chain-end snapshot before it pushed. */
+export const DELIVER_BEFORE_SNAPSHOT_PATCH = 'deliver-before-snapshot';
+
 function defaultRuntime(): WaitRuntime {
   return {
     patched: () => true,
@@ -87,17 +90,23 @@ export async function runCodeAgent(args: unknown[], deps: CodeAgentWorkflowDeps)
   run.writeApprovalsOn = runtime.patched(WRITE_APPROVAL_PATCH);
   run.repoAccessOn = runtime.patched(REPO_ACCESS_PATCH);
   const repoMemoryOn = runtime.patched(REPO_MEMORY_PATCH);
+  const deliverFirst = runtime.patched(DELIVER_BEFORE_SNAPSHOT_PATCH);
   if (run.repoAccessOn && input.repo) run.keys.repository = { repo: input.repo, branch: run.checkoutBranch };
 
   let ended: CodeAgentResult | undefined;
+  let delivered: CodeAgentResult | undefined;
   try {
     ended = await runInSandbox(run, waits);
+    // The chain-end snapshot must know what was pushed, so push first.
+    if (!ended && deliverFirst) delivered = await deliverResult(run, repoMemoryOn);
   } finally {
     await deps.nonCancellable(() => teardownCodeAgentRun(run));
   }
   const { keys, workspace } = run;
   return {
-    ...(ended ? { ...ended, usedTokens: keys.usedTokens } : await deliverResult(run, repoMemoryOn)),
+    ...(ended ?? delivered ?? (await deliverResult(run, repoMemoryOn))),
+    // Read after the teardown, which closes the run key and reads its usage.
+    usedTokens: keys.usedTokens,
     ...keys.tokenDetail,
     ...(workspace.id ? { workspaceId: workspace.id } : {}),
     ...(workspace.sessionId ? { sessionId: workspace.sessionId } : {}),

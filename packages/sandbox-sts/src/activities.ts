@@ -225,6 +225,7 @@ export function createSandboxActivities(deps: SandboxActivitiesDeps = {}) {
               sessionId: input.sessionId,
               repo: input.repo,
               baseBranch: input.baseBranch,
+              pushedPatchSha256: input.pushedPatchSha256,
               maxBytes: input.maxBytes ?? parseSnapshotMaxBytes(process.env),
               ...(deps.exportSession ? { exportSession: deps.exportSession } : {}),
             }),

@@ -35,6 +35,8 @@ export class ChainWorkspace {
   handle?: SandboxHandle;
   /** OpenCode session that the next agent step continues. */
   sessionId?: string;
+  /** SHA-256 of the patch that a step pushed, so that the chain-end snapshot does not keep it. */
+  pushedPatchSha256?: string;
   private access?: Awaited<ReturnType<OrchestratorActivities['createWorkspace']>>;
   /** Repository of the step that created the sandbox. */
   private source: Source = {};
@@ -49,11 +51,18 @@ export class ChainWorkspace {
     return this.access?.workspace.id;
   }
 
-  async acquire(workspaceId?: string): Promise<void> {
+  /** `source` is the repository of the plan, which a reused workspace must match. */
+  async acquire(workspaceId?: string, { repo, baseBranch }: Source = {}): Promise<void> {
     const { orchestrator } = this.deps;
     const { owner, runId: holder } = this.settings;
     this.access = workspaceId
-      ? await orchestrator.claimWorkspaceLease({ workspaceId, owner, holder })
+      ? await orchestrator.claimWorkspaceLease({
+          workspaceId,
+          owner,
+          holder,
+          ...(repo ? { repo } : {}),
+          ...(baseBranch ? { baseBranch } : {}),
+        })
       : await orchestrator.createWorkspace({ owner, holder });
   }
 
@@ -174,6 +183,7 @@ export class ChainWorkspace {
         runKey,
         ...(sessionId ? { sessionId } : {}),
         ...source,
+        ...(this.pushedPatchSha256 ? { pushedPatchSha256: this.pushedPatchSha256 } : {}),
         ...(maxSnapshotBytes !== undefined ? { maxBytes: maxSnapshotBytes } : {}),
         ...this.leaseInput(runKey),
       });

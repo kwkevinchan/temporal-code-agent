@@ -110,7 +110,7 @@ Keep sandbox pods stateless, read-only hardened, and replaceable while persistin
      - `WorkspaceService` coordinates `WorkspaceStore` and `PatchStoreBackend`, deleting superseded or swept snapshot blobs and re-checking repository readability when resuming repo-bound workspaces.
      - `discoverLiveSandboxes` queries Temporal `DescribeTaskQueue` for active `agent-sandbox-<N>` pollers and falls back to DNS (`SANDBOX_DNS_HOST`) when Temporal reports none.
    - **Frozen Contracts**:
-     - `WorkspaceErrorCode` values: `workspace_not_found`, `workspace_busy`, `workspace_expired`, `workspace_destroyed`, `workspace_lease_lost`, `workspace_lost`, `workspace_base_commit_missing`, `snapshot_too_large`, `workspace_repo_denied`.
+     - `WorkspaceErrorCode` values: `workspace_not_found`, `workspace_busy`, `workspace_expired`, `workspace_destroyed`, `workspace_lease_lost`, `workspace_lost`, `workspace_base_commit_missing`, `snapshot_too_large`, `workspace_repo_denied`, `workspace_source_mismatch`.
      - Orchestrator Activities (10): `discoverSandboxes`, `createWorkspace`, `claimWorkspaceLease`, `verifyWorkspaceLease`, `heartbeatWorkspaceLease`, `commitWorkspaceSnapshot`, `releaseWorkspaceLease`, `destroyWorkspace`, `inspectWorkspace`, `listWorkspaces`.
      - Public entrypoints `@temporal-code-agent/core/workspaceTypes`, `@temporal-code-agent/core/workspace`, `@temporal-code-agent/core/provider`, and `@temporal-code-agent/core/agentRunner`.
    - **Guardrail Tests**:

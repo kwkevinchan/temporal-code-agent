@@ -14,6 +14,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Do not keep a pushed diff in the chain-end snapshot, so that a run that reuses the workspace does not push it again. `codeAgentWorkflow` now pushes before it takes the snapshot. Upgrade `orchestrator` and `sandbox` together — [Workspaces](./docs/workspaces.md).
+- Refuse to reuse a workspace for another `repo` or `baseBranch` (`workspace_source_mismatch`) — [Workspaces](./docs/workspaces.md).
 - Show the summary of a pushed `coder` run as a Markdown list, with the sandbox commands in a code block. A Markdown renderer put the links and the commands into one paragraph before.
 - Refuse a delegation plan whose agent steps cannot share the one sandbox of the chain: more than one `repo`, a step without `repo` before the step with `publishPr: true`, or more than one step with `publishPr: true`. Delegations that started before the upgrade continue — [Delegation](./docs/delegation.md#plan-execution-and-invoketarget).
 - Tell the coding agent that the sandbox has no Git remote credentials and that it must not try to commit, push or open a pull or merge request. An agent that looked for a way to do so could use up the token budget of the run.

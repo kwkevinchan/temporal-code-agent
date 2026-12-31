@@ -16,6 +16,7 @@ import { buildOpenCodeConfig, OpenCodeRunner } from './openCodeRunner';
 import { buildStsBashPermissions } from './softGuard';
 import { exportOpenCodeSession, importOpenCodeSession } from './opencodeSession';
 import { packWorkspaceSnapshot, restoreWorkspaceSnapshot, unpackWorkspaceSnapshot } from './snapshot';
+import { writePatchFile } from './workspace';
 
 const run = promisify(execFile);
 
@@ -598,3 +599,29 @@ test('sandbox activities send HTTP workspace lease heartbeats while running and 
   }
 });
 
+
+test('a snapshot after a push keeps no diff, unless something changed after the push', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ws-pushed-'));
+  try {
+    const git = (...args: string[]) => run('git', args, { cwd: dir, env: GIT_ENV });
+    await git('init', '--quiet', '-b', 'main');
+    await writeFile(join(dir, 'app.txt'), 'one\n');
+    await git('add', '-A');
+    await git('commit', '--quiet', '-m', 'init');
+    await writeFile(join(dir, 'app.txt'), 'two\n');
+    await writeFile(join(dir, 'new.txt'), 'new\n');
+    const patch = await writePatchFile(dir, `${dir}.patch`);
+
+    const pushed = await packWorkspaceSnapshot({ workdir: dir, pushedPatchSha256: patch!.sha256 });
+    assert.equal(pushed.envelope.diffBase64, undefined);
+    assert.equal(pushed.envelope.baseCommit, undefined);
+
+    await writeFile(join(dir, 'later.txt'), 'later\n');
+    const changed = await packWorkspaceSnapshot({ workdir: dir, pushedPatchSha256: patch!.sha256 });
+    assert.match(Buffer.from(changed.envelope.diffBase64!, 'base64').toString(), /later\.txt[\s\S]*new\.txt/);
+    assert.ok(changed.envelope.baseCommit);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+    await rm(`${dir}.patch`, { force: true });
+  }
+});

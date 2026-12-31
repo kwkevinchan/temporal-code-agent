@@ -518,9 +518,9 @@ test('coder workflow passes on first verify, scales runKey limits, and kills onc
     'create',
     'exec',
     'verify',
+    'pushAndOpenPR',
     'revokeRunKey',
     'kill',
-    'pushAndOpenPR',
   ]);
   assert.ok(result.artifacts.some(a => a.name === 'branch'));
   assert.ok(result.artifacts.some(a => a.name === 'verify' && a.description?.includes('round 1/3: passed')));
@@ -619,9 +619,9 @@ test('coder workflow feeds verify error back on the same handle and pushes after
     'verify',
     'exec',
     'verify',
+    'pushAndOpenPR',
     'revokeRunKey',
     'kill',
-    'pushAndOpenPR',
   ]);
 
   const verifyArtifacts = result.artifacts.filter(a => a.name === 'verify');
