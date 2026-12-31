@@ -5,7 +5,7 @@ import { normalizeDelegationLimits, validateStepDefinition } from '../../domain/
 import type { DelegationRuntime } from '../ports/workflowRuntime';
 import type { DelegationDeps } from './delegationRun';
 import { runDelegation, SANDBOX_BASE_BRANCH_PATCH, SANDBOX_CONFLICT_PATCH } from './runDelegation';
-import { PUBLISH_PR_PATCH } from './stepRunner';
+import { PUBLISH_PR_CHILD_PATCH, PUBLISH_PR_PATCH } from './stepRunner';
 
 const step = {
   id: 'fix',
@@ -32,6 +32,10 @@ type Scenario = {
   adds?: Record<string, unknown>;
   /** Steps the running agent tries to add. Only the validator sees them. */
   tries?: Record<string, unknown>[];
+  /** With a verified delegation, `codeAgentWorkflow` runs the step with `publishPr` as a child. */
+  verified?: boolean;
+  /** What that child returns. */
+  child?: Record<string, unknown>;
 };
 
 async function runOneStep(scenario: Scenario = {}) {
@@ -43,12 +47,15 @@ async function runOneStep(scenario: Scenario = {}) {
   const askedFor: string[] = [];
   const pushes: Record<string, unknown>[] = [];
   const patches: string[] = [];
+  const execs: Record<string, unknown>[] = [];
+  const creates: Record<string, unknown>[] = [];
+  const children: { target: unknown; input: Record<string, any>; workflowId: string }[] = [];
   // Cancelling a scope ends the step timer, the only thing that waits here.
   const timers: (() => void)[] = [];
   const scope = () => ({ run: <T>(fn: () => Promise<T>) => fn(), cancel: () => timers.splice(0).forEach(end => end()) });
   const deps = {
     orchestrator: {
-      verifyGrant: async () => ({ verified: false }),
+      verifyGrant: async () => ({ verified: scenario.verified ?? false }),
       createWorkspace: async () => ({
         workspace: { id: 'ws-1' },
         lease: { leaseId: 'lease-1' },
@@ -75,8 +82,12 @@ async function runOneStep(scenario: Scenario = {}) {
       },
     },
     sandboxProvider: {
-      create: async () => ({ id: 'sandbox', path: '/workspace' }),
-      exec: async () => {
+      create: async (input: Record<string, unknown>) => {
+        creates.push(input);
+        return { id: 'sandbox', path: '/workspace', sha: 'abc', sandboxQueue: 'queue-0' };
+      },
+      exec: async (_handle: unknown, input: Record<string, unknown>) => {
+        execs.push(input);
         if (adds) handlers.get('addStep')!({ step: adds });
         adds = undefined;
         for (const added of scenario.tries ?? []) {
@@ -92,7 +103,10 @@ async function runOneStep(scenario: Scenario = {}) {
       verify: async () => ({ passed, steps: [{ command: 'npm test', ok: passed }] }),
       kill: async () => {},
     },
-    invokeTarget: async () => ({}),
+    invokeTarget: async (target: unknown, input: Record<string, any>, { workflowId }: { workflowId: string }) => {
+      children.push({ target, input, workflowId });
+      return scenario.child ?? {};
+    },
   } as unknown as DelegationDeps;
   const runtime: DelegationRuntime = {
     now: () => 0,
@@ -108,7 +122,8 @@ async function runOneStep(scenario: Scenario = {}) {
     isCancellation: () => false,
     patched: id => {
       patches.push(id);
-      return [PUBLISH_PR_PATCH, SANDBOX_CONFLICT_PATCH, SANDBOX_BASE_BRANCH_PATCH].includes(id) ? patched : true;
+      const followed = [PUBLISH_PR_PATCH, PUBLISH_PR_CHILD_PATCH, SANDBOX_CONFLICT_PATCH, SANDBOX_BASE_BRANCH_PATCH];
+      return followed.includes(id) ? patched : true;
     },
     setHandler: (def, handler, options) => {
       if (def.name === 'addStep') checkAdd = options?.validator as never;
@@ -128,7 +143,7 @@ async function runOneStep(scenario: Scenario = {}) {
     runtime,
     { workflowId: 'wf', runId: '0f3c2a91-aaaa', taskQueue: 'queue' },
   );
-  return { pushes, patches, askedFor, refused, outcome: result.steps[0], steps: result.steps };
+  return { pushes, patches, askedFor, refused, execs, creates, children, outcome: result.steps[0], steps: result.steps };
 }
 
 test('publishPr pushes the patch after the checks passed and reports the links', async () => {
@@ -266,4 +281,88 @@ test('a step that cannot share the sandbox cannot be added', async () => {
   assert.match(refused[2], /only one agent step with publishPr/);
   assert.equal(refused[3], '');
   assert.equal(steps.length, 1);
+});
+
+const pushedChild = {
+  summary: 'child edited',
+  artifacts: [
+    { name: 'change', description: 'https://git.test/pull/2' },
+    { name: 'branch', description: 'https://git.test/branch' },
+    { name: 'compare', description: 'https://git.test/compare' },
+  ],
+  usedTokens: 700,
+  toolCalls: 3,
+  inputTokens: 500,
+  sessionId: 'ses_child',
+};
+
+const after = { ...research, id: 'after', repo: 'acme/app' };
+
+test('a verified delegation runs publishPr as a child of codeAgentWorkflow in the sandbox of the chain', async () => {
+  const { children, creates, execs, pushes, outcome, steps } = await runOneStep({
+    verified: true,
+    child: pushedChild,
+    plan: [{ ...step, dod: 'The tests pass', prTitle: 'fix: the config' } as typeof step, after],
+  });
+
+  assert.equal(children.length, 1);
+  const [{ target, input, workflowId }] = children;
+  assert.deepEqual(target, {
+    entityRef: 'codeAgentWorkflow',
+    workflowType: 'codeAgentWorkflow',
+    taskQueue: 'queue',
+    passWorkspaceLease: true,
+  });
+  assert.equal(workflowId, 'wf/step-1-fix');
+  const { spec, workspace, delegation, ...rest } = input;
+  assert.deepEqual(rest, {
+    role: 'coder',
+    repo: 'acme/app',
+    baseBranch: 'main',
+    workspaceKey: 'alice',
+    verifyCommands: ['npm test'],
+    prTitle: 'fix: the config',
+  });
+  assert.match(spec, /^Fix the config\n\n## Delegation Brief/);
+  assert.match(spec, /## Sandbox boundary/);
+  assert.match(spec, /### Definition of Done\nThe tests pass/);
+  assert.equal(workspace.leaseId, 'lease-1');
+  assert.equal(workspace.existingHandle.path, '/workspace');
+  assert.equal(delegation.requestedBy, 'user:default/alice');
+
+  // The sandbox has the repository of the step, and only the step after the child runs an agent here.
+  assert.equal(creates.length, 1);
+  assert.equal(creates[0].repo, 'acme/app');
+  assert.equal(execs.length, 1);
+  assert.equal(execs[0].sessionId, 'ses_child');
+  assert.equal(pushes.length, 0, 'the child pushes, not the delegation');
+
+  assert.equal(outcome.status, 'completed');
+  assert.equal(outcome.summary, 'child edited');
+  assert.equal(outcome.usedTokens, 700);
+  assert.equal(outcome.inputTokens, 500);
+  const output = outcome.output as Record<string, unknown>;
+  assert.equal(output.changeUrl, 'https://git.test/pull/2');
+  assert.equal(output.branchUrl, 'https://git.test/branch');
+  assert.equal(output.compareUrl, 'https://git.test/compare');
+  assert.equal(steps[1].status, 'completed');
+});
+
+test('a child that did not finish its work fails the publishPr step', async () => {
+  for (const reason of ['human_answer_timeout', 'stopped', 'revision_limit']) {
+    const { outcome } = await runOneStep({ verified: true, child: { summary: 'no push', artifacts: [], reason } });
+    assert.equal(outcome.status, 'failed');
+    assert.match(outcome.error!, new RegExp(`child workflow ended with ${reason}: no push`));
+  }
+});
+
+test('an unverified delegation, and a history without the marker, run publishPr in the delegation', async () => {
+  const unverified = await runOneStep();
+  assert.equal(unverified.children.length, 0);
+  assert.equal(unverified.pushes.length, 1);
+  assert.equal(unverified.patches.includes(PUBLISH_PR_CHILD_PATCH), false);
+
+  const old = await runOneStep({ verified: true, patched: false });
+  assert.equal(old.children.length, 0);
+  assert.equal(old.execs.length, 1);
 });

@@ -34,6 +34,11 @@ export const REPO_ACCESS_PATCH = 'repo-access';
  * push. Histories recorded before this marker skip the new activity.
  */
 export const REPO_MEMORY_PATCH = 'repo-memory';
+/**
+ * Replay marker, read only for a run in the sandbox of a parent. A history without it
+ * asked for the source of a sandbox that it did not create.
+ */
+export const PARENT_SANDBOX_PATCH = 'parent-sandbox-needs-no-source';
 
 function defaultRuntime(): WaitRuntime {
   return {
@@ -132,7 +137,9 @@ async function runInSandbox(run: CodeAgentRun, waits: HumanWaits): Promise<CodeA
   await keys.issue();
   if (input.workspace) run.handle = await workspace.bind(run.requestedBy, run.runId);
   const { snapshotBaseCommit } = workspace;
-  const { bundleUrl } = scratchOnly
+  // Only the sandbox of a parent has a handle here, and it needs no source.
+  const needsNoSource = scratchOnly || (run.handle !== undefined && run.runtime.patched(PARENT_SANDBOX_PATCH));
+  const { bundleUrl } = needsNoSource
     ? {}
     : await deps.orchestrator.sourceFor({
         repo: input.repo,
