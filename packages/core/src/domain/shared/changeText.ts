@@ -1,5 +1,7 @@
 /** Title and description of the pull or merge request that a coder run opens. */
 
+import type { VerifyResult } from './constants';
+
 export const MAX_PR_TITLE_CHARS = 72;
 /** Keeps templates and descriptions a small workflow payload. */
 export const MAX_PR_TEMPLATE_CHARS = 16_000;
@@ -58,6 +60,13 @@ export function shortTitle(text: string): string {
 export function changeTitle(explicit: string | undefined, generated: string | undefined, spec: string): string {
   const firstLine = spec.split('\n').find(line => line.trim()) ?? '';
   return singleLine(explicit ?? '') || shortTitle(generated ?? '') || shortTitle(firstLine) || 'code-agent change';
+}
+
+/** The `{{verification}}` text of a pull request description. */
+export function verificationText(verify: VerifyResult | undefined): string {
+  if (!verify) return '';
+  if (verify.skipped) return 'skipped (no verify commands configured)';
+  return verify.steps.map(step => `- \`${step.command}\`: ${step.ok ? 'passed' : 'failed'}`).join('\n');
 }
 
 /** A relative path that does not name a parent directory. Symlinks are checked where the file is read. */
