@@ -2236,7 +2236,7 @@ test('codeAgentWorkflow child in the shared sandbox: sees the earlier step, wait
         });
         const child = ctx.env.client.workflow.getHandle(`${workflowId}/step-2-publish`);
         const question = await questionOf(ctx.env, `${workflowId}/step-2-publish`).catch(async error => {
-          console.error('SPIKE', error, await handle.query(delegationStatus));
+          console.error('SPIKE', error, JSON.stringify(await handle.result()));
           throw error;
         });
         assert.match(question.question ?? '', /which config/);
@@ -2298,7 +2298,7 @@ test('codeAgentWorkflow child as the first step gets a sandbox of its repository
   });
 });
 
-test('codeAgentWorkflow child: a write approval pauses it, and a failed verify still completes the step', async () => {
+test('codeAgentWorkflow child: a write approval pauses it, and a verify that keeps failing fails the step', async () => {
   await withSharedRepo(async () => {
     const git = recordingGit();
     let listed = 0;
@@ -2328,7 +2328,7 @@ test('codeAgentWorkflow child: a write approval pauses it, and a failed verify s
         });
         const child = ctx.env.client.workflow.getHandle(`${workflowId}/step-1-publish`);
         const question = await questionOf(ctx.env, `${workflowId}/step-1-publish`).catch(async error => {
-          console.error('SPIKE', error, await handle.query(delegationStatus));
+          console.error('SPIKE', error, JSON.stringify(await handle.result()));
           throw error;
         });
         assert.equal(question.reason, 'write_approval');
@@ -2337,8 +2337,9 @@ test('codeAgentWorkflow child: a write approval pauses it, and a failed verify s
 
         assert.equal(decided?.decision, 'approve');
         assert.equal(git.pushes.length, 0);
-        // The child returns normally without a `reason`, so the chain counts the step as done.
-        assert.equal(result.steps[0].status, 'completed', JSON.stringify(result.steps));
+        // After the last round the child asks a person; without an answer the step fails.
+        assert.equal(result.steps[0].status, 'failed', JSON.stringify(result.steps));
+        assert.match(result.steps[0].error ?? '', /human_answer_timeout/);
       },
     );
   });
