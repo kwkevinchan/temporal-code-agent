@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Give a child workflow with `target.passWorkspaceLease` a sandbox of its `repo` when no agent step ran before it. It got an empty one before and did not clone the repository — [Delegation](./docs/delegation.md#plan-execution-and-invoketarget).
 - Show the summary of a pushed `coder` run as a Markdown list, with the sandbox commands in a code block. A Markdown renderer put the links and the commands into one paragraph before.
 - Refuse a delegation plan whose agent steps cannot share the one sandbox of the chain: more than one `repo`, a step without `repo` before the step with `publishPr: true`, or more than one step with `publishPr: true`. Delegations that started before the upgrade continue — [Delegation](./docs/delegation.md#plan-execution-and-invoketarget).
 - Tell the coding agent that the sandbox has no Git remote credentials and that it must not try to commit, push or open a pull or merge request. An agent that looked for a way to do so could use up the token budget of the run.

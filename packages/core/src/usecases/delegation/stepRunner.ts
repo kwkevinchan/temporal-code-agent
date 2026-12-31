@@ -6,6 +6,7 @@ import { isRecord } from '../../domain/shared/record';
 import { readTokenDetail, type TokenDetail } from '../../domain/shared/tokenDetail';
 import { truncateHeadTail } from '../../domain/shared/truncate';
 import type { CancelScope } from '../ports/workflowRuntime';
+import type { Source } from './chainWorkspace';
 import { renewDuringWait, RUN_KEY_TTL_SECONDS, stepOutcome, type DelegationRun } from './delegationRun';
 import { agentStepSpec } from './stepSpec';
 
@@ -22,6 +23,9 @@ export const BILL_ONCE_PATCH = 'delegation-bill-once';
 
 /** Replay marker, read only for a step with `publishPr`. A step that ran without it pushed nothing. */
 export const PUBLISH_PR_PATCH = 'delegation-agent-publish-pr';
+
+/** Replay marker, read only for a child with a repository and no sandbox. A history without it gave the child an empty one. */
+export const CHILD_REPOSITORY_PATCH = 'delegation-child-repository-sandbox';
 
 const MAX_SUMMARY_CHARS = 2000;
 
@@ -261,7 +265,7 @@ async function runWorkflowStep(run: DelegationRun, step: DelegationWorkflowStep,
   const workflowId = `${run.workflowId}/step-${index + 1}-${step.id}`;
   const input = { ...step.input };
   if (target.passWorkspaceLease && run.workspace.held) {
-    await run.workspace.prepareSandboxForChild();
+    await run.workspace.prepareSandboxForChild(childRepository(run, input));
     input.workspace = sharedWorkspaceInput(run, input);
   }
   if ((run.input.delegation || run.verified) && input.delegation === undefined) {
@@ -278,6 +282,23 @@ async function runWorkflowStep(run: DelegationRun, step: DelegationWorkflowStep,
     throw new Error(`child workflow ended with ${reason}${summary ? `: ${summary}` : ''}`);
   }
   return { ...(summary ? { summary } : {}), output, usedTokens, toolCalls, ...detail };
+}
+
+/**
+ * The repository that the shared sandbox needs for a child, when no sandbox exists yet. The child
+ * does not clone into a sandbox that it is handed, so an empty one would leave it without its repository.
+ */
+function childRepository(
+  { workspace, runtime }: DelegationRun,
+  { repo, baseBranch, targetBranch, role }: Record<string, unknown>,
+): Source | undefined {
+  if (workspace.handle || typeof repo !== 'string' || !repo || typeof baseBranch !== 'string' || !baseBranch) {
+    return undefined;
+  }
+  if (!runtime.patched(CHILD_REPOSITORY_PATCH)) return undefined;
+  // Like `codeAgentWorkflow`: a coder with `targetBranch` revises that branch.
+  const revises = role !== 'researcher' && typeof targetBranch === 'string' && targetBranch !== '';
+  return { repo, baseBranch, ...(revises && targetBranch !== baseBranch ? { checkoutBranch: targetBranch } : {}) };
 }
 
 /** Renews the workspace lease and the run row while a child runs, then restores the normal lease TTL. */

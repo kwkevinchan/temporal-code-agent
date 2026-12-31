@@ -28,7 +28,8 @@ type ChainWorkspaceSettings = {
   workspaceKey: string;
 };
 
-type Source = { repo?: string; baseBranch?: string };
+/** `checkoutBranch` is set when the sandbox works on another branch than `baseBranch`. */
+export type Source = { repo?: string; baseBranch?: string; checkoutBranch?: string };
 
 /** The one workspace, lease and sandbox that all steps of a delegation share. */
 export class ChainWorkspace {
@@ -83,8 +84,8 @@ export class ChainWorkspace {
     return lease ? { workspaceLease: lease } : {};
   }
 
-  /** The sandbox of the chain, created for the first agent step. */
-  async sandboxForAgent(runKey: string, { repo, baseBranch }: Source): Promise<SandboxHandle> {
+  /** The sandbox of the chain, created for the first agent step or for a child workflow with a repository. */
+  async sandboxForAgent(runKey: string, { repo, baseBranch, checkoutBranch }: Source): Promise<SandboxHandle> {
     if (this.handle) return this.handle;
     const baseCommit = this.access?.workspace.latestSnapshot?.baseCommit;
     const { bundleUrl } =
@@ -92,7 +93,7 @@ export class ChainWorkspace {
         ? await this.deps.orchestrator.sourceFor({
             runId: this.settings.runId,
             repo,
-            branch: baseBranch,
+            branch: checkoutBranch ?? baseBranch,
             ...(baseCommit ? { baseCommit } : {}),
           })
         : {};
@@ -100,17 +101,22 @@ export class ChainWorkspace {
       scratch: !repo,
       ...(repo ? { repo } : {}),
       ...(baseBranch ? { baseBranch } : {}),
+      ...(checkoutBranch ? { checkoutBranch } : {}),
       ...(bundleUrl ? { bundleUrl } : {}),
     });
   }
 
-  /** Creates an empty sandbox to hand to a child workflow when no agent step ran before it. */
-  async prepareSandboxForChild(): Promise<void> {
+  /**
+   * Creates the sandbox to hand to a child workflow when no agent step ran before it: with the
+   * repository of the child, else empty.
+   */
+  async prepareSandboxForChild(source?: Source): Promise<void> {
     if (this.handle) return;
-    const needsKey = this.access?.snapshotUrl || this.access?.heartbeatUrl;
-    const runKey = needsKey ? await this.issueKeyWithoutTokens() : undefined;
+    const needsKey = source || this.access?.snapshotUrl || this.access?.heartbeatUrl;
+    const runKey = needsKey ? await this.issueKeyWithoutTokens(source) : undefined;
     try {
-      await this.createSandbox(runKey, { scratch: true });
+      if (source) await this.sandboxForAgent(runKey!, source);
+      else await this.createSandbox(runKey, { scratch: true });
     } finally {
       if (runKey) await this.runtime.nonCancellable(() => this.revokeKey());
     }
@@ -196,12 +202,15 @@ export class ChainWorkspace {
   }
 
   /** A short key that only gives access to workspace uploads and downloads. */
-  private async issueKeyWithoutTokens(): Promise<string> {
+  private async issueKeyWithoutTokens({ repo, baseBranch, checkoutBranch }: Source = {}): Promise<string> {
     const { runId } = this.settings;
+    const branch = checkoutBranch ?? baseBranch;
     const { key } = await this.deps.orchestrator.issueRunKey({
       runId,
       ttlSeconds: SNAPSHOT_KEY_TTL_SECONDS,
       maxTokens: 0,
+      ...(repo ? { repo } : {}),
+      ...(branch ? { branch } : {}),
     });
     return key;
   }
