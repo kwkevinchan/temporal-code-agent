@@ -74,6 +74,7 @@ const WORKSPACE_ERROR_STATUS: Record<string, number> = {
   workspace_expired: 410,
   workspace_destroyed: 410,
   workspace_repo_denied: 403,
+  workspace_source_mismatch: 409,
 };
 
 /** Runs `fn`. A workspace error keeps its own status and code; any other failure is sent with `status`. */

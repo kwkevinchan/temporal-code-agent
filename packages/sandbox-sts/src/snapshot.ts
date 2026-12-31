@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { copyFile, lstat, mkdir, readdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
@@ -46,6 +46,11 @@ export type PackWorkspaceSnapshotOptions = {
   repo?: string;
   baseBranch?: string;
   maxBytes?: number;
+  /**
+   * SHA-256 of a patch that was pushed. When the diff is exactly that patch, the snapshot keeps
+   * neither the diff nor the base commit, so a restore stays on the branch as it is then.
+   */
+  pushedPatchSha256?: string;
   /** Injectable OpenCode session export function for testing. */
   exportSession?: (sessionId: string, opts?: OpenCodeSessionOptions) => Promise<string>;
   sessionOptions?: OpenCodeSessionOptions;
@@ -193,9 +198,13 @@ export async function packWorkspaceSnapshot(
 
   if (gitRepo) {
     const { baseCommit, diff } = await captureGitDiff(options.workdir);
-    envelope.baseCommit = baseCommit;
-    if (diff.byteLength > 0) {
-      envelope.diffBase64 = diff.toString('base64');
+    // Changes made after the push keep the whole diff, so that none of them is lost.
+    const pushed = options.pushedPatchSha256 === createHash('sha256').update(diff).digest('hex');
+    if (!pushed) {
+      envelope.baseCommit = baseCommit;
+      if (diff.byteLength > 0) {
+        envelope.diffBase64 = diff.toString('base64');
+      }
     }
   } else {
     const files = await collectScratchFiles(options.workdir);

@@ -108,6 +108,19 @@ export type DestroyWorkspaceArgs = {
   force?: boolean;
 };
 
+/** A reused workspace holds the history of one repository and base branch. */
+function assertSameSource(args: { repo?: string; baseBranch?: string }, record: WorkspaceRecord): void {
+  for (const field of ['repo', 'baseBranch'] as const) {
+    const bound = record[field] ?? record.latestSnapshot?.[field];
+    if (args[field] && bound && args[field] !== bound) {
+      throw new WorkspaceError(
+        'workspace_source_mismatch',
+        `workspace ${record.id} belongs to ${field} "${bound}", not "${args[field]}"`,
+      );
+    }
+  }
+}
+
 /**
  * Coordinates first-class workspace lifecycle, lease validation, repo access
  * re-checks on resume, and atomic snapshot commits backed by the patch store.
@@ -171,7 +184,9 @@ export class WorkspaceService {
    * before handing the lease to the caller.
    */
   async claimLease(args: ClaimWorkspaceArgs): Promise<{ workspace: WorkspaceRecord; lease: WorkspaceLease }> {
-    await this.assertRepoAllowed(args, await this.inspectActive(args.workspaceId, args.owner));
+    const record = await this.inspectActive(args.workspaceId, args.owner);
+    assertSameSource(args, record);
+    await this.assertRepoAllowed(args, record);
     const { leaseTtlMs, idleTtlMs, tombstoneTtlMs } = this.config;
     return this.workspaces.claimLease({ ...args, leaseTtlMs, idleTtlMs, tombstoneTtlMs });
   }

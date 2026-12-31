@@ -30,6 +30,8 @@ export class WorkspaceSession {
   sessionId?: string;
   snapshotUrl?: string;
   snapshotBaseCommit?: string;
+  /** SHA-256 of the pushed patch, so that the chain-end snapshot does not keep it. */
+  pushedPatchSha256?: string;
   /** Set when the worktree is gone, so there is nothing to snapshot. */
   lost = false;
   leaseHeartbeatMs = DEFAULT_WORKSPACE_LEASE_HEARTBEAT_MS;
@@ -189,6 +191,7 @@ export class WorkspaceSession {
       runKey,
       ...(sessionId ? { sessionId } : {}),
       ...this.repository(),
+      ...(this.pushedPatchSha256 ? { pushedPatchSha256: this.pushedPatchSha256 } : {}),
       ...(maxSnapshotBytes ? { maxBytes: maxSnapshotBytes } : {}),
       ...(lease ? { workspaceLease: lease } : {}),
     });
