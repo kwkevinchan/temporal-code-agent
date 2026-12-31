@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { normalizeDelegationLimits, validateStepDefinition } from '../../domain/delegation/types';
 import type { DelegationRuntime } from '../ports/workflowRuntime';
 import type { DelegationDeps } from './delegationRun';
-import { runDelegation } from './runDelegation';
+import { runDelegation, SANDBOX_CONFLICT_PATCH } from './runDelegation';
 import { PUBLISH_PR_PATCH } from './stepRunner';
 
 const step = {
@@ -25,12 +25,14 @@ type Scenario = {
   changed?: boolean;
   passed?: boolean;
   patched?: boolean;
+  /** Agent steps of the confirmed plan. Without them the plan is the one step. */
+  plan?: Record<string, unknown>[];
   /** A step that the running agent adds. It is rejected when the delegation asks for approval. */
   adds?: Record<string, unknown>;
 };
 
 async function runOneStep(scenario: Scenario = {}) {
-  const { id = step.id, publishPr = true, changed = true, passed = true, patched = true } = scenario;
+  const { id = step.id, publishPr = true, changed = true, passed = true, patched = true, plan } = scenario;
   let { adds } = scenario;
   const handlers = new Map<string, (input?: unknown) => any>();
   const askedFor: string[] = [];
@@ -93,7 +95,7 @@ async function runOneStep(scenario: Scenario = {}) {
     isCancellation: () => false,
     patched: id => {
       patches.push(id);
-      return id === PUBLISH_PR_PATCH ? patched : true;
+      return id === PUBLISH_PR_PATCH || id === SANDBOX_CONFLICT_PATCH ? patched : true;
     },
     setHandler: (def, handler) => void handlers.set(def.name, handler as never),
     log: { info: () => {}, warn: () => {} },
@@ -104,7 +106,7 @@ async function runOneStep(scenario: Scenario = {}) {
       workspaceKey: 'alice',
       brief: { instructions: 'work' },
       quota: { exempt: true },
-      steps: [{ ...step, id, publishPr }],
+      steps: (plan as (typeof step)[] | undefined) ?? [{ ...step, id, publishPr }],
     },
     deps,
     runtime,
@@ -185,4 +187,27 @@ test('publishPr is only accepted for a coder step with a repository and a base b
   assert.throws(() => read({ role: 'researcher' }), /requires role "coder"/);
   assert.throws(() => read({ repo: ' ' }), /requires repo and baseBranch/);
   assert.throws(() => read({ baseBranch: undefined }), /requires repo and baseBranch/);
+});
+
+const research = { ...step, id: 'look', role: 'researcher' as const, publishPr: false, verifyCommands: [] };
+
+test('a plan whose agent steps cannot share the sandbox is refused', async () => {
+  const cases: [Record<string, unknown>[], RegExp][] = [
+    [[{ ...research, repo: 'acme/other' }, step], /more than one repo/],
+    [[{ ...research, repo: undefined }, step], /requires repo on every agent step before it/],
+    [[step, { ...step, id: 'again' }], /only one agent step with publishPr/],
+  ];
+  for (const [plan, message] of cases) await assert.rejects(runOneStep({ plan }), message);
+});
+
+test('one repo for research then publishPr runs, and a history without the marker is not refused', async () => {
+  const { pushes, patches } = await runOneStep({ plan: [research, step] });
+  assert.equal(pushes.length, 1);
+  assert.equal(patches.includes(SANDBOX_CONFLICT_PATCH), false);
+
+  const old = await runOneStep({ patched: false, plan: [{ ...research, repo: 'acme/other' }, step] });
+  assert.deepEqual(
+    old.steps.map(outcome => outcome.status),
+    ['completed', 'completed'],
+  );
 });
