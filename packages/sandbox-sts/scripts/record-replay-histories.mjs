@@ -227,6 +227,17 @@ const REQUIRED_ACTIVITIES_BY_FIXTURE = {
     'runAgent',
     'releaseQuotaSlot',
   ],
+  'delegation-publish-pr-child.json': [
+    'verifyGrant',
+    'createWorkspace',
+    'runAgent',
+    'revokeRunKey',
+    'prepareChildDelegation',
+    'heartbeatWorkspaceLease',
+    'extendDelegationRunExpiry',
+    'snapshotWorkspace',
+    'releaseWorkspaceLease',
+  ],
   'user-quota-fifo-queue.json': [
     'isWorkflowRunning',
   ],
@@ -1376,6 +1387,52 @@ async function recordAll() {
         assert.equal(result.status, 'stopped');
         assert.equal(result.reason, 'operator requested stop');
         writeHistory('delegation-stopped.json', await handle.fetchHistory());
+      },
+    );
+
+    // 15. delegation-publish-pr-child.json
+    await withWorkers(
+      env,
+      client,
+      workflowBundle,
+      {
+        upsertSearchAttributes: hasSearchAttributes,
+        onRunAgent: (_q, input) => ({
+          summary: 'agent ok',
+          artifacts: [],
+          sessionId: 'ses_replay_001',
+          ...(input.spec.includes('publish the change') ? { patchRef: FAKE_PATCH_REF } : {}),
+        }),
+      },
+      async () => {
+        const step = { kind: 'agent', repo: REPO, baseBranch: BASE_BRANCH };
+        const handle = await client.start('delegationWorkflow', {
+          taskQueue: ORCHESTRATOR_QUEUE,
+          workflowId: 'wf-rec-15-delegation-publish',
+          args: [
+            {
+              delegationId: 'del-publish-15',
+              owner: OWNER,
+              workspaceKey: 'billing',
+              brief: { instructions: 'Edit, then open a pull request' },
+              delegation: { grant: 'grant-15', requestedBy: OWNER, approvedBy: OWNER },
+              steps: [
+                { ...step, id: 'edit', title: 'Edit', instructions: 'edit the code' },
+                {
+                  ...step,
+                  id: 'publish',
+                  title: 'Publish',
+                  instructions: 'publish the change',
+                  verifyCommands: ['npm test'],
+                  publishPr: true,
+                },
+              ],
+            },
+          ],
+        });
+        const res = await handle.result();
+        assert.equal(res.status, 'completed', JSON.stringify(res.steps));
+        writeHistory('delegation-publish-pr-child.json', await handle.fetchHistory());
       },
     );
 
