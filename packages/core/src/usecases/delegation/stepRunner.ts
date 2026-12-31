@@ -46,7 +46,10 @@ const MAX_SUMMARY_CHARS = 2000;
 
 type AgentStepResult = AgentResult & { changeUrl?: string; branchUrl?: string; compareUrl?: string };
 
-export type StepAttempt = { outcome: DelegationStepOutcome } | { error: unknown; timedOut: boolean; durationMs: number };
+/** `ranAsChild` tells that the step counted as a workflow step, although the plan calls it an agent step. */
+export type StepAttempt =
+  | { outcome: DelegationStepOutcome }
+  | { error: unknown; timedOut: boolean; durationMs: number; ranAsChild: boolean };
 
 /** Runs one step, and cancels it when its time is used up. */
 export async function runStep(run: DelegationRun, step: DelegationStep, index: number): Promise<StepAttempt> {
@@ -88,7 +91,7 @@ export async function runStep(run: DelegationRun, step: DelegationStep, index: n
   await timer.catch(() => {});
   usage.add(kind, { executionMs: elapsedMs() });
   run.activeStep = undefined;
-  return 'outcome' in attempt ? attempt : { ...attempt, timedOut, durationMs: elapsedMs() };
+  return 'outcome' in attempt ? attempt : { ...attempt, timedOut, durationMs: elapsedMs(), ranAsChild: childPublishes };
 }
 
 type StepOutput = Pick<DelegationStepOutcome, 'output' | 'summary' | 'usedTokens' | 'toolCalls'> & TokenDetail;

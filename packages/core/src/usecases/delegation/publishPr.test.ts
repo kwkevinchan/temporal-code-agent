@@ -36,6 +36,8 @@ type Scenario = {
   verified?: boolean;
   /** What that child returns. */
   child?: Record<string, unknown>;
+  /** What that child fails with. */
+  childError?: Error;
 };
 
 async function runOneStep(scenario: Scenario = {}) {
@@ -105,6 +107,7 @@ async function runOneStep(scenario: Scenario = {}) {
     },
     invokeTarget: async (target: unknown, input: Record<string, any>, { workflowId }: { workflowId: string }) => {
       children.push({ target, input, workflowId });
+      if (scenario.childError) throw scenario.childError;
       return scenario.child ?? {};
     },
   } as unknown as DelegationDeps;
@@ -143,7 +146,7 @@ async function runOneStep(scenario: Scenario = {}) {
     runtime,
     { workflowId: 'wf', runId: '0f3c2a91-aaaa', taskQueue: 'queue' },
   );
-  return { pushes, patches, askedFor, refused, execs, creates, children, outcome: result.steps[0], steps: result.steps };
+  return { pushes, patches, askedFor, refused, execs, creates, children, outcome: result.steps[0], steps: result.steps, result };
 }
 
 test('publishPr pushes the patch after the checks passed and reports the links', async () => {
@@ -354,6 +357,17 @@ test('a child that did not finish its work fails the publishPr step', async () =
     assert.equal(outcome.status, 'failed');
     assert.match(outcome.error!, new RegExp(`child workflow ended with ${reason}: no push`));
   }
+});
+
+test('the token limit of a publishPr child fails its step and does not end the chain', async () => {
+  const childError = Object.assign(new Error('child failed'), { cause: { type: 'TokenLimitReached' } });
+  const { steps, result } = await runOneStep({
+    verified: true,
+    childError,
+    plan: [{ ...step }, { ...step, id: 'after', publishPr: false }],
+  });
+  assert.deepEqual(steps.map(item => item.status), ['failed', 'completed']);
+  assert.notEqual(result.reason, 'token_budget_exceeded');
 });
 
 test('an unverified delegation, and a history without the marker, run publishPr in the delegation', async () => {
