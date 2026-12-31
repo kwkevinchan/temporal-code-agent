@@ -6,7 +6,7 @@ import {
   type TokenExchangeAdapter,
   type TokenExchangeConfig,
 } from '@temporal-code-agent/core/tokenExchange';
-import { readJwtExp } from '@temporal-code-agent/core/ticket';
+import { readJwtExp, readJwtTyp } from '@temporal-code-agent/core/ticket';
 
 export const TOKEN_EXCHANGE_GRANT = 'urn:ietf:params:oauth:grant-type:token-exchange';
 export const ACCESS_TOKEN_TYPE = 'urn:ietf:params:oauth:token-type:access_token';
@@ -229,9 +229,21 @@ export class KeycloakTokenExchangeAdapter implements TokenExchangeAdapter {
     return { token, expiresAt };
   }
 
+  /**
+   * Revokes an offline token only. Revoking an online refresh token ends the
+   * browser SSO session of the same client, so anything that is not clearly
+   * `typ: "Offline"` is left alone.
+   */
   async revokeToken(refreshToken: string): Promise<void> {
     if (!this.options.revokeUrl) {
       console.warn('keycloak token revocation skipped: revokeUrl is not configured (set TOKEN_EXCHANGE_REVOKE_URL)');
+      return;
+    }
+    const typ = readJwtTyp(refreshToken);
+    if (typ !== 'Offline') {
+      console.warn(
+        `keycloak token revocation skipped: refresh token typ is '${typ ?? 'unknown'}', not 'Offline'`,
+      );
       return;
     }
     const body = new URLSearchParams({
