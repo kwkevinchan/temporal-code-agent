@@ -49,3 +49,41 @@ test('a workflow step that waits for approval shows its input, and a decision fo
   assert.equal(shown?.selfAdded, true);
   assert.match(shown!.inputHash!, /^[0-9a-f]{64}$/);
 });
+
+test('an added agent step with publishPr that waits for approval shows its target', async () => {
+  let shown: PendingApprovalState | undefined;
+  const run = {
+    plan: { limits: { approvalTimeoutMs: 60_000 } },
+    workspace: {
+      held: false,
+      waitLease: () => ({ leaseTtlMs: 60_000, renewMs: 30_000 }),
+      heartbeat: async () => {},
+    },
+    deps: { orchestrator: {} },
+    executionExpiryMs: 0,
+    extendRunExpiry: async () => {},
+    runtime: {
+      now: () => 0,
+      condition: async () => {
+        shown = run.waitingForApproval;
+        run.approvalDecision = { stepId: 's1', decision: 'reject' };
+        return true;
+      },
+    },
+  } as unknown as DelegationRun;
+  const target = { repo: 'acme/app', baseBranch: 'main', publishPr: true, prTitle: 'fix: config' };
+
+  await waitForStepApproval(run, {
+    id: 's1',
+    title: 'Fix',
+    kind: 'agent',
+    role: 'coder',
+    instructions: 'work',
+    ...target,
+    selfAdded: true,
+  } as DelegationStep);
+
+  const { repo, baseBranch, publishPr, prTitle, selfAdded } = shown!;
+  assert.deepEqual({ repo, baseBranch, publishPr, prTitle }, target);
+  assert.equal(selfAdded, true);
+});

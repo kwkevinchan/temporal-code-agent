@@ -234,6 +234,14 @@ export type PendingApprovalState = {
   input?: unknown;
   /** SHA-256 of the input of a `workflow` step before redaction. */
   inputHash?: string;
+  /** Repository that an `agent` step works on. */
+  repo?: string;
+  /** Base branch of that repository. */
+  baseBranch?: string;
+  /** True when the orchestrator pushes the changes of an `agent` step and opens a pull or merge request. */
+  publishPr?: boolean;
+  /** Title of that pull or merge request. */
+  prTitle?: string;
   /** True when the step was added after the plan was confirmed. */
   selfAdded?: boolean;
   requestedAt: number;

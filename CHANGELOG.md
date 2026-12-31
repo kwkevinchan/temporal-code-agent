@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Show the target of an `agent` step that waits for approval. `waitingForApproval` of `delegationStatus` has `repo`, `baseBranch`, `publishPr`, and `prTitle` when the step sets them — [Delegation](./docs/delegation.md#temporal-updates-and-queries).
 - Count the input, output, cached input, and cache write tokens that the model server reports for a run. `codeAgentWorkflow` results and delegation step outcomes, status, and results carry them as optional `inputTokens`, `outputTokens`, `cachedInputTokens`, and `cacheWriteTokens`, and the LLM proxy logs them for each call. A count that the server never reports is left out. The token budget still counts `total_tokens`.
 - Add `TOKEN_EXCHANGE_REVOKE_OPAQUE` (Helm: `tokenExchange.revokeOpaque`, default `false`) to also revoke a refresh token that has no readable `typ`, such as an opaque token. A token with `typ: "Refresh"` is never revoked — [Delegation](./docs/delegation.md#offline-token-handling-and-security).
 - Add `publishPr` and `prTitle` to the `agent` step of `delegationWorkflow`. After the step and its `verifyCommands` passed, the orchestrator pushes the changes and opens a pull or merge request, and the step reports the links. A step with `publishPr` that is added to a running delegation waits for `approveStep`. Upgrade `orchestrator` and `sandbox` together — [Delegation](./docs/delegation.md#plan-execution-and-invoketarget).
