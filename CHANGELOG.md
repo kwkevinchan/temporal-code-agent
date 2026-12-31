@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Add `TOKEN_EXCHANGE_REVOKE_OPAQUE` (Helm: `tokenExchange.revokeOpaque`, default `false`) to also revoke a refresh token that has no readable `typ`, such as an opaque token. A token with `typ: "Refresh"` is never revoked — [Delegation](./docs/delegation.md#offline-token-handling-and-security).
 - Add `publishPr` and `prTitle` to the `agent` step of `delegationWorkflow`. After the step and its `verifyCommands` passed, the orchestrator pushes the changes and opens a pull or merge request, and the step reports the links. A step with `publishPr` that is added to a running delegation waits for `approveStep`. Upgrade `orchestrator` and `sandbox` together — [Delegation](./docs/delegation.md#plan-execution-and-invoketarget).
 
 ### Fixed
