@@ -88,6 +88,10 @@ export type DelegationAgentStep = DelegationStepBase & {
   baseBranch?: string;
   verifyCommands?: string[];
   verifyCwd?: string;
+  /** Push the changes of a `coder` step and open a pull or merge request after its checks passed. */
+  publishPr?: boolean;
+  /** Title of that pull or merge request. Without it, the title the coder wrote is used. */
+  prTitle?: string;
 };
 
 export type DelegationWorkflowStep = DelegationStepBase & {
@@ -444,6 +448,14 @@ function readAgentStep(step: JsonObject, base: DelegationStepBase): DelegationAg
   const repo = readText(step.repo);
   const baseBranch = readText(step.baseBranch);
   const verifyCwd = readText(step.verifyCwd);
+  const prTitle = readText(step.prTitle);
+  const publishPr = step.publishPr === true;
+  if (publishPr && role !== 'coder') {
+    throw new Error(`agent step "${base.id}" with publishPr requires role "coder"`);
+  }
+  if (publishPr && !(repo && baseBranch)) {
+    throw new Error(`agent step "${base.id}" with publishPr requires repo and baseBranch`);
+  }
   return {
     ...base,
     kind: 'agent',
@@ -455,6 +467,8 @@ function readAgentStep(step: JsonObject, base: DelegationStepBase): DelegationAg
       ? { verifyCommands: verifyCommands.filter((item): item is string => readText(item) !== undefined) }
       : {}),
     ...(verifyCwd ? { verifyCwd } : {}),
+    ...(publishPr ? { publishPr } : {}),
+    ...(prTitle ? { prTitle } : {}),
   };
 }
 

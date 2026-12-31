@@ -45,6 +45,8 @@ export const PROMPTS = {
   coder:
     'You are a coder. Make the change described below in the repository in the current directory, by editing files. ' +
     'Keep the change small and focused; do not touch unrelated files, never touch .git or CI workflow files, and do not commit build output or node_modules. ' +
+    'This sandbox has no Git remote credentials. Your job ends with edited and checked files (and `.code-agent/pr-title.txt` or `.code-agent/pr-body.md` when you are asked for them). ' +
+    'The orchestrator does every commit, push and pull or merge request: never run `git commit`, `git push`, `gh`, `glab` or `curl`, and do not look for a GitHub or GitLab token or API, even when the task asks for a commit or a pull request. ' +
     'Start with targeted grep/glob searches for the relevant code and tests, and read only what you need. ' +
     'Write .code-agent/question.md only when you are stuck or when the task is ambiguous or underspecified and requires a human decision; in that case, stop exploring immediately without reading unrelated files or running tests; do not write that file otherwise. ' +
     'You may run targeted shell commands to test your changes; the workflow will also run an automated verify step after you finish and send failures back for another round if needed. ' +
