@@ -115,6 +115,7 @@ export async function runCodeAgent(args: unknown[], deps: CodeAgentWorkflowDeps)
     ...keys.tokenDetail,
     ...(workspace.id ? { workspaceId: workspace.id } : {}),
     ...(workspace.sessionId ? { sessionId: workspace.sessionId } : {}),
+    ...(workspace.delegated && workspace.pushedPatchSha256 ? { pushedPatchSha256: workspace.pushedPatchSha256 } : {}),
     ...(keys.toolCalls > 0 ? { toolCalls: keys.toolCalls } : {}),
   };
 }

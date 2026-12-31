@@ -1636,6 +1636,15 @@ test('a reused workspace keeps its repository and base branch', async () => {
   await claim(workspace.id, { repo: 'org/app', baseBranch: 'main' });
   await claim(workspace.id, {});
 
+  // A child that takes over the lease of its parent is held to the same source.
+  const { lease } = await service.claimLease({ workspaceId: workspace.id, owner, holder: 'parent' });
+  const held = { workspaceId: workspace.id, owner, leaseId: lease.leaseId };
+  await assert.rejects(
+    service.verifyLease({ ...held, repo: 'org/other', baseBranch: 'main' }),
+    err => isWorkspaceError(err, 'workspace_source_mismatch'),
+  );
+  await service.verifyLease({ ...held, repo: 'org/app', baseBranch: 'main' });
+
   const scratch = await service.create({ owner });
   await claim(scratch.workspace.id, { repo: 'org/app', baseBranch: 'main' });
   await stores.close();

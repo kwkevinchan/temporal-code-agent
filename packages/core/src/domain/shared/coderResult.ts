@@ -7,6 +7,8 @@ export type CodeAgentResult = AgentResult & TokenDetail & {
   toolCalls?: number;
   reason?: string;
   workspaceId?: string;
+  /** Only in the sandbox of a parent, which must not keep the pushed patch in its snapshot. */
+  pushedPatchSha256?: string;
 };
 
 /**

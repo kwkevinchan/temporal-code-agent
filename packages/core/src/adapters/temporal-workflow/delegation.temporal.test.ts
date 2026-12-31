@@ -34,6 +34,7 @@ import { WorkspaceService } from '../env-config/workspaceEntry';
 import type { SandboxHandle } from '../../usecases/ports/sandboxProvider';
 
 const EXCHANGE_KEY = Buffer.alloc(32, 0x55);
+const CODE_AGENT_CONTRACT = require('../../../../../contracts/code-agent.contract.json') as WorkflowContract;
 
 function fakeJwt(payload: Record<string, unknown>): string {
   const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url');
@@ -2267,7 +2268,7 @@ test('codeAgentWorkflow child in the shared sandbox: sees the earlier step, wait
   });
 });
 
-test('codeAgentWorkflow child as the first step gets a sandbox of its repository', async () => {
+test('codeAgentWorkflow child as the first step gets a sandbox of its repository and passes the frozen contract', async () => {
   await withSharedRepo(async () => {
     const git = recordingGit();
     await withWorker(
@@ -2277,10 +2278,11 @@ test('codeAgentWorkflow child as the first step gets a sandbox of its repository
       },
       async ctx => {
         const workflowId = 'wf-shared-first';
+        const step = codeAgentStep('publish', ctx.taskQueue);
         const result = (await ctx.env.client.workflow.execute('delegationWorkflow', {
           taskQueue: ctx.taskQueue,
           workflowId,
-          args: [planOf(workflowId, [codeAgentStep('publish', ctx.taskQueue)])],
+          args: [planOf(workflowId, [{ ...step, target: { ...step.target, contract: CODE_AGENT_CONTRACT } }])],
         })) as DelegationFinalResult;
 
         assert.equal(result.status, 'completed', JSON.stringify(result.steps));
@@ -2394,6 +2396,8 @@ test('publishPr runs as a codeAgentWorkflow child: it keeps the session, waits f
         assert.equal(push.title, 'publish');
         const published = result.steps[1] as DelegationFinalResult['steps'][number] & { output?: any };
         assert.equal(published.output.changeUrl, 'https://git.test/pr/1');
+        const [snapshot] = calls.filter(call => 'snapshotUploadUrl' in call) as { pushedPatchSha256?: string }[];
+        assert.equal(snapshot.pushedPatchSha256, CHILD_PATCH.sha256, 'the snapshot of the chain learns the pushed patch');
 
         // The child IDs come from the workflow ID, so the replay needs it.
         await Worker.runReplayHistory({ workflowBundle }, await handle.fetchHistory(), workflowId);

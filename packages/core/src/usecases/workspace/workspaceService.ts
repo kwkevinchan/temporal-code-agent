@@ -199,6 +199,7 @@ export class WorkspaceService {
    */
   async verifyLease(args: VerifyWorkspaceLeaseArgs): Promise<{ workspace: WorkspaceRecord; lease: WorkspaceLease }> {
     const verified = await this.workspaces.verifyLease({ ...args, tombstoneTtlMs: this.config.tombstoneTtlMs });
+    assertSameSource(args, verified.workspace);
     await this.assertRepoAllowed(args, verified.workspace);
     return verified;
   }

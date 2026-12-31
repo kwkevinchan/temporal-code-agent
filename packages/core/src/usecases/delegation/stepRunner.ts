@@ -388,6 +388,10 @@ async function runChild(
   run.usage.add('workflow', { tokens: usedTokens, toolCalls });
   const detail = readTokenDetail(output);
   run.usage.addChildDetail(detail);
+  // A child that pushed from the sandbox of the chain: the chain-end snapshot must not keep that patch.
+  if (target.passWorkspaceLease && isRecord(output) && typeof output.pushedPatchSha256 === 'string') {
+    run.workspace.pushedPatchSha256 = output.pushedPatchSha256;
+  }
   return { ...(summary ? { summary } : {}), output, usedTokens, toolCalls, ...detail };
 }
 
