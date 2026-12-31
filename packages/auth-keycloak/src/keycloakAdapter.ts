@@ -16,6 +16,8 @@ export type KeycloakTokenExchangeConfig = TokenExchangeConfig & {
   revokeUrl?: string;
   clientId: string;
   clientSecret: string;
+  /** Also revoke a refresh token that has no readable `typ`, such as an opaque token. */
+  revokeOpaque: boolean;
 };
 
 function required(value: string | undefined, name: string): string {
@@ -37,6 +39,14 @@ function assertHttpUrl(value: string, name: string): string {
     throw new Error(`${name} must be an http(s) URL`);
   }
   return url.toString().replace(/\/$/, '') === value.replace(/\/$/, '') ? value : url.toString();
+}
+
+/** `TOKEN_EXCHANGE_REVOKE_OPAQUE`, off by default. Only "true" and "false" are accepted. */
+function readRevokeOpaque(env: NodeJS.ProcessEnv): boolean {
+  const raw = env.TOKEN_EXCHANGE_REVOKE_OPAQUE?.trim();
+  if (!raw || raw === 'false') return false;
+  if (raw === 'true') return true;
+  throw new Error(`TOKEN_EXCHANGE_REVOKE_OPAQUE must be "true" or "false" (got ${JSON.stringify(raw)})`);
 }
 
 function resolveTokenUrl(env: NodeJS.ProcessEnv): { tokenUrl: string; revokeUrl?: string } {
@@ -90,6 +100,7 @@ export function loadKeycloakTokenExchangeConfig(
     ...(revokeUrl ? { revokeUrl } : {}),
     clientId,
     clientSecret,
+    revokeOpaque: readRevokeOpaque(env),
   };
 }
 
@@ -172,6 +183,7 @@ export class KeycloakTokenExchangeAdapter implements TokenExchangeAdapter {
       revokeUrl?: string;
       clientId: string;
       clientSecret: string;
+      revokeOpaque?: boolean;
       now?: () => number;
       fetchImpl?: typeof fetch;
     },
@@ -245,9 +257,9 @@ export class KeycloakTokenExchangeAdapter implements TokenExchangeAdapter {
   }
 
   /**
-   * Revokes an offline token only. Revoking an online refresh token ends the
-   * browser SSO session of the same client, so anything that is not clearly
-   * `typ: "Offline"` is left alone.
+   * Revokes an offline token. Revoking an online refresh token ends the browser
+   * SSO session of the same client, so `typ: "Refresh"` is never revoked. A
+   * token with no readable `typ` is revoked only when `revokeOpaque` is set.
    */
   async revokeToken(refreshToken: string): Promise<void> {
     if (!this.options.revokeUrl) {
@@ -255,7 +267,7 @@ export class KeycloakTokenExchangeAdapter implements TokenExchangeAdapter {
       return;
     }
     const typ = readJwtTyp(refreshToken);
-    if (typ !== 'Offline') {
+    if (typ !== 'Offline' && !(typ === undefined && this.options.revokeOpaque)) {
       console.warn(
         `keycloak token revocation skipped: refresh token typ is '${typ ?? 'unknown'}', not 'Offline'`,
       );
@@ -292,6 +304,7 @@ export function createKeycloakTokenExchangeFromEnv(
       revokeUrl: config.revokeUrl,
       clientId: config.clientId,
       clientSecret: config.clientSecret,
+      revokeOpaque: config.revokeOpaque,
       now: options.now,
       fetchImpl: options.fetchImpl,
     }),

@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Add `TOKEN_EXCHANGE_REVOKE_OPAQUE` (Helm: `tokenExchange.revokeOpaque`, default `false`) to also revoke a refresh token that has no readable `typ`, such as an opaque token. A token with `typ: "Refresh"` is never revoked — [Delegation](./docs/delegation.md#offline-token-handling-and-security).
+
 ### Fixed
 
 - Revoke a delegation token at the IdP only when it is an offline token (JWT `typ: "Offline"`). When the delegation login and the Backstage sign-in share one Keycloak client, revoking an online refresh token signed the user out of the browser. Any other token is now left alone with a warning, and the stored ticket and in-memory tokens are still removed — [Delegation](./docs/delegation.md#offline-token-handling-and-security).
