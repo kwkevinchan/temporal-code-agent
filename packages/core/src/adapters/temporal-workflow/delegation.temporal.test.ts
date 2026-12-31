@@ -2395,7 +2395,8 @@ test('publishPr runs as a codeAgentWorkflow child: it keeps the session, waits f
         const published = result.steps[1] as DelegationFinalResult['steps'][number] & { output?: any };
         assert.equal(published.output.changeUrl, 'https://git.test/pr/1');
 
-        await Worker.runReplayHistory({ workflowBundle }, await handle.fetchHistory());
+        // The child IDs come from the workflow ID, so the replay needs it.
+        await Worker.runReplayHistory({ workflowBundle }, await handle.fetchHistory(), workflowId);
       },
     );
   });
