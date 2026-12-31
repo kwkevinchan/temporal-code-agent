@@ -70,10 +70,12 @@ export function createDelegationWorkflow(
   { invokeTarget }: { invokeTarget?: InvokeTargetFn } = {},
 ) {
   const orchestrator = orchestratorProxy('30 seconds', 3);
+  const { pushAndOpenPR } = orchestratorProxy('5 minutes', 2);
 
   return async function delegationWorkflow(input: DelegationWorkflowInput): Promise<DelegationFinalResult> {
     return runDelegationWorkflow(input, {
       orchestrator,
+      git: { pushAndOpenPR },
       sandboxProvider: createProvider({ discoverSandboxes: () => orchestrator.discoverSandboxes() }),
       invokeTarget,
     });

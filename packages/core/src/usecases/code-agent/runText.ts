@@ -60,13 +60,6 @@ export function verifyArtifact(round: number, maxAttempts: number, verify: Verif
   return describe(`failed at \`${verify.failedCommand ?? 'unknown'}\`${exitText}`);
 }
 
-/** The `{{verification}}` text of a pull request description. */
-export function verificationText(verify: VerifyResult | undefined): string {
-  if (!verify) return '';
-  if (verify.skipped) return 'skipped (no verify commands configured)';
-  return verify.steps.map(step => `- \`${step.command}\`: ${step.ok ? 'passed' : 'failed'}`).join('\n');
-}
-
 /** Summary of a run whose verification never passed. `ending` is an extra last line. */
 export function verifyFailedSummary(progress: VerifyProgress, ending?: string): string {
   const { completedRounds, maxAttempts, lastVerify } = progress;

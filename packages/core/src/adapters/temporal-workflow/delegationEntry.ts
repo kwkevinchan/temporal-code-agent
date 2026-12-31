@@ -69,12 +69,12 @@ export async function runDelegationWorkflow(
   input: DelegationWorkflowInput,
   deps: DelegationWorkflowDeps,
 ): Promise<DelegationFinalResult> {
-  const { orchestrator, sandboxProvider, invokeTarget = createChildWorkflowInvokeTarget() } = deps;
+  const { orchestrator, git, sandboxProvider, invokeTarget = createChildWorkflowInvokeTarget() } = deps;
   const { workflowId, runId, taskQueue = ORCHESTRATOR_QUEUE } = (deps.workflowInfo ?? workflowInfo)();
   try {
     return await runDelegation(
       input,
-      { orchestrator, sandboxProvider, invokeTarget },
+      { orchestrator, git, sandboxProvider, invokeTarget },
       {
         patched: deps.patched ?? patched,
         setHandler: bindSetHandler(deps.setHandler),

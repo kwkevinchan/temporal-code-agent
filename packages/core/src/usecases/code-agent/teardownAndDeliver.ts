@@ -1,10 +1,10 @@
-import { changeTitle } from '../../domain/shared/changeText';
+import { changeTitle, verificationText } from '../../domain/shared/changeText';
 import { noChangesResult, type CodeAgentResult } from '../../domain/shared/coderResult';
 import type { AgentResult, PatchRef } from '../../domain/shared/constants';
 import { messageOf } from '../../domain/shared/errorMessage';
 import type { PushResult } from '../ports/orchestratorActivities';
 import type { CodeAgentRun } from './runState';
-import { pushedSummary, verificationText, verifyFailedSummary, type Artifact } from './runText';
+import { pushedSummary, verifyFailedSummary, type Artifact } from './runText';
 
 /**
  * Capture a chain-end snapshot before revoking the run key (snapshot upload authenticates with it),
