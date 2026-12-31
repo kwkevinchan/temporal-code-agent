@@ -1,4 +1,5 @@
 import type { McpCallOutcome, RepoGrantDecision, RunTrigger } from './ports';
+import { addTokenDetail, type TokenDetail } from '../shared/tokenDetail';
 
 /**
  * Which logged rows consume the per-run budget.
@@ -54,12 +55,13 @@ export function nextExtendedExpiry(currentExpiresAt: number, ttlMs: number, nowM
  * `key` changes nothing, so activity retries never double-count.
  */
 export function addUsageOnce(
-  current: { usedTokens: number; accumulatedKey: string | null },
+  current: { usedTokens: number; accumulatedKey: string | null } & TokenDetail,
   key: string,
   used: number,
-): { usedTokens: number; accumulatedKey: string } {
-  const alreadyCounted = current.accumulatedKey === key;
-  return { usedTokens: current.usedTokens + (alreadyCounted ? 0 : used), accumulatedKey: key };
+  detail: TokenDetail = {},
+): { usedTokens: number; accumulatedKey: string } & TokenDetail {
+  if (current.accumulatedKey === key) return { usedTokens: current.usedTokens, accumulatedKey: key };
+  return { usedTokens: current.usedTokens + used, accumulatedKey: key, ...addTokenDetail(current, detail) };
 }
 
 /** Sanitizes a JSONB/unknown upstreams array down to strings only. */

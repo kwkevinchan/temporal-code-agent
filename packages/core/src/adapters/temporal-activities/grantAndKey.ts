@@ -1,5 +1,6 @@
 import { ApplicationFailure } from '@temporalio/activity';
 import type { McpCallLogStore, RepoGrantStore, RunStore } from '../../domain/ledger/ports';
+import { readTokenDetail } from '../../domain/shared/tokenDetail';
 import type { GrantVerifier, VerifiedGrant, VerifyGrantInput } from '../../usecases/ports/grantVerifier';
 import type { IssueRunKeyArgs, OrchestratorActivities, VerifyGrantSettings } from '../../usecases/ports/orchestratorActivities';
 import { parseUpsertSearchAttributes } from '../env-config/configEntry';
@@ -127,12 +128,12 @@ export function createRunKeyActivities({
       const revoked = await proxy?.revoke(runId);
       const toolCalls = mcpCalls ? (await mcpCalls.usage(runId)).calls : 0;
       const toolMeta = toolCalls > 0 ? { toolCalls } : {};
-      if (!runStore) return { usedTokens: revoked?.used ?? 0, ...toolMeta };
+      if (!runStore) return { usedTokens: revoked?.used ?? 0, ...toolMeta, ...readTokenDetail(revoked) };
       // When the key row is gone (swept after its TTL, which can happen during a long
       // wait), its usage was already added to the run total when it was revoked
       // before the wait, so report the run's accumulated total instead of 0.
       const run = revoked?.key
-        ? await runStore.accumulateUsage(runId, revoked.key, revoked.used)
+        ? await runStore.accumulateUsage(runId, revoked.key, revoked.used, readTokenDetail(revoked))
         : await runStore.find(runId, { includeExpired: true });
       const usedTokens = run?.usedTokens ?? revoked?.used ?? 0;
       if (extendTtlSeconds && extendTtlSeconds > 0) {
@@ -141,7 +142,7 @@ export function createRunKeyActivities({
       if (waiting !== undefined) await runStore.setWaiting(runId, waiting);
       // Final revoke: the run ended. Drop its in-memory tokens and stored ticket.
       if (waiting === null) await exchange?.forgetRun(runId);
-      return { usedTokens, ...toolMeta };
+      return { usedTokens, ...toolMeta, ...readTokenDetail(run ?? revoked) };
     },
   };
 }

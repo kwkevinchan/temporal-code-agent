@@ -3,7 +3,7 @@ import { createServer } from 'node:http';
 import { test } from 'node:test';
 import { WorkspaceError } from '../../domain/workspace/types';
 import { OAuthClientCredentialsTokenProvider } from '../llm-client/llmAuth';
-import { usageOf } from './llmProxyHandler';
+import { detailedUsageOf, usageOf } from './llmProxyHandler';
 import { LlmProxy } from './orchestratorHttpServer';
 
 async function upstream() {
@@ -78,6 +78,36 @@ test('usage is read from JSON and from the last SSE chunk', () => {
   assert.equal(usageOf('{"usage":{"total_tokens":42}}'), 42);
   assert.equal(usageOf('data: {"usage":{"total_tokens":7}}\n\ndata: {"usage":{"total_tokens":9}}\n\ndata: [DONE]'), 9);
   assert.equal(usageOf('data: [DONE]'), 0);
+});
+
+test('the token counts beside the total are read as the server reports them', () => {
+  const openAi = JSON.stringify({
+    choices: [{ message: { content: 'the "prompt_tokens": 9 of a quote' } }],
+    usage: {
+      prompt_tokens: 100,
+      completion_tokens: 20,
+      total_tokens: 120,
+      prompt_tokens_details: { cached_tokens: 80, cache_write_tokens: 10 },
+    },
+  });
+  assert.deepEqual(detailedUsageOf(openAi), {
+    inputTokens: 100,
+    outputTokens: 20,
+    cachedInputTokens: 80,
+    cacheWriteTokens: 10,
+  });
+  const sse = 'data: {"usage":null}\n\ndata: {"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}}\n\ndata: [DONE]';
+  assert.deepEqual(detailedUsageOf(sse), { inputTokens: 7, outputTokens: 3 });
+  assert.deepEqual(
+    detailedUsageOf('{"usage":{"input_tokens":50,"output_tokens":5,"cache_read_input_tokens":40,"cache_creation_input_tokens":0}}'),
+    { inputTokens: 50, outputTokens: 5, cachedInputTokens: 40, cacheWriteTokens: 0 },
+  );
+  assert.deepEqual(detailedUsageOf('{"usage":{"prompt_tokens":60,"prompt_cache_hit_tokens":48}}'), {
+    inputTokens: 60,
+    cachedInputTokens: 48,
+  });
+  assert.deepEqual(detailedUsageOf('{"usage":{"total_tokens":42}}'), {});
+  assert.deepEqual(detailedUsageOf('data: [DONE]'), {});
 });
 
 test('LlmProxy uses OAuth client_credentials tokens, refreshes before expiry, and retries once on upstream 401', async () => {

@@ -1,3 +1,4 @@
+import type { TokenDetail } from '../../domain/shared/tokenDetail';
 import type { PatchRef, RunKey } from '../../domain/shared/constants';
 import type { VerifiedGrant, VerifyGrantInput } from './grantVerifier';
 import type {
@@ -263,7 +264,7 @@ export interface OrchestratorActivities {
   clearAddedRepos(args: { runId: string }): Promise<void>;
   decideWriteApprovals(args: DecideWriteApprovalsArgs): Promise<{ updated: number }>;
   clearReauth(args: { runId: string }): Promise<void>;
-  revokeRunKey(args: RevokeRunKeyArgs): Promise<{ usedTokens: number; toolCalls?: number }>;
+  revokeRunKey(args: RevokeRunKeyArgs): Promise<{ usedTokens: number; toolCalls?: number } & TokenDetail>;
 
   // Workspace activities
   createWorkspace(

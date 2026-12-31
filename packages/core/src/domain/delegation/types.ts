@@ -1,4 +1,5 @@
 import { MAX_RUN_COUNT, type AgentRole } from '../shared/constants';
+import type { TokenDetail } from '../shared/tokenDetail';
 import { isRecord } from '../shared/record';
 
 export const DEFAULT_CIRCUIT_BREAKER_THRESHOLD = 3;
@@ -186,7 +187,7 @@ export type DelegationStepOutcome = {
   usedTokens: number;
   toolCalls: number;
   durationMs: number;
-};
+} & TokenDetail;
 
 export type DelegationRunStatus =
   | 'queued'
@@ -216,7 +217,7 @@ export type DelegationFinalResult = {
   lostWorktreeStepId?: string;
   resultDelivered?: boolean;
   deliveryError?: string;
-};
+} & TokenDetail;
 
 export type AppendedUserMessage = {
   message: string;
@@ -261,7 +262,7 @@ export type DelegationStatusSnapshot = {
   appendedMessages: AppendedUserMessage[];
   resultFinalized: boolean;
   finalResult?: DelegationFinalResult;
-};
+} & TokenDetail;
 
 export type ApproveStepInput = {
   stepId: string;

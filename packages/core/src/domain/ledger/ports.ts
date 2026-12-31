@@ -1,4 +1,5 @@
 import type { PatchRef } from '../shared/constants';
+import type { TokenDetail } from '../shared/tokenDetail';
 import type {
   ClaimLeaseInput,
   DestroyWorkspaceInput,
@@ -41,7 +42,7 @@ export type RunKeyRecord = {
   maxTokens: number;
   used: number;
   revoked: boolean;
-};
+} & TokenDetail;
 
 export interface ExpiringStore {
   sweepExpired?(nowMs?: number): Promise<number>;
@@ -54,9 +55,9 @@ export interface ExpiringStore {
 export interface RunKeyStore extends ExpiringStore {
   issue(runId: string, ttlMs: number, maxTokens: number): Promise<string>;
   findByKey(key: string): Promise<RunKeyRecord | undefined>;
-  addUsage(runId: string, tokens: number): Promise<{ used: number; maxTokens: number } | undefined>;
+  addUsage(runId: string, tokens: number, detail?: TokenDetail): Promise<{ used: number; maxTokens: number } | undefined>;
   /** Returns the issued key so revoke-and-accumulate can be idempotent per key. */
-  revoke(runId: string): Promise<{ used: number; key: string } | undefined>;
+  revoke(runId: string): Promise<({ used: number; key: string } & TokenDetail) | undefined>;
 }
 
 /**
@@ -169,7 +170,7 @@ export type RunRecord = {
   waitReason: string | null;
   expiresAt: number;
   extra: Record<string, unknown>;
-};
+} & TokenDetail;
 
 export type RunRegister = {
   runId: string;
@@ -206,7 +207,12 @@ export interface RunStore extends ExpiringStore {
    * an activity retry of revoke passes the same key and must not double-count.
    * A later reissue uses a new key, so its used is added separately.
    */
-  accumulateUsage(runId: string, key: string, used: number): Promise<{ usedTokens: number } | undefined>;
+  accumulateUsage(
+    runId: string,
+    key: string,
+    used: number,
+    detail?: TokenDetail,
+  ): Promise<({ usedTokens: number } & TokenDetail) | undefined>;
   setWaiting(runId: string, waiting: RunWaitState | null): Promise<void>;
   /**
    * Serialize work on one run row. The callback sees the row as it is after

@@ -86,9 +86,13 @@ const EXPECTED_TABLES = {
   },
   orchestrator_run_keys: {
     columns: [
+      ['cache_write_tokens', 'integer'],
+      ['cached_input_tokens', 'integer'],
       ['expires_at', 'timestamp with time zone'],
+      ['input_tokens', 'integer'],
       ['key', 'text'],
       ['max_tokens', 'integer'],
+      ['output_tokens', 'integer'],
       ['revoked', 'boolean'],
       ['run_id', 'text'],
       ['used', 'integer'],
@@ -102,10 +106,14 @@ const EXPECTED_TABLES = {
   orchestrator_runs: {
     columns: [
       ['accumulated_key', 'text'],
+      ['cache_write_tokens', 'integer'],
+      ['cached_input_tokens', 'integer'],
       ['expires_at', 'timestamp with time zone'],
       ['extra', 'jsonb'],
       ['initiator', 'text'],
+      ['input_tokens', 'integer'],
       ['max_tokens', 'integer'],
+      ['output_tokens', 'integer'],
       ['run_id', 'text'],
       ['trigger', 'text'],
       ['upstreams', 'jsonb'],

@@ -1,7 +1,8 @@
 import type { AgentResult } from './constants';
+import type { TokenDetail } from './tokenDetail';
 import { truncateHeadTail } from './truncate';
 
-export type CodeAgentResult = AgentResult & {
+export type CodeAgentResult = AgentResult & TokenDetail & {
   usedTokens?: number;
   toolCalls?: number;
   reason?: string;

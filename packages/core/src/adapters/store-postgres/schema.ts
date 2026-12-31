@@ -138,6 +138,29 @@ export async function initSchema(pool: Pool): Promise<void> {
           ON orchestrator_workspaces (status, idle_expires_at, hard_expires_at);
         CREATE INDEX IF NOT EXISTS idx_orchestrator_workspaces_tombstone
           ON orchestrator_workspaces (tombstone_until);
+
+        -- Columns added later. ALTER TABLE locks the table against the other replicas even when
+        -- there is nothing to add, so it runs only for a table that lacks them.
+        DO $$
+        DECLARE
+          target text;
+        BEGIN
+          FOREACH target IN ARRAY ARRAY['orchestrator_run_keys', 'orchestrator_runs'] LOOP
+            IF NOT EXISTS (
+              SELECT 1 FROM information_schema.columns
+              WHERE table_schema = current_schema() AND table_name = target AND column_name = 'input_tokens'
+            ) THEN
+              EXECUTE format(
+                'ALTER TABLE %I
+                   ADD COLUMN input_tokens INTEGER,
+                   ADD COLUMN output_tokens INTEGER,
+                   ADD COLUMN cached_input_tokens INTEGER,
+                   ADD COLUMN cache_write_tokens INTEGER',
+                target
+              );
+            END IF;
+          END LOOP;
+        END $$;
       `);
     } finally {
       await client.query('SELECT pg_advisory_unlock($1)', [SCHEMA_INIT_LOCK_ID]).catch(() => {});

@@ -3,6 +3,7 @@ import { changeTitle, verificationText } from '../../domain/shared/changeText';
 import type { AgentResult, VerifyResult } from '../../domain/shared/constants';
 import { messageOf } from '../../domain/shared/errorMessage';
 import { isRecord } from '../../domain/shared/record';
+import { readTokenDetail, type TokenDetail } from '../../domain/shared/tokenDetail';
 import { truncateHeadTail } from '../../domain/shared/truncate';
 import type { CancelScope } from '../ports/workflowRuntime';
 import { renewDuringWait, RUN_KEY_TTL_SECONDS, stepOutcome, type DelegationRun } from './delegationRun';
@@ -66,7 +67,7 @@ export async function runStep(run: DelegationRun, step: DelegationStep, index: n
   return 'outcome' in attempt ? attempt : { ...attempt, timedOut, durationMs: elapsedMs() };
 }
 
-type StepOutput = Pick<DelegationStepOutcome, 'output' | 'summary' | 'usedTokens' | 'toolCalls'>;
+type StepOutput = Pick<DelegationStepOutcome, 'output' | 'summary' | 'usedTokens' | 'toolCalls'> & TokenDetail;
 
 async function runAgentStep(
   run: DelegationRun,
@@ -210,15 +211,16 @@ function withNote(summary: string, note: string): string {
 async function billAgentStep(
   { deps, runId, runtime, usage }: DelegationRun,
   { afterFailure = false } = {},
-): Promise<{ usedTokens: number; toolCalls: number }> {
+): Promise<{ usedTokens: number; toolCalls: number } & TokenDetail> {
   const { orchestrator } = deps;
   const read = <T>(call: () => Promise<T>, fallback: T) =>
     afterFailure ? runtime.nonCancellable(() => call().catch(() => fallback)) : call();
   const revoked = await read<{ usedTokens: number }>(() => orchestrator.revokeRunKey({ runId }), usage.lastAgentRun);
   const usedTokens = usage.addAgentRunTokens(revoked.usedTokens);
+  const detail = usage.addAgentRunDetail(readTokenDetail(revoked));
   const counted = await read<{ calls: number }>(() => orchestrator.runToolCallCount({ runId }), usage.lastAgentRun);
   const toolCalls = usage.addAgentRunToolCalls(counted.calls);
-  return { usedTokens, toolCalls };
+  return { usedTokens, toolCalls, ...detail };
 }
 
 /**
@@ -230,7 +232,7 @@ async function billAgentStep(
 async function billAgentStepOnce(
   { deps, runId, runtime, usage }: DelegationRun,
   stepScope: CancelScope,
-): Promise<{ usedTokens: number; toolCalls: number }> {
+): Promise<{ usedTokens: number; toolCalls: number } & TokenDetail> {
   const { orchestrator } = deps;
   let failure: { error: unknown } | undefined;
   const read = async <T>(call: () => Promise<T>, fallback: T): Promise<T> => {
@@ -245,8 +247,9 @@ async function billAgentStepOnce(
   const used = await runtime.nonCancellable(async () => {
     const revoked = await read<{ usedTokens: number }>(() => orchestrator.revokeRunKey({ runId }), usage.lastAgentRun);
     const usedTokens = usage.addAgentRunTokens(revoked.usedTokens);
+    const detail = usage.addAgentRunDetail(readTokenDetail(revoked));
     const counted = await read<{ calls: number }>(() => orchestrator.runToolCallCount({ runId }), usage.lastAgentRun);
-    return { usedTokens, toolCalls: usage.addAgentRunToolCalls(counted.calls) };
+    return { usedTokens, toolCalls: usage.addAgentRunToolCalls(counted.calls), ...detail };
   });
   if (failure) throw failure.error;
   if (stepScope.cancelledBy) throw stepScope.cancelledBy;
@@ -268,11 +271,13 @@ async function runWorkflowStep(run: DelegationRun, step: DelegationWorkflowStep,
   const output = await (run.limitsCoverAgentStepsOnly ? keepAliveDuring(run, invoke) : invoke());
   const { summary, usedTokens, toolCalls } = readChildUsage(output);
   run.usage.add('workflow', { tokens: usedTokens, toolCalls });
+  const detail = readTokenDetail(output);
+  run.usage.addChildDetail(detail);
   const reason = isRecord(output) ? output.reason : undefined;
   if (run.limitsCoverAgentStepsOnly && typeof reason === 'string' && UNFINISHED_REASONS.includes(reason)) {
     throw new Error(`child workflow ended with ${reason}${summary ? `: ${summary}` : ''}`);
   }
-  return { ...(summary ? { summary } : {}), output, usedTokens, toolCalls };
+  return { ...(summary ? { summary } : {}), output, usedTokens, toolCalls, ...detail };
 }
 
 /** Renews the workspace lease and the run row while a child runs, then restores the normal lease TTL. */

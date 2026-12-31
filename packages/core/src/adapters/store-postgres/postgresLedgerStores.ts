@@ -41,6 +41,7 @@ import {
   normalizeRunTrigger,
   normalizeUpstreams,
 } from '../../domain/ledger/rules';
+import { readTokenDetail, type TokenDetail } from '../../domain/shared/tokenDetail';
 import { sweepStores } from '../../domain/ledger/sweep';
 import {
   checkPatchRef,
@@ -79,6 +80,16 @@ const withCreatedAt = <T extends { createdAt: number }>(row: Row<T, 'createdAt'>
   createdAt: row.createdAt.getTime(),
 });
 
+const DETAIL_SELECT = `input_tokens AS "inputTokens", output_tokens AS "outputTokens",
+         cached_input_tokens AS "cachedInputTokens", cache_write_tokens AS "cacheWriteTokens"`;
+
+const detailParams = (detail: TokenDetail) => [
+  detail.inputTokens ?? null,
+  detail.outputTokens ?? null,
+  detail.cachedInputTokens ?? null,
+  detail.cacheWriteTokens ?? null,
+];
+
 /** Shared by stores that own a single table with an `expires_at` column. */
 abstract class ExpiringTableStore {
   constructor(
@@ -109,7 +120,11 @@ export class PostgresRunKeyStore extends ExpiringTableStore implements RunKeySto
              expires_at = EXCLUDED.expires_at,
              max_tokens = EXCLUDED.max_tokens,
              used = 0,
-             revoked = FALSE`,
+             revoked = FALSE,
+             input_tokens = NULL,
+             output_tokens = NULL,
+             cached_input_tokens = NULL,
+             cache_write_tokens = NULL`,
       [runId, key, expiresAt, maxTokens],
     );
     return key;
@@ -126,26 +141,35 @@ export class PostgresRunKeyStore extends ExpiringTableStore implements RunKeySto
     return res.rows[0] && withExpiresAt<RunKeyRecord>(res.rows[0]);
   }
 
-  async addUsage(runId: string, tokens: number): Promise<{ used: number; maxTokens: number } | undefined> {
+  async addUsage(
+    runId: string,
+    tokens: number,
+    detail: TokenDetail = {},
+  ): Promise<{ used: number; maxTokens: number } | undefined> {
     const res = await this.pool.query(
       `UPDATE orchestrator_run_keys
-       SET used = used + $2
+       SET used = used + $2,
+           input_tokens = COALESCE(input_tokens + $3::int, input_tokens, $3::int),
+           output_tokens = COALESCE(output_tokens + $4::int, output_tokens, $4::int),
+           cached_input_tokens = COALESCE(cached_input_tokens + $5::int, cached_input_tokens, $5::int),
+           cache_write_tokens = COALESCE(cache_write_tokens + $6::int, cache_write_tokens, $6::int)
        WHERE run_id = $1
        RETURNING used, max_tokens AS "maxTokens"`,
-      [runId, tokens],
+      [runId, tokens, ...detailParams(detail)],
     );
     return res.rows[0];
   }
 
-  async revoke(runId: string): Promise<{ used: number; key: string } | undefined> {
+  async revoke(runId: string): Promise<({ used: number; key: string } & TokenDetail) | undefined> {
     const res = await this.pool.query(
       `UPDATE orchestrator_run_keys
        SET revoked = TRUE
        WHERE run_id = $1
-       RETURNING used, key`,
+       RETURNING used, key, ${DETAIL_SELECT}`,
       [runId],
     );
-    return res.rows[0];
+    const row = res.rows[0];
+    return row && { used: row.used, key: row.key, ...readTokenDetail(row) };
   }
 }
 
@@ -265,9 +289,17 @@ export class PostgresMcpRunStore extends ExpiringTableStore implements McpRunSto
   }
 }
 
-function runFromRow(row: Row<RunRecord, 'expiresAt'>): RunRecord {
+function runFromRow({
+  inputTokens,
+  outputTokens,
+  cachedInputTokens,
+  cacheWriteTokens,
+  ...row
+}: Row<RunRecord, 'expiresAt'>): RunRecord {
   return {
     ...withExpiresAt<RunRecord>(row),
+    // NULL columns are counts that were never reported.
+    ...readTokenDetail({ inputTokens, outputTokens, cachedInputTokens, cacheWriteTokens }),
     trigger: normalizeRunTrigger(row.trigger),
     upstreams: normalizeUpstreams(row.upstreams),
     extra: asStringRecord(row.extra),
@@ -277,7 +309,7 @@ function runFromRow(row: Row<RunRecord, 'expiresAt'>): RunRecord {
 const RUN_SELECT = `
   SELECT run_id AS "runId", trigger, initiator, verified, upstreams, max_tokens AS "maxTokens",
          used_tokens AS "usedTokens", accumulated_key AS "accumulatedKey", waiting,
-         wait_reason AS "waitReason", expires_at AS "expiresAt", extra
+         wait_reason AS "waitReason", expires_at AS "expiresAt", extra, ${DETAIL_SELECT}
   FROM orchestrator_runs
   WHERE run_id = $1`;
 
@@ -329,17 +361,31 @@ export class PostgresRunStore extends ExpiringTableStore implements RunStore {
     }
   }
 
-  async accumulateUsage(runId: string, key: string, used: number): Promise<{ usedTokens: number } | undefined> {
+  async accumulateUsage(
+    runId: string,
+    key: string,
+    used: number,
+    detail: TokenDetail = {},
+  ): Promise<({ usedTokens: number } & TokenDetail) | undefined> {
     // Same rule as `addUsageOnce`: repeating the last counted key adds nothing.
     const res = await this.pool.query(
       `UPDATE orchestrator_runs
        SET used_tokens = used_tokens + CASE WHEN accumulated_key IS DISTINCT FROM $2 THEN $3::int ELSE 0 END,
-           accumulated_key = $2
+           accumulated_key = $2,
+           input_tokens = CASE WHEN accumulated_key IS DISTINCT FROM $2
+             THEN COALESCE(input_tokens + $4::int, input_tokens, $4::int) ELSE input_tokens END,
+           output_tokens = CASE WHEN accumulated_key IS DISTINCT FROM $2
+             THEN COALESCE(output_tokens + $5::int, output_tokens, $5::int) ELSE output_tokens END,
+           cached_input_tokens = CASE WHEN accumulated_key IS DISTINCT FROM $2
+             THEN COALESCE(cached_input_tokens + $6::int, cached_input_tokens, $6::int) ELSE cached_input_tokens END,
+           cache_write_tokens = CASE WHEN accumulated_key IS DISTINCT FROM $2
+             THEN COALESCE(cache_write_tokens + $7::int, cache_write_tokens, $7::int) ELSE cache_write_tokens END
        WHERE run_id = $1
-       RETURNING used_tokens AS "usedTokens"`,
-      [runId, key, used],
+       RETURNING used_tokens AS "usedTokens", ${DETAIL_SELECT}`,
+      [runId, key, used, ...detailParams(detail)],
     );
-    return res.rows[0];
+    const row = res.rows[0];
+    return row && { usedTokens: row.usedTokens, ...readTokenDetail(row) };
   }
 
   async setWaiting(runId: string, waiting: RunWaitState | null): Promise<void> {

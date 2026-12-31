@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { RunKeyRecord, RunKeyStore } from '../../domain/ledger/ports';
 import { MAX_RUN_COUNT } from '../../domain/shared/constants';
+import { readTokenDetail, type TokenDetail } from '../../domain/shared/tokenDetail';
 import { sendWithLlmAuth, type LlmAuthProvider } from '../llm-client/llmAuth';
 import { HttpError, readBodyWithLimit } from './router';
 
@@ -111,8 +112,11 @@ async function forward(
     }
     res.end();
   } finally {
-    const difference = usageOf(tail) - reserved;
-    if (difference !== 0) await runKeys.addUsage(run.runId, difference);
+    const totalTokens = usageOf(tail);
+    const detail = detailedUsageOf(tail);
+    const difference = totalTokens - reserved;
+    if (difference !== 0 || Object.keys(detail).length > 0) await runKeys.addUsage(run.runId, difference, detail);
+    console.log(JSON.stringify({ msg: 'llm usage', runId: run.runId, model: upstream.model, totalTokens, ...detail }));
   }
 }
 
@@ -120,4 +124,26 @@ async function forward(
 export function usageOf(tail: string): number {
   const matches = [...tail.matchAll(/"total_tokens"\s*:\s*(\d+)/g)];
   return Number(matches.at(-1)?.[1] ?? 0);
+}
+
+/** The token counts beside the total, from the last `usage` object of the answer. */
+export function detailedUsageOf(tail: string): TokenDetail {
+  const start = [...tail.matchAll(/"usage"\s*:\s*\{/g)].at(-1)?.index;
+  // Without the start of the object, the tail is all inside it.
+  const usage = start === undefined ? tail : tail.slice(start);
+  // The first name that the server reports counts.
+  const count = (...names: string[]) => {
+    for (const name of names) {
+      const value = [...usage.matchAll(new RegExp(`"${name}"\\s*:\\s*(\\d+)`, 'g'))].at(-1)?.[1];
+      if (value !== undefined) return Number(value);
+    }
+    return undefined;
+  };
+  return readTokenDetail({
+    inputTokens: count('prompt_tokens', 'input_tokens'),
+    outputTokens: count('completion_tokens', 'output_tokens'),
+    // `cached_tokens` is inside `prompt_tokens_details` or `input_tokens_details`.
+    cachedInputTokens: count('cached_tokens', 'cache_read_input_tokens', 'prompt_cache_hit_tokens'),
+    cacheWriteTokens: count('cache_creation_input_tokens', 'cache_write_tokens'),
+  });
 }
