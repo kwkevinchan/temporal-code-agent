@@ -62,6 +62,24 @@ function invalidInput(message: string): WorkflowFailure {
   return new WorkflowFailure(message, 'InvalidDelegationInput');
 }
 
+/**
+ * Why the agent steps of a plan cannot share the one sandbox of a chain; undefined when they can.
+ * The first agent step decides the repository of that sandbox, and a step with `publishPr` pushes
+ * every change in it.
+ */
+export function sandboxConflictOf(steps: readonly DelegationStep[]): string | undefined {
+  const agentSteps = steps.filter(step => step.kind === 'agent');
+  if (new Set(agentSteps.flatMap(step => step.repo ?? [])).size > 1) {
+    return 'agent steps of one delegation share one sandbox and cannot use more than one repo';
+  }
+  const publishing = agentSteps.filter(step => step.publishPr);
+  if (publishing.length > 1) return 'a delegation can have only one agent step with publishPr';
+  if (publishing.length === 1 && agentSteps.slice(0, agentSteps.indexOf(publishing[0])).some(step => !step.repo)) {
+    return `agent step "${publishing[0].id}" with publishPr requires repo on every agent step before it`;
+  }
+  return undefined;
+}
+
 export const PLAN_TOO_LONG = 'StepBudgetExceeded';
 
 /**

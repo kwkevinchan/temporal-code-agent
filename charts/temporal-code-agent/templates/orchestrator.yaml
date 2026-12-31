@@ -176,6 +176,9 @@ spec:
             {{- with .Values.tokenExchange.revokeUrl }}
             - { name: TOKEN_EXCHANGE_REVOKE_URL, value: {{ . | quote }} }
             {{- end }}
+            {{- if .Values.tokenExchange.revokeOpaque }}
+            - { name: TOKEN_EXCHANGE_REVOKE_OPAQUE, value: "true" }
+            {{- end }}
             {{- with .Values.tokenExchange.baseUrl }}
             - { name: TOKEN_EXCHANGE_BASE_URL, value: {{ . | quote }} }
             {{- end }}

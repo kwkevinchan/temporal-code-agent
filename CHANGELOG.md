@@ -8,11 +8,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Add `TOKEN_EXCHANGE_REVOKE_OPAQUE` (Helm: `tokenExchange.revokeOpaque`, default `false`) to also revoke a refresh token that has no readable `typ`, such as an opaque token. A token with `typ: "Refresh"` is never revoked — [Delegation](./docs/delegation.md#offline-token-handling-and-security).
 - Add `publishPr` and `prTitle` to the `agent` step of `delegationWorkflow`. After the step and its `verifyCommands` passed, the orchestrator pushes the changes and opens a pull or merge request, and the step reports the links. A step with `publishPr` that is added to a running delegation waits for `approveStep`. Upgrade `orchestrator` and `sandbox` together — [Delegation](./docs/delegation.md#plan-execution-and-invoketarget).
 
 ### Fixed
 
 - Show the summary of a pushed `coder` run as a Markdown list, with the sandbox commands in a code block. A Markdown renderer put the links and the commands into one paragraph before.
+- Refuse a delegation plan whose agent steps cannot share the one sandbox of the chain: more than one `repo`, a step without `repo` before the step with `publishPr: true`, or more than one step with `publishPr: true`. Delegations that started before the upgrade continue — [Delegation](./docs/delegation.md#plan-execution-and-invoketarget).
 - Tell the coding agent that the sandbox has no Git remote credentials and that it must not try to commit, push or open a pull or merge request. An agent that looked for a way to do so could use up the token budget of the run.
 - Revoke a delegation token at the IdP only when it is an offline token (JWT `typ: "Offline"`). When the delegation login and the Backstage sign-in share one Keycloak client, revoking an online refresh token signed the user out of the browser. Any other token is now left alone with a warning, and the stored ticket and in-memory tokens are still removed — [Delegation](./docs/delegation.md#offline-token-handling-and-security).
 
