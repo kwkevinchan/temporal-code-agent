@@ -197,7 +197,7 @@ async function executeStep(run: DelegationRun, step: DelegationStep, index: numb
     return overBudget && !runtime.patched(FINISHED_CHAIN_COMPLETES_PATCH) ? overBudget : undefined;
   }
 
-  const { durationMs, error, timedOut } = attempt;
+  const { durationMs, error, timedOut, ranAsChild } = attempt;
   const recordFailure = (message: string) =>
     outcomes.push(stepOutcome(step, { status: 'failed', error: message, durationMs }));
   if (timedOut) {
@@ -212,7 +212,8 @@ async function executeStep(run: DelegationRun, step: DelegationStep, index: numb
     return { status: 'failed', reason: 'workspace_lost' };
   }
   recordFailure(formatStepError(error));
-  if (step.kind === 'agent') {
+  // The token limit of a child is its own, not the budget of the chain.
+  if (step.kind === 'agent' && !ranAsChild) {
     if (usage.overBudget) return usage.overBudget;
     if (isTokenLimitError(error)) return { status: 'failed', reason: 'token_budget_exceeded' };
   }

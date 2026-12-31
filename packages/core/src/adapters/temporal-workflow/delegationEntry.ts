@@ -13,6 +13,7 @@ import {
 import { resolveContractOperation, validateJsonSchema } from '../../domain/contracts/contractValidator';
 import type { DelegationFinalResult, DelegationTarget, DelegationWorkflowInput } from '../../domain/delegation/types';
 import { ORCHESTRATOR_QUEUE } from '../../domain/shared/constants';
+import { isRecord } from '../../domain/shared/record';
 import type { DelegationDeps, DelegationOrchestratorDeps, InvokeTargetFn } from '../../usecases/delegation/delegationRun';
 import { runDelegation } from '../../usecases/delegation/runDelegation';
 import type { WaitLog } from '../../usecases/ports/workflowRuntime';
@@ -42,9 +43,16 @@ export function createChildWorkflowInvokeTarget(): InvokeTargetFn {
       args: [input],
       cancellationType: ChildWorkflowCancellationType.WAIT_CANCELLATION_COMPLETED,
     });
-    checkContract(target, 'output', result);
+    checkContract(target, 'output', withoutHandoff(result));
     return result;
   };
+}
+
+/** A frozen contract does not list what a child in the sandbox of the chain hands only to the delegation. */
+function withoutHandoff(result: unknown): unknown {
+  if (!isRecord(result)) return result;
+  const { pushedPatchSha256: _handoff, ...output } = result;
+  return output;
 }
 
 function checkContract({ contract, entityRef, operation }: DelegationTarget, side: 'input' | 'output', value: unknown): void {

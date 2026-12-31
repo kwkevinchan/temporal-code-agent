@@ -1,4 +1,10 @@
-import type { DelegationAgentStep, DelegationStep, DelegationStepOutcome, DelegationWorkflowStep } from '../../domain/delegation/types';
+import type {
+  DelegationAgentStep,
+  DelegationStep,
+  DelegationStepOutcome,
+  DelegationTarget,
+  DelegationWorkflowStep,
+} from '../../domain/delegation/types';
 import { changeTitle, verificationText } from '../../domain/shared/changeText';
 import type { AgentResult, VerifyResult } from '../../domain/shared/constants';
 import { messageOf } from '../../domain/shared/errorMessage';
@@ -27,11 +33,23 @@ export const PUBLISH_PR_PATCH = 'delegation-agent-publish-pr';
 /** Replay marker, read only for a child with a repository and no sandbox. A history without it gave the child an empty one. */
 export const CHILD_REPOSITORY_PATCH = 'delegation-child-repository-sandbox';
 
+/**
+ * Replay marker, read only for a step with `publishPr` in a verified delegation. With it,
+ * `codeAgentWorkflow` runs the step as a child. A history without it ran the agent in the parent.
+ */
+export const PUBLISH_PR_CHILD_PATCH = 'delegation-publish-pr-child';
+
+/** Registered by the worker on the queue of the delegation. */
+const CODE_AGENT_WORKFLOW_TYPE = 'codeAgentWorkflow';
+
 const MAX_SUMMARY_CHARS = 2000;
 
 type AgentStepResult = AgentResult & { changeUrl?: string; branchUrl?: string; compareUrl?: string };
 
-export type StepAttempt = { outcome: DelegationStepOutcome } | { error: unknown; timedOut: boolean; durationMs: number };
+/** `ranAsChild` tells that the step counted as a workflow step, although the plan calls it an agent step. */
+export type StepAttempt =
+  | { outcome: DelegationStepOutcome }
+  | { error: unknown; timedOut: boolean; durationMs: number; ranAsChild: boolean };
 
 /** Runs one step, and cancels it when its time is used up. */
 export async function runStep(run: DelegationRun, step: DelegationStep, index: number): Promise<StepAttempt> {
@@ -42,7 +60,10 @@ export async function runStep(run: DelegationRun, step: DelegationStep, index: n
   const stepScope = runtime.createScope();
   const timerScope = runtime.createScope();
   run.activeStep = stepScope;
-  const ownTimeLimit = run.limitsCoverAgentStepsOnly && step.kind === 'workflow';
+  const childPublishes = publishesThroughChild(run, step);
+  // A step that runs as a child counts and is timed as a workflow step, whatever the plan calls it.
+  const kind = childPublishes ? 'workflow' : step.kind;
+  const ownTimeLimit = run.limitsCoverAgentStepsOnly && kind === 'workflow';
   const timer = timerScope.run(async () => {
     await runtime.sleep(ownTimeLimit ? WORKFLOW_STEP_MAX_MS : usage.remainingExecutionMs);
     timedOut = true;
@@ -55,9 +76,11 @@ export async function runStep(run: DelegationRun, step: DelegationStep, index: n
   let attempt: { outcome: DelegationStepOutcome } | { error: unknown };
   try {
     const outcome = await stepScope.run(async () => {
-      const done = await (step.kind === 'agent'
-        ? runAgentStep(run, step, index, stepScope)
-        : runWorkflowStep(run, step, index));
+      let work: Promise<StepOutput>;
+      if (step.kind === 'workflow') work = runWorkflowStep(run, step, index);
+      else if (childPublishes) work = runPublishStep(run, step, index);
+      else work = runAgentStep(run, step, index, stepScope);
+      const done = await work;
       return stepOutcome(step, { status: 'completed', ...done, durationMs: elapsedMs() });
     });
     attempt = { outcome };
@@ -66,9 +89,9 @@ export async function runStep(run: DelegationRun, step: DelegationStep, index: n
   }
   timerScope.cancel();
   await timer.catch(() => {});
-  usage.add(step.kind, { executionMs: elapsedMs() });
+  usage.add(kind, { executionMs: elapsedMs() });
   run.activeStep = undefined;
-  return 'outcome' in attempt ? attempt : { ...attempt, timedOut, durationMs: elapsedMs() };
+  return 'outcome' in attempt ? attempt : { ...attempt, timedOut, durationMs: elapsedMs(), ranAsChild: childPublishes };
 }
 
 type StepOutput = Pick<DelegationStepOutcome, 'output' | 'summary' | 'usedTokens' | 'toolCalls'> & TokenDetail;
@@ -266,7 +289,6 @@ async function billAgentStepOnce(
 
 async function runWorkflowStep(run: DelegationRun, step: DelegationWorkflowStep, index: number): Promise<StepOutput> {
   const { target } = step;
-  const workflowId = `${run.workflowId}/step-${index + 1}-${step.id}`;
   const input = { ...step.input };
   if (target.passWorkspaceLease && run.workspace.held) {
     const source = childRepository(run, input);
@@ -275,20 +297,113 @@ async function runWorkflowStep(run: DelegationRun, step: DelegationWorkflowStep,
     );
     input.workspace = sharedWorkspaceInput(run, input);
   }
+  const done = await runChild(run, childWorkflowId(run, step, index), target, input, {
+    keepAlive: run.limitsCoverAgentStepsOnly,
+  });
+  if (run.limitsCoverAgentStepsOnly) assertFinished(done);
+  return done;
+}
+
+/**
+ * A child takes over the workspace only for a verified initiator, so an unverified delegation
+ * runs the step itself.
+ */
+function publishesThroughChild(
+  { verified, workspace, runtime }: DelegationRun,
+  step: DelegationStep,
+): boolean {
+  if (step.kind !== 'agent' || !step.publishPr || !verified || !workspace.held) return false;
+  return runtime.patched(PUBLISH_PR_CHILD_PATCH);
+}
+
+/**
+ * Runs a step with `publishPr` as a `codeAgentWorkflow` child in the sandbox of the chain, so
+ * that it retries a failed check, asks a person, and waits for write approvals before it pushes.
+ */
+async function runPublishStep(run: DelegationRun, step: DelegationAgentStep, index: number): Promise<StepOutput> {
+  const { repo, baseBranch } = step;
+  await run.workspace.prepareSandboxForChild({
+    source: { repo, baseBranch },
+    key: sandboxKeyArgs(run, repo, baseBranch),
+  });
+  const input = publishInput(run, step, index);
+  input.workspace = sharedWorkspaceInput(run, input);
+  const target: DelegationTarget = {
+    entityRef: step.entityRef ?? CODE_AGENT_WORKFLOW_TYPE,
+    workflowType: CODE_AGENT_WORKFLOW_TYPE,
+    taskQueue: run.taskQueue,
+    passWorkspaceLease: true,
+  };
+  const done = await runChild(run, childWorkflowId(run, step, index), target, input, { keepAlive: true });
+  const output = isRecord(done.output) ? done.output : {};
+  // The next agent step continues where the child stopped.
+  if (typeof output.sessionId === 'string' && output.sessionId) run.workspace.sessionId = output.sessionId;
+  assertFinished(done);
+  return { ...done, output: { ...output, ...publishedLinks(output.artifacts) } };
+}
+
+/** The input of the child that does the work of a step with `publishPr`. */
+function publishInput(run: DelegationRun, step: DelegationAgentStep, index: number): Record<string, unknown> {
+  const { repo, baseBranch, verifyCommands, verifyCwd, prTitle, title } = step;
+  const spec = agentStepSpec(run.plan.brief, step, index, run.takeNewMessages(), { hasRepository: true });
+  return {
+    role: 'coder',
+    repo,
+    baseBranch,
+    workspaceKey: run.plan.workspaceKey,
+    // Without a title from the plan or the coder, the first line names the pull or merge request.
+    spec: `${title}\n\n${spec}`,
+    ...(verifyCommands?.length ? { verifyCommands } : {}),
+    ...(verifyCwd ? { verifyCwd } : {}),
+    ...(prTitle ? { prTitle } : {}),
+  };
+}
+
+/** `changeUrl`, `branchUrl` and `compareUrl` of the output, from the artifacts of a pushed run. */
+function publishedLinks(artifacts: unknown): { changeUrl?: string; branchUrl?: string; compareUrl?: string } {
+  const list = Array.isArray(artifacts) ? artifacts.filter(isRecord) : [];
+  const links: { changeUrl?: string; branchUrl?: string; compareUrl?: string } = {};
+  for (const [name, key] of [['change', 'changeUrl'], ['branch', 'branchUrl'], ['compare', 'compareUrl']] as const) {
+    const url = list.find(artifact => artifact.name === name)?.description;
+    if (typeof url === 'string') links[key] = url;
+  }
+  return links;
+}
+
+function childWorkflowId(run: DelegationRun, step: DelegationStep, index: number): string {
+  return `${run.workflowId}/step-${index + 1}-${step.id}`;
+}
+
+/** Runs a child workflow for a step, and adds what it used. */
+async function runChild(
+  run: DelegationRun,
+  workflowId: string,
+  target: DelegationTarget,
+  input: Record<string, unknown>,
+  { keepAlive }: { keepAlive: boolean },
+): Promise<StepOutput> {
   if ((run.input.delegation || run.verified) && input.delegation === undefined) {
     input.delegation = await childDelegation(run, workflowId);
   }
   const invoke = () => run.deps.invokeTarget(target, input, { workflowId });
-  const output = await (run.limitsCoverAgentStepsOnly ? keepAliveDuring(run, invoke) : invoke());
+  const output = await (keepAlive ? keepAliveDuring(run, invoke) : invoke());
   const { summary, usedTokens, toolCalls } = readChildUsage(output);
   run.usage.add('workflow', { tokens: usedTokens, toolCalls });
   const detail = readTokenDetail(output);
   run.usage.addChildDetail(detail);
-  const reason = isRecord(output) ? output.reason : undefined;
-  if (run.limitsCoverAgentStepsOnly && typeof reason === 'string' && UNFINISHED_REASONS.includes(reason)) {
-    throw new Error(`child workflow ended with ${reason}${summary ? `: ${summary}` : ''}`);
+  // A child that pushed from the sandbox of the chain: the chain-end snapshot must not keep that patch.
+  if (target.passWorkspaceLease && isRecord(output) && typeof output.pushedPatchSha256 === 'string') {
+    run.workspace.pushedPatchSha256 = output.pushedPatchSha256;
   }
   return { ...(summary ? { summary } : {}), output, usedTokens, toolCalls, ...detail };
+}
+
+/** Fails the step of a child that returned normally although it did not do its work. */
+function assertFinished({ output, summary }: StepOutput): void {
+  const reason = isRecord(output) ? output.reason : undefined;
+  if (typeof reason === 'string' && UNFINISHED_REASONS.includes(reason)) {
+    throw new Error(`child workflow ended with ${reason}${summary ? `: ${summary}` : ''}`);
+  }
 }
 
 /**
