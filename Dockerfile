@@ -34,6 +34,7 @@ COPY --from=sandbox-build /app/packages/core/package.json /app/packages/core/
 COPY --from=sandbox-build /app/packages/core/dist /app/packages/core/dist
 COPY --from=sandbox-build /app/packages/sandbox-sts/package.json /app/packages/sandbox-sts/
 COPY --from=sandbox-build /app/packages/sandbox-sts/dist /app/packages/sandbox-sts/dist
+COPY --from=sandbox-build /app/packages/sandbox-sts/assets /app/packages/sandbox-sts/assets
 
 # Holds the LLM key and git credentials; pushes branches and opens PRs/MRs.
 FROM node:24-bookworm-slim AS orchestrator

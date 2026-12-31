@@ -1454,7 +1454,7 @@ test('caller contract: delegationWorkflow and runUserQuotaWorkflow emit expected
   assert.deepEqual(firstOf('extendDelegationRunExpiry'), ['runId', 'ttlSeconds']);
   assert.deepEqual(firstOf('createWorkspace'), ['holder', 'owner']);
   assert.deepEqual(firstOf('sandbox.prepareWorkspace'), ['runKey', 'scratch', 'taskId', 'workspaceId', 'workspaceKey', 'workspaceLease']);
-  assert.deepEqual(firstOf('sandbox.runAgent'), ['expectExistingWorktree', 'llmBaseUrl', 'maxSeconds', 'path', 'role', 'runKey', 'spec', 'workspaceKey', 'workspaceLease']);
+  assert.deepEqual(firstOf('sandbox.runAgent'), ['expectExistingWorktree', 'llmBaseUrl', 'maxSeconds', 'noPullRequest', 'path', 'role', 'runKey', 'spec', 'workspaceKey', 'workspaceLease']);
   assert.deepEqual(firstOf('runToolCallCount'), ['runId']);
   assert.deepEqual(firstOf('sandbox.snapshotWorkspace'), ['leaseId', 'maxBytes', 'path', 'runKey', 'snapshotUploadUrl', 'workspaceId', 'workspaceKey', 'workspaceLease']);
   assert.deepEqual(firstOf('sandbox.cleanupWorkspace'), ['path']);

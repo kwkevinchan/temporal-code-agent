@@ -134,6 +134,8 @@ export type RunAgentInput = {
   prTemplatePath?: string;
   /** coder: the run revises an existing PR/MR, whose description stays. Only the title is asked for. */
   skipPrBody?: boolean;
+  /** An `agent` step without `publishPr`: nothing is pushed after the run. */
+  noPullRequest?: boolean;
 };
 
 export type SnapshotWorkspaceInput = {

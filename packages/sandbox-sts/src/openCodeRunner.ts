@@ -16,6 +16,7 @@ import {
   parseOpenCode,
   TOKEN_LIMIT_REACHED_CODE,
 } from './opencode';
+import { GIT_GUARD_URL, gitNotice, skipPluginSdkInstall } from './gitNotice';
 import { ensureOpenCodeDbInitialized, openCodeEnv } from './opencodeSession';
 import { runProc, type ProcOptions, type ProcResult } from './proc';
 import { holdProjectConfig } from './projectConfig';
@@ -74,6 +75,7 @@ export type OpenCodeConfig = {
   share: 'disabled';
   model: string;
   permission: Record<string, PermissionValue>;
+  plugin: string[];
   provider: Record<
     string,
     {
@@ -197,6 +199,7 @@ export function buildOpenCodeConfig(
     autoupdate: false,
     share: 'disabled',
     model: `${providerId}/model`,
+    plugin: [GIT_GUARD_URL],
     permission: {
       ...TOOL_RULES,
       ...(input.mcpUrl ? MCP_TOOL_RULES : {}),
@@ -243,6 +246,9 @@ export class OpenCodeRunner implements AgentRunner {
     private readonly ensureDbReady: (signal?: AbortSignal) => Promise<void> = execProc === runProc
       ? signal => ensureOpenCodeDbInitialized({ signal })
       : async () => {},
+    private readonly prepareConfigDir: (env: NodeJS.ProcessEnv) => Promise<void> = execProc === runProc
+      ? skipPluginSdkInstall
+      : async () => {},
   ) {}
 
   async run(input: AgentRunInput): Promise<AgentRunResult> {
@@ -257,7 +263,9 @@ export class OpenCodeRunner implements AgentRunner {
       ...openCodeEnv(),
       OPENCODE_CONFIG_CONTENT: JSON.stringify(config),
       LLM_RUN_KEY: input.runKey,
+      CODE_AGENT_GIT_NOTICE: gitNotice(input.changeRequest !== undefined && !input.noPullRequest),
     };
+    await this.prepareConfigDir(env);
 
     const args = ['run', '--format', 'json', '--model', config.model, '--dir', input.workdir];
     // Resume across paths/pods strictly via `-s <sessionId>` (never `--continue`, which matches cwd).

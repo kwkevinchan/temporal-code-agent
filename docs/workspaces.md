@@ -58,6 +58,7 @@ The StatefulSet sandbox provider (`@temporal-code-agent/sandbox-sts`) enables a 
 
 - `external_directory` stays `deny` (except read-only `refsDir/**` when reference repositories are granted).
 - `bash` defaults to `deny` (`*`) with a narrow allowlist of standard development and inspection commands (extendable via `SANDBOX_BASH_EXTRA_ALLOW`) followed by explicit deny patterns blocking obvious parent traversal (`*../*`), shared PVC browsing (`*/workspace/*`), system paths, network clients (`curl`, `wget`, `ssh`, `scp`, `nc`), and environment dumps (`env`, `printenv`).
+- An OpenCode plugin (`assets/opencode-git-guard.mjs`) answers `git commit`, `git push`, `git remote`, `gh`, `glab`, `curl`, and reading `GITHUB_TOKEN` or `GITLAB_TOKEN` before the permission rules do. The model reads that the sandbox has no Git credentials and whether the orchestrator opens the pull or merge request.
 
 **Important security boundary**: This STS soft guard is **accident prevention only, not security isolation**. All runs scheduled onto a StatefulSet pod execute under the same container UID and share the same `/workspace` PVC; any process running in the pod can technically read other worktrees on the shared PVC. Hard per-user isolation requires a dedicated per-user sandbox provider (such as an `agent-sandbox` provider with one isolated sandbox per user).
 

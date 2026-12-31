@@ -297,6 +297,7 @@ export function createSandboxActivities(deps: SandboxActivitiesDeps = {}) {
               ...(input.mcpUrl ? { mcpUrl: input.mcpUrl } : {}),
               ...(refs.dir ? { refsDir: refs.dir } : {}),
               ...(changeRequest ? { changeRequest } : {}),
+              ...(input.noPullRequest ? { noPullRequest: true } : {}),
               ...(input.sessionId ? { sessionId: input.sessionId } : {}),
               maxSeconds: input.maxSeconds,
               signal,
