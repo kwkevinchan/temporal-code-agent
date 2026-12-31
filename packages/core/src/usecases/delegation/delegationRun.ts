@@ -64,6 +64,8 @@ export type DelegationOrchestratorDeps = Pick<
 
 export type DelegationDeps = {
   orchestrator: DelegationOrchestratorDeps;
+  /** Publishes the changes of an agent step with `publishPr`. Such a step fails without it. */
+  git?: Pick<OrchestratorActivities, 'pushAndOpenPR'>;
   sandboxProvider: SandboxProvider;
   invokeTarget: InvokeTargetFn;
 };

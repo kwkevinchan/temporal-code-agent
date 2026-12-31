@@ -8,6 +8,14 @@ const NO_REPOSITORY =
   'No repository is checked out for this task. Do not look for one in the current directory. ' +
   'Work with the text of the task and with your tools.';
 
+// Without this, an agent that is asked for a pull request looks for Git credentials until the token budget is used up.
+const NO_GIT_REMOTE =
+  'This sandbox has no Git remote credentials. Never run `git commit`, `git push`, `gh`, `glab` or `curl`, ' +
+  'and do not look for a GitHub or GitLab token or API.';
+const PUBLISHED_BY_ORCHESTRATOR =
+  'Edit the files and check them. When the checks pass, the orchestrator commits, pushes and opens the pull or merge request.';
+const NOT_PUBLISHED = 'This step only edits and checks files. It does not push and does not open a pull or merge request.';
+
 /** The instructions for one agent step. Only the first step repeats the brief, because all steps share a session. */
 export function agentStepSpec(
   brief: DelegationBrief,
@@ -19,6 +27,7 @@ export function agentStepSpec(
   const sections = [
     ...(stepIndex === 0 ? briefSections(brief) : []),
     ...(stepIndex === 0 && !hasRepository ? [NO_REPOSITORY] : []),
+    ...(hasRepository || step.repo ? [sandboxBoundary(step)] : []),
     `## Step ${stepIndex + 1}: ${step.title}`,
     step.instructions,
     ...(step.dod ? [`### Definition of Done\n${step.dod}`] : []),
@@ -28,6 +37,10 @@ export function agentStepSpec(
     }),
   ];
   return truncateHeadTail(sections.join('\n\n'), MAX_SPEC_CHARS);
+}
+
+function sandboxBoundary({ publishPr }: DelegationAgentStep): string {
+  return `## Sandbox boundary\n${NO_GIT_REMOTE} ${publishPr ? PUBLISHED_BY_ORCHESTRATOR : NOT_PUBLISHED}`;
 }
 
 function briefSections({ instructions, userMessage, memorySnippets, skills, attachments }: DelegationBrief): string[] {

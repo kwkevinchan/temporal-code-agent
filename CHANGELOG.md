@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Add `publishPr` and `prTitle` to the `agent` step of `delegationWorkflow`. After the step and its `verifyCommands` passed, the orchestrator pushes the changes and opens a pull or merge request, and the step reports the links. Upgrade `orchestrator` and `sandbox` together — [Delegation](./docs/delegation.md#plan-execution-and-invoketarget).
+
+### Fixed
+
+- Tell the coding agent that the sandbox has no Git remote credentials and that it must not try to commit, push or open a pull or merge request. An agent that looked for a way to do so could use up the token budget of the run.
+
 ## [0.3.1] - 2026-12-31
 
 ### Added
