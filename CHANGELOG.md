@@ -15,6 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Accept `inputTokens`, `outputTokens`, `cachedInputTokens`, and `cacheWriteTokens` in the output of `contracts/code-agent.contract.json` and `contracts/delegation.contract.json`. A `workflow` step with one of these contracts failed its output check when the model server reported the counts.
 - Do not keep a pushed diff in the chain-end snapshot, so that a run that reuses the workspace does not push it again. `codeAgentWorkflow` now pushes before it takes the snapshot. Upgrade `orchestrator` and `sandbox` together — [Workspaces](./docs/workspaces.md).
 - Refuse to reuse a workspace for another `repo` or `baseBranch` (`workspace_source_mismatch`) — [Workspaces](./docs/workspaces.md).
 - Give a child workflow with `target.passWorkspaceLease` a sandbox of its `repo` when no agent step ran before it. It got an empty one before and did not clone the repository — [Delegation](./docs/delegation.md#plan-execution-and-invoketarget).

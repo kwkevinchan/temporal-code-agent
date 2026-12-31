@@ -138,6 +138,10 @@
             }
           },
           "usedTokens": { "type": "integer", "minimum": 0 },
+          "inputTokens": { "type": "integer", "minimum": 0 },
+          "outputTokens": { "type": "integer", "minimum": 0 },
+          "cachedInputTokens": { "type": "integer", "minimum": 0 },
+          "cacheWriteTokens": { "type": "integer", "minimum": 0 },
           "toolCalls": { "type": "integer", "minimum": 0 },
           "workspaceId": { "type": "string" },
           "sessionId": { "type": "string" },
