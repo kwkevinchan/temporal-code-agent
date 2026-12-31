@@ -15,6 +15,12 @@ function fakeJwt(exp: number): string {
   return `${header}.${payload}.sig`;
 }
 
+function fakeRefreshToken(typ?: string): string {
+  const header = Buffer.from(JSON.stringify({ alg: 'HS512' })).toString('base64url');
+  const payload = Buffer.from(JSON.stringify(typ === undefined ? {} : { typ })).toString('base64url');
+  return `${header}.${payload}.sig`;
+}
+
 test('loadKeycloakTokenExchangeConfig is off by default and validates required settings when enabled', () => {
   assert.equal(loadKeycloakTokenExchangeConfig({}), undefined);
   assert.throws(
@@ -115,9 +121,10 @@ test('KeycloakTokenExchangeAdapter handles refresh, RFC 8693 exchange, Backstage
   assert.equal(secondary.expiresAt, 3000);
   assert.equal(calls[2].auth, `Bearer ${refreshed.accessToken}`);
 
-  await loaded.adapter.revokeToken('rt-2');
+  const offline = fakeRefreshToken('Offline');
+  await loaded.adapter.revokeToken(offline);
   assert.equal(calls[3].url, 'https://kc.example.com/realms/demo/protocol/openid-connect/revoke');
-  assert.ok(calls[3].body?.includes('token=rt-2'));
+  assert.equal(new URLSearchParams(calls[3].body).get('token'), offline);
 });
 
 test('TOKEN_EXCHANGE_REVOKE_URL overrides derived revoke URL and validates http(s) scheme', () => {
@@ -232,14 +239,51 @@ test('revokeToken throws without leaking secrets or refreshToken when revocation
     fetchImpl: async () => new Response('sensitive rt-leak super-secret-client', { status: 500 }),
   });
 
+  const offline = fakeRefreshToken('Offline');
   await assert.rejects(
-    () => adapter.revokeToken('rt-leak'),
+    () => adapter.revokeToken(offline),
     error => {
       const msg = error instanceof Error ? error.message : String(error);
       assert.equal(msg, 'keycloak token revocation failed (500)');
-      assert.equal(msg.includes('rt-leak'), false);
+      assert.equal(msg.includes(offline), false);
       assert.equal(msg.includes('super-secret-client'), false);
       return true;
     },
   );
+});
+
+test('revokeToken skips the IdP for anything but an offline token and warns without the token', async () => {
+  let fetchCalls = 0;
+  const adapter = new KeycloakTokenExchangeAdapter({
+    tokenUrl: 'https://kc.example.com/token',
+    revokeUrl: 'https://kc.example.com/revoke',
+    clientId: 'orchestrator',
+    clientSecret: 'super-secret-client',
+    fetchImpl: async () => {
+      fetchCalls += 1;
+      return new Response('', { status: 200 });
+    },
+  });
+  const cases: Array<[string, string]> = [
+    [fakeRefreshToken('Refresh'), 'Refresh'],
+    [fakeRefreshToken(), 'unknown'],
+    ['opaque-refresh-token', 'unknown'],
+    ['not.a-jwt.payload', 'unknown'],
+    [fakeRefreshToken('Offline').replace(/\.sig$/, ''), 'unknown'],
+  ];
+  const warnings: string[] = [];
+  const origWarn = console.warn;
+  console.warn = (msg?: unknown) => {
+    warnings.push(String(msg));
+  };
+  try {
+    for (const [token, typ] of cases) {
+      warnings.length = 0;
+      await adapter.revokeToken(token);
+      assert.deepEqual(warnings, [`keycloak token revocation skipped: refresh token typ is '${typ}', not 'Offline'`]);
+    }
+  } finally {
+    console.warn = origWarn;
+  }
+  assert.equal(fetchCalls, 0);
 });

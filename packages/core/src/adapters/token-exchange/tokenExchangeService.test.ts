@@ -936,3 +936,33 @@ test('forgetRun logs a warning without leaking tokens when revokeToken fails and
     await stores.close();
   }
 });
+
+test('forgetRun still clears the cache, tracked secrets and ticket when the adapter skips the IdP revocation', async () => {
+  const now = 1_700_000_000_000;
+  const stores = createMemoryOrchestratorStores({ now: () => now });
+  const skipped: string[] = [];
+  const adapter: TokenExchangeAdapter = {
+    ...makeTestAdapter(async () => jsonResponse({ access_token: UPSTREAM_TOKEN, expires_in: 300 }), () => now),
+    async revokeToken(refreshToken) {
+      skipped.push(refreshToken);
+    },
+  };
+  const exchange = new TokenExchangeService({
+    config: loadCoreTokenExchangeConfig(baseEnv)!,
+    adapter,
+    runs: stores.runs,
+    now: () => now,
+  });
+  const runId = 'wf-1/revoke-skipped';
+  await seed(stores.runs, runId, seal(now, { accessToken: jwt(Math.floor(now / 1000) + 3600), refreshToken: REFRESH }));
+  try {
+    await exchange.authorizationHeader(runId, { name: 'catalog', audience: 'catalog' });
+    assert.equal(exchange.memoryFootprint().cached, 1);
+    await exchange.forgetRun(runId, { revoke: true });
+    assert.deepEqual(skipped, [REFRESH]);
+    assert.equal((await stores.runs.find(runId))?.extra.ticket, undefined);
+    assert.deepEqual(exchange.memoryFootprint(), { cached: 0, runs: 0 });
+  } finally {
+    await stores.close();
+  }
+});
