@@ -2145,10 +2145,7 @@ async function withSharedRepo(fn: () => Promise<void>): Promise<void> {
   process.env.GIT_ALLOWED_REPOS = SHARED_REPO.repo;
   process.env.UPSERT_SEARCH_ATTRIBUTES = 'false';
   try {
-    await fn().catch(error => {
-      console.error('SPIKE', error);
-      throw error;
-    });
+    await fn();
   } finally {
     keys.forEach((key, i) => {
       if (previous[i] === undefined) delete process.env[key];
@@ -2236,8 +2233,8 @@ test('codeAgentWorkflow child in the shared sandbox: sees the earlier step, wait
         });
         const child = ctx.env.client.workflow.getHandle(`${workflowId}/step-2-publish`);
         const question = await questionOf(ctx.env, `${workflowId}/step-2-publish`).catch(async error => {
-          console.error('SPIKE', error, JSON.stringify(await handle.result()));
-          throw error;
+          // The result of the chain says why the child ended.
+          throw new Error(`${String(error)}\n${JSON.stringify(await handle.result())}`);
         });
         assert.match(question.question ?? '', /which config/);
         const beforeWait = heartbeats;
@@ -2328,8 +2325,8 @@ test('codeAgentWorkflow child: a write approval pauses it, and a verify that kee
         });
         const child = ctx.env.client.workflow.getHandle(`${workflowId}/step-1-publish`);
         const question = await questionOf(ctx.env, `${workflowId}/step-1-publish`).catch(async error => {
-          console.error('SPIKE', error, JSON.stringify(await handle.result()));
-          throw error;
+          // The result of the chain says why the child ended.
+          throw new Error(`${String(error)}\n${JSON.stringify(await handle.result())}`);
         });
         assert.equal(question.reason, 'write_approval');
         await child.executeUpdate('humanAnswer', { args: [{ answer: 'approve' }] });
