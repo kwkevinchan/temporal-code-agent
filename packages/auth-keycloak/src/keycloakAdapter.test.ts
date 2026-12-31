@@ -287,3 +287,46 @@ test('revokeToken skips the IdP for anything but an offline token and warns with
   }
   assert.equal(fetchCalls, 0);
 });
+
+test('revokeOpaque also revokes a token with no readable typ and never a Refresh or other typ', async () => {
+  const sent: string[] = [];
+  const adapter = new KeycloakTokenExchangeAdapter({
+    tokenUrl: 'https://kc.example.com/token',
+    revokeUrl: 'https://kc.example.com/revoke',
+    clientId: 'orchestrator',
+    clientSecret: 'super-secret-client',
+    revokeOpaque: true,
+    fetchImpl: async (_url, init) => {
+      sent.push(new URLSearchParams(String(init?.body)).get('token') ?? '');
+      return new Response('', { status: 200 });
+    },
+  });
+  const revoked = [fakeRefreshToken('Offline'), fakeRefreshToken(), 'opaque-refresh-token'];
+  const skipped = [fakeRefreshToken('Refresh'), fakeRefreshToken('Bearer')];
+  const origWarn = console.warn;
+  console.warn = () => {};
+  try {
+    for (const token of [...revoked, ...skipped]) await adapter.revokeToken(token);
+  } finally {
+    console.warn = origWarn;
+  }
+  assert.deepEqual(sent, revoked);
+});
+
+test('TOKEN_EXCHANGE_REVOKE_OPAQUE is off by default and accepts only true or false', () => {
+  const env = {
+    TOKEN_EXCHANGE_ENABLED: 'true',
+    TOKEN_EXCHANGE_KEY: KEY_B64,
+    TOKEN_EXCHANGE_BASE_URL: 'https://kc.example.com',
+    TOKEN_EXCHANGE_REALM: 'demo',
+    TOKEN_EXCHANGE_CLIENT_ID: 'orchestrator',
+    TOKEN_EXCHANGE_CLIENT_SECRET: 'top-secret',
+  };
+  assert.equal(loadKeycloakTokenExchangeConfig(env)?.revokeOpaque, false);
+  assert.equal(loadKeycloakTokenExchangeConfig({ ...env, TOKEN_EXCHANGE_REVOKE_OPAQUE: 'false' })?.revokeOpaque, false);
+  assert.equal(loadKeycloakTokenExchangeConfig({ ...env, TOKEN_EXCHANGE_REVOKE_OPAQUE: 'true' })?.revokeOpaque, true);
+  assert.throws(
+    () => loadKeycloakTokenExchangeConfig({ ...env, TOKEN_EXCHANGE_REVOKE_OPAQUE: 'yes' }),
+    /TOKEN_EXCHANGE_REVOKE_OPAQUE/,
+  );
+});

@@ -203,6 +203,9 @@ tokenExchange:
   # Optional token revocation endpoint override. Rendered as TOKEN_EXCHANGE_REVOKE_URL
   # when enabled and set. Required for revocation if tokenUrl does not end in /token.
   revokeUrl: ''
+  # Also revoke a refresh token that has no readable `typ`, such as an opaque token.
+  # Rendered as TOKEN_EXCHANGE_REVOKE_OPAQUE only when enabled and true.
+  revokeOpaque: false
   baseUrl: ''
   realm: ''
   # Existing Secret with the 32-byte encryption key (base64 or base64url).
