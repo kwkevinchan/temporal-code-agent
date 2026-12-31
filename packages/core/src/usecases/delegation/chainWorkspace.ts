@@ -1,5 +1,5 @@
 import { messageOf } from '../../domain/shared/errorMessage';
-import type { OrchestratorActivities } from '../ports/orchestratorActivities';
+import type { IssueRunKeyArgs, OrchestratorActivities } from '../ports/orchestratorActivities';
 import type { SandboxHandle, SandboxProvider } from '../ports/sandboxProvider';
 import type { DelegationRuntime } from '../ports/workflowRuntime';
 import { activityLeaseFor, waitLeaseRenewMs, waitLeaseTtlMs } from '../workspace/leaseMath';
@@ -28,7 +28,8 @@ type ChainWorkspaceSettings = {
   workspaceKey: string;
 };
 
-type Source = { repo?: string; baseBranch?: string };
+/** `checkoutBranch` is set when the sandbox works on another branch than `baseBranch`. */
+export type Source = { repo?: string; baseBranch?: string; checkoutBranch?: string };
 
 /** The one workspace, lease and sandbox that all steps of a delegation share. */
 export class ChainWorkspace {
@@ -83,8 +84,8 @@ export class ChainWorkspace {
     return lease ? { workspaceLease: lease } : {};
   }
 
-  /** The sandbox of the chain, created for the first agent step. */
-  async sandboxForAgent(runKey: string, { repo, baseBranch }: Source): Promise<SandboxHandle> {
+  /** The sandbox of the chain, created for the first agent step or for a child workflow with a repository. */
+  async sandboxForAgent(runKey: string, { repo, baseBranch, checkoutBranch }: Source): Promise<SandboxHandle> {
     if (this.handle) return this.handle;
     const baseCommit = this.access?.workspace.latestSnapshot?.baseCommit;
     const { bundleUrl } =
@@ -92,7 +93,7 @@ export class ChainWorkspace {
         ? await this.deps.orchestrator.sourceFor({
             runId: this.settings.runId,
             repo,
-            branch: baseBranch,
+            branch: checkoutBranch ?? baseBranch,
             ...(baseCommit ? { baseCommit } : {}),
           })
         : {};
@@ -100,17 +101,25 @@ export class ChainWorkspace {
       scratch: !repo,
       ...(repo ? { repo } : {}),
       ...(baseBranch ? { baseBranch } : {}),
+      ...(checkoutBranch ? { checkoutBranch } : {}),
       ...(bundleUrl ? { bundleUrl } : {}),
     });
   }
 
-  /** Creates an empty sandbox to hand to a child workflow when no agent step ran before it. */
-  async prepareSandboxForChild(): Promise<void> {
+  /**
+   * Creates the sandbox to hand to a child workflow when no agent step ran before it: with the
+   * repository of the child, else empty. The repository needs the key of an agent step, because
+   * that records the run and its repository list, which the download checks.
+   */
+  async prepareSandboxForChild(repository?: { source: Source; key: IssueRunKeyArgs }): Promise<void> {
     if (this.handle) return;
-    const needsKey = this.access?.snapshotUrl || this.access?.heartbeatUrl;
-    const runKey = needsKey ? await this.issueKeyWithoutTokens() : undefined;
+    const needsKey = repository || this.access?.snapshotUrl || this.access?.heartbeatUrl;
+    let runKey: string | undefined;
+    if (repository) runKey = (await this.deps.orchestrator.issueRunKey(repository.key)).key;
+    else if (needsKey) runKey = await this.issueKeyWithoutTokens();
     try {
-      await this.createSandbox(runKey, { scratch: true });
+      if (repository) await this.sandboxForAgent(runKey!, repository.source);
+      else await this.createSandbox(runKey, { scratch: true });
     } finally {
       if (runKey) await this.runtime.nonCancellable(() => this.revokeKey());
     }
