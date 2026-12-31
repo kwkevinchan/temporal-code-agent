@@ -6,7 +6,7 @@ import {
   type TokenExchangeAdapter,
   type TokenExchangeConfig,
 } from '@temporal-code-agent/core/tokenExchange';
-import { readJwtExp, readJwtTyp } from '@temporal-code-agent/core/ticket';
+import { readJwtExp } from '@temporal-code-agent/core/ticket';
 
 export const TOKEN_EXCHANGE_GRANT = 'urn:ietf:params:oauth:grant-type:token-exchange';
 export const ACCESS_TOKEN_TYPE = 'urn:ietf:params:oauth:token-type:access_token';
@@ -91,6 +91,21 @@ export function loadKeycloakTokenExchangeConfig(
     clientId,
     clientSecret,
   };
+}
+
+/**
+ * The `typ` claim of a JWT payload, read without verifying the signature;
+ * `undefined` for anything but a 3-part JWT with a string `typ`.
+ */
+function readJwtTyp(token: string): string | undefined {
+  const parts = token.split('.');
+  if (parts.length !== 3) return undefined;
+  try {
+    const payload = JSON.parse(Buffer.from(parts[1]!, 'base64url').toString('utf8')) as { typ?: unknown } | null;
+    return typeof payload?.typ === 'string' && payload.typ ? payload.typ : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 type TokenResponse = { accessToken: string; refreshToken?: string; expiresIn?: number };

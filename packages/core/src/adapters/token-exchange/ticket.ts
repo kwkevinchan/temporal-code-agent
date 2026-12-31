@@ -91,7 +91,7 @@ export function decryptTicket(key: Buffer, compact: string): { header: TicketHea
 }
 
 /** Reads one JWT claim without verifying the signature. */
-function readJwtClaim(token: string, claim: 'exp' | 'sub' | 'typ'): unknown {
+function readJwtClaim(token: string, claim: 'exp' | 'sub'): unknown {
   try {
     const body: unknown = JSON.parse(Buffer.from(token.split('.')[1] ?? '', 'base64url').toString('utf8'));
     return isRecord(body) ? body[claim] : undefined;
@@ -110,13 +110,6 @@ export function readJwtExp(token: string): number | undefined {
 export function readJwtSub(token: string): string | undefined {
   const sub = readJwtClaim(token, 'sub');
   return typeof sub === 'string' ? sub.trim() || undefined : undefined;
-}
-
-/** Read a JWT `typ` payload claim without verifying the signature. `undefined` for anything but a 3-part JWT. */
-export function readJwtTyp(token: string): string | undefined {
-  if (token.split('.').length !== 3) return undefined;
-  const typ = readJwtClaim(token, 'typ');
-  return typeof typ === 'string' && typ ? typ : undefined;
 }
 
 /** Decode a 32-byte key from base64 or base64url. */
