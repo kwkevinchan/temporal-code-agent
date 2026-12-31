@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Show the target of an `agent` step that waits for approval. `waitingForApproval` of `delegationStatus` has `repo`, `baseBranch`, `publishPr`, and `prTitle` when the step sets them — [Delegation](./docs/delegation.md#temporal-updates-and-queries).
 - Count the input, output, cached input, and cache write tokens that the model server reports for a run. `codeAgentWorkflow` results and delegation step outcomes, status, and results carry them as optional `inputTokens`, `outputTokens`, `cachedInputTokens`, and `cacheWriteTokens`, and the LLM proxy logs them for each call. A count that the server never reports is left out. The token budget still counts `total_tokens`.
 - Add `TOKEN_EXCHANGE_REVOKE_OPAQUE` (Helm: `tokenExchange.revokeOpaque`, default `false`) to also revoke a refresh token that has no readable `typ`, such as an opaque token. A token with `typ: "Refresh"` is never revoked — [Delegation](./docs/delegation.md#offline-token-handling-and-security).
 - Add `publishPr` and `prTitle` to the `agent` step of `delegationWorkflow`. After the step and its `verifyCommands` passed, the orchestrator pushes the changes and opens a pull or merge request, and the step reports the links. A step with `publishPr` that is added to a running delegation waits for `approveStep`. Upgrade `orchestrator` and `sandbox` together — [Delegation](./docs/delegation.md#plan-execution-and-invoketarget).
@@ -15,6 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - Give a child workflow with `target.passWorkspaceLease` a sandbox of its `repo` when no agent step ran before it. It got an empty one before and did not clone the repository — [Delegation](./docs/delegation.md#plan-execution-and-invoketarget).
+- Refuse a delegation plan whose agent steps name different `baseBranch` values, or name a `repo` before any step gave a `baseBranch`. `addStep` now refuses a step that cannot share the sandbox of the chain. Delegations that started before the upgrade continue — [Delegation](./docs/delegation.md#plan-execution-and-invoketarget).
 - Show the summary of a pushed `coder` run as a Markdown list, with the sandbox commands in a code block. A Markdown renderer put the links and the commands into one paragraph before.
 - Refuse a delegation plan whose agent steps cannot share the one sandbox of the chain: more than one `repo`, a step without `repo` before the step with `publishPr: true`, or more than one step with `publishPr: true`. Delegations that started before the upgrade continue — [Delegation](./docs/delegation.md#plan-execution-and-invoketarget).
 - Tell the coding agent that the sandbox has no Git remote credentials and that it must not try to commit, push or open a pull or merge request. An agent that looked for a way to do so could use up the token budget of the run.
