@@ -1,9 +1,10 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
+import { sandboxConflictOf } from '../../domain/delegation/plan';
 import { normalizeDelegationLimits, validateStepDefinition } from '../../domain/delegation/types';
 import type { DelegationRuntime } from '../ports/workflowRuntime';
 import type { DelegationDeps } from './delegationRun';
-import { runDelegation, SANDBOX_CONFLICT_PATCH } from './runDelegation';
+import { runDelegation, SANDBOX_BASE_BRANCH_PATCH, SANDBOX_CONFLICT_PATCH } from './runDelegation';
 import { PUBLISH_PR_PATCH } from './stepRunner';
 
 const step = {
@@ -29,11 +30,15 @@ type Scenario = {
   plan?: Record<string, unknown>[];
   /** A step that the running agent adds. It is rejected when the delegation asks for approval. */
   adds?: Record<string, unknown>;
+  /** Steps the running agent tries to add. Only the validator sees them. */
+  tries?: Record<string, unknown>[];
 };
 
 async function runOneStep(scenario: Scenario = {}) {
   const { id = step.id, publishPr = true, changed = true, passed = true, patched = true, plan } = scenario;
   let { adds } = scenario;
+  const refused: string[] = [];
+  let checkAdd: ((input: unknown) => void) | undefined;
   const handlers = new Map<string, (input?: unknown) => any>();
   const askedFor: string[] = [];
   const pushes: Record<string, unknown>[] = [];
@@ -74,6 +79,14 @@ async function runOneStep(scenario: Scenario = {}) {
       exec: async () => {
         if (adds) handlers.get('addStep')!({ step: adds });
         adds = undefined;
+        for (const added of scenario.tries ?? []) {
+          try {
+            checkAdd!({ step: added });
+            refused.push('');
+          } catch (error) {
+            refused.push((error as Error).message);
+          }
+        }
         return { summary: 'edited', artifacts: [], prTitle: 'fix: config', ...(changed ? { patchRef } : {}) };
       },
       verify: async () => ({ passed, steps: [{ command: 'npm test', ok: passed }] }),
@@ -95,9 +108,12 @@ async function runOneStep(scenario: Scenario = {}) {
     isCancellation: () => false,
     patched: id => {
       patches.push(id);
-      return id === PUBLISH_PR_PATCH || id === SANDBOX_CONFLICT_PATCH ? patched : true;
+      return [PUBLISH_PR_PATCH, SANDBOX_CONFLICT_PATCH, SANDBOX_BASE_BRANCH_PATCH].includes(id) ? patched : true;
     },
-    setHandler: (def, handler) => void handlers.set(def.name, handler as never),
+    setHandler: (def, handler, options) => {
+      if (def.name === 'addStep') checkAdd = options?.validator as never;
+      handlers.set(def.name, handler as never);
+    },
     log: { info: () => {}, warn: () => {} },
   };
   const result = await runDelegation(
@@ -112,7 +128,7 @@ async function runOneStep(scenario: Scenario = {}) {
     runtime,
     { workflowId: 'wf', runId: '0f3c2a91-aaaa', taskQueue: 'queue' },
   );
-  return { pushes, patches, askedFor, outcome: result.steps[0], steps: result.steps };
+  return { pushes, patches, askedFor, refused, outcome: result.steps[0], steps: result.steps };
 }
 
 test('publishPr pushes the patch after the checks passed and reports the links', async () => {
@@ -210,4 +226,44 @@ test('one repo for research then publishPr runs, and a history without the marke
     old.steps.map(outcome => outcome.status),
     ['completed', 'completed'],
   );
+});
+
+test('a plan needs one base branch for the sandbox', async () => {
+  const look = { ...research, repo: 'acme/app' };
+  const cases: [Record<string, unknown>[], RegExp][] = [
+    [[{ ...look, baseBranch: 'release-1' }, step], /more than one baseBranch/],
+    [[{ ...look, baseBranch: undefined }, step], /"look" with repo requires baseBranch/],
+  ];
+  for (const [plan, message] of cases) await assert.rejects(runOneStep({ plan }), message);
+
+  const old = await runOneStep({ patched: false, plan: [{ ...look, baseBranch: 'release-1' }, step] });
+  assert.equal(old.steps.length, 2);
+});
+
+test('a reused workspace without repo and a plan of workflow steps are not refused', () => {
+  const read = (extra: Record<string, unknown>) =>
+    validateStepDefinition(extra as never, normalizeDelegationLimits());
+  const reuse = read({ ...research, repo: undefined, baseBranch: undefined });
+  const workflow = read({ id: 'run', title: 'Run', kind: 'workflow', entityRef: 'temporalworkflow:default/deploy', target: { workflowType: 'deploy', taskQueue: 'queue' }, input: {} });
+
+  assert.equal(sandboxConflictOf([reuse]), undefined);
+  assert.equal(sandboxConflictOf([workflow, { ...workflow, id: 'again' }]), undefined);
+});
+
+test('a step that cannot share the sandbox cannot be added', async () => {
+  const added = { ...step, id: 'more', dod: 'Done', entityRef: 'component:default/app', publishPr: false };
+
+  const { refused, steps } = await runOneStep({
+    tries: [
+      { ...added, repo: 'acme/other' },
+      { ...added, baseBranch: 'release-1' },
+      { ...added, publishPr: true },
+      added,
+    ],
+  });
+  assert.match(refused[0], /more than one repo/);
+  assert.match(refused[1], /more than one baseBranch/);
+  assert.match(refused[2], /only one agent step with publishPr/);
+  assert.equal(refused[3], '');
+  assert.equal(steps.length, 1);
 });

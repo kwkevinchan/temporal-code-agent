@@ -1,4 +1,4 @@
-import { parseSelfAddedStep } from '../../domain/delegation/plan';
+import { parseSelfAddedStep, sandboxConflictOf } from '../../domain/delegation/plan';
 import type {
   AddStepInput,
   AddStepResult,
@@ -85,6 +85,9 @@ function checkNewStep(run: DelegationRun, payload: AddStepInput): void {
   if (run.steps.some(({ id }) => id === step.id)) {
     throw new WorkflowFailure(`duplicate step id "${step.id}"`, 'DuplicateStepId');
   }
+  // Only an agent step uses the sandbox, so only an agent step can add a conflict.
+  const conflict = step.kind === 'agent' ? sandboxConflictOf([...run.steps, step]) : undefined;
+  if (conflict) throw new WorkflowFailure(conflict, 'InvalidDelegationPlan');
 }
 
 function addStep({ limitsCoverAgentStepsOnly, plan, steps }: DelegationRun, payload: AddStepInput): AddStepResult {
