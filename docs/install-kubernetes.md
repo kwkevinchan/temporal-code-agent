@@ -138,7 +138,7 @@ From the public OCI chart:
 
 ```sh
 helm install code-agent oci://ghcr.io/kwkevinchan/temporal-code-agent/charts/temporal-code-agent \
-  --version 0.3.1 --namespace code-agent -f values.yaml
+  --version 0.4.0 --namespace code-agent -f values.yaml
 ```
 
 Check the notes printed by the chart. They include the orchestrator name, sandbox replica count, task queues `agent-sandbox-0` .. `agent-sandbox-<N-1>`, and a warning when neither a grant secret nor `allowUnverifiedRuns` is set.

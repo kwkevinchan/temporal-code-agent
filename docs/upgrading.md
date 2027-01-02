@@ -1,5 +1,19 @@
 # Upgrading
 
+## v0.3.1 to v0.4.0
+
+No breaking changes. In-flight `delegationWorkflow` and `codeAgentWorkflow` runs continue after upgrade.
+
+1. **Upgrade orchestrator, sandbox, and Helm chart together**:
+   - Roll out `0.4.0` images and chart together so `orchestrator` and `sandbox` share the updated `publishPr` child-workflow execution, workspace snapshot cleanup after push, and sandbox Git command guidance.
+2. **Optional opaque refresh-token revocation**:
+   - `delegationWorkflow` now revokes only confirmed offline tokens (`typ: "Offline"`) by default so shared-client online sign-ins are not signed out. If your identity provider issues opaque offline refresh tokens with no readable `typ`, set `tokenExchange.revokeOpaque: true` (`TOKEN_EXCHANGE_REVOKE_OPAQUE=true`).
+
+```sh
+helm upgrade code-agent oci://ghcr.io/kwkevinchan/temporal-code-agent/charts/temporal-code-agent \
+  --version 0.4.0 --namespace code-agent -f values.yaml
+```
+
 ## v0.3.0 to v0.3.1 (Breaking Changes)
 
 A sandbox no longer connects to Temporal directly. The orchestrator polls the `agent-sandbox-<shard>` queues and serves tasks to sandboxes over HTTP on port `8080`. Workflow and activity definitions do not change, so in-flight runs continue after upgrade.
